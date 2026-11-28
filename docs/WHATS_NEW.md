@@ -4,6 +4,16 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.3.0 — Known-Peak Headroom v2, Schema-3 Cache, Exact Gapless & Hardening
+
+| | |
+|---|---|
+| 📐 **Known-peak headroom v2, E2/E3 scanning & `tp8x-64` meter** | Replaced legacy 4x cached peaks with a 64-tap/phase Kaiser 8x gated true-peak scanner (`tp8x-64`, ≤ 0.1 dB error across worst-phase bursts), binary `0 / -3 dB` upsampler headroom with exact excess scaling `S`, cancellable low-priority whole-file E3 peak scan, E2 next-track post-chain pre-scan, and DTFT-refined room-FIR peak gain $G_c$ measurement. |
+| 🗄️ **Schema-3 Filter DB cache** | Upgraded the machine-managed filterdb cache to Schema 3 (decoupled from user-owned `my-filters.yaml` Schema 2 so user filter choices are never touched), enforcing Invariants I1/I2, 4 MiB YAML caps, and resumable `--post-chain` skips. |
+| 🎶 **Exact linear-phase gapless & continuous hardware sink** | Added exact pre-boundary pre-ringing across upsamplers/downsampler and additive tail handoff on `NullConvolver` (verified to `-168 dBFS`), kept the hardware audio sink open continuously across same-rate/same-wire-format tracks, drained RT deferred drops before `VirtualLock` pinning, fixed WASAPI event-mode 2-period drain + automatic event→push fallback, and exposed WDM-KS via `--kernel`. |
+| 🛡️ **Security, installer & control-surface hardening** | Fixed `ShutdownController::trigger` deadlock, non-retryable HTTP cancel (`SR1`), Ogg/WAV/GENA/XML bounds, MCP/CLI/config path confinement (rejecting UNC/device paths and writable DB paths inside `music_dir`), `after_track` default for MCP `player_stop`, `phase:` vs `filter:` specificity ordering, $O(n)$ JSON parsing, driver SHA-256/BitLocker/cert trust hardening, and least-privilege split CI/release workflows with mandatory `-Binary` attestation. |
+| 🧪 **Non-tautological verification & cepstrum ceiling** | Switched `ap-verify` to use pipeline headroom verbatim (`TV1`), enabled full L+R coherence and `±1 dB` NTF PSD checks on all L10 matrix cells (`TV2`/`TV12`), hardened the WaveRT drift simulator, marked live hardware tests `#[ignore = "hardware"]`, and raised `MAX_CEPSTRUM_K` to `2^21` for 2x oversampling at 1M-tap minimum-phase FIR designs. |
+
 ## v0.2.0 — WASAPI Exclusive Default, Timing Hardening & Pipeline Verification
 
 | | |
