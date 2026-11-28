@@ -25,8 +25,8 @@ use realfft::num_complex::Complex;
 /// Default minimum-phase magnitude floor (`1e-15` = `-300 dB`, `UPSAMPLING_RESEARCH.md` §4.3).
 pub const CEPSTRUM_MAG_FLOOR: f64 = 1e-15;
 
-/// Safe upper bound on cepstrum FFT size (`2^20 = 1,048,576` points).
-pub const MAX_CEPSTRUM_K: usize = 1 << 20;
+/// Safe upper bound on cepstrum FFT size (`2^21 = 2,097,152` points, enabling 2x oversampling at 2^20 taps).
+pub const MAX_CEPSTRUM_K: usize = 1 << 21;
 
 /// Default phase blend factor `alpha` for `#7 intermediate-long` (`0.5` = halfway between min & lin).
 pub const INTERMEDIATE_PHASE_ALPHA: f64 = 0.5;
