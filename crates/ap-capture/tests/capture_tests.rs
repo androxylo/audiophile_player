@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 androxylo
+
+use std::f64::consts::PI;
+use std::sync::atomic::AtomicBool;
+
+use ap_capture::{
+    CaptureSource, MemoryCaptureSource, WasapiCaptureDevice, decode_capture_packet_to_mono_f64,
+    enumerate_wasapi_capture_devices, select_capture_device,
+};
+use ap_verify::analog::find_alignment_lag;
+
+#[test]
+fn decode_capture_packets_supports_f32_pcm16_pcm24_and_detects_clipping() {
+    // 1. Stereo IEEE float32: ch0 = [0.25, -1.0], ch1 = [0.5, 0.75]
+    let mut f32_bytes = Vec::new();
+    for s in [0.25_f32, 0.5_f32, -1.0_f32, 0.75_f32] {
+        f32_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    let mut peak = 0.0;
+    let mut clips = 0;
+    decode_capture_packet_to_mono_f64(&f32_bytes, 2, 2, 32, true, 0, &mut out, &mut peak, &mut clips)
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert!((out[0] - 0.25).abs() < 1e-6);
+    assert!((out[1] - (-1.0)).abs() < 1e-6);
+    assert_eq!(clips, 1);
+    assert!((peak - 1.0).abs() < 1e-6);
+
+    // 2. Mono 24-bit packed PCM: +0.5 -> 0x400000, -0.5 -> 0xC00000
+    let pcm24 = [0x00u8, 0x00, 0x40, 0x00, 0x00, 0xC0];
+    let mut out24 = Vec::new();
+    let mut peak24 = 0.0;
+    let mut clips24 = 0;
+    decode_capture_packet_to_mono_f64(&pcm24, 2, 1, 24, false, 0, &mut out24, &mut peak24, &mut clips24)
+        .unwrap();
+    assert!((out24[0] - 0.5).abs() < 1e-6);
+    assert!((out24[1] - (-0.5)).abs() < 1e-6);
+    assert_eq!(clips24, 0);
+
+    // 3. Mono 16-bit PCM: +16384 -> +0.5
+    let pcm16 = 16_384_i16.to_le_bytes();
+    let mut out16 = Vec::new();
+    let mut peak16 = 0.0;
+    let mut clips16 = 0;
+    decode_capture_packet_to_mono_f64(&pcm16, 1, 1, 16, false, 0, &mut out16, &mut peak16, &mut clips16)
+        .unwrap();
+    assert!((out16[0] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn select_capture_device_prefers_umik_by_default_and_matches_filter() {
+    let devs = vec![
+        WasapiCaptureDevice {
+            friendly_name: "Built-in Mic".to_string(),
+            endpoint_id: "id-1".to_string(),
+        },
+        WasapiCaptureDevice {
+            friendly_name: "Microphone (UMIK-1 Gain: 18dB)".to_string(),
+            endpoint_id: "id-2".to_string(),
+        },
+    ];
+    let auto = select_capture_device(&devs, None).unwrap();
+    assert_eq!(auto.endpoint_id, "id-2");
+
+    let filtered = select_capture_device(&devs, Some("built-in")).unwrap();
+    assert_eq!(filtered.endpoint_id, "id-1");
+
+    assert!(select_capture_device(&devs, Some("nonexistent")).is_err());
+}
+
+#[test]
+fn memory_capture_aligns_with_ap_verify_find_alignment_lag() {
+    let sr = 48_000u32;
+    let n = 4_096usize;
+    let mut reference = vec![0.0_f64; n];
+    for (i, dst) in reference.iter_mut().enumerate().take(1_024) {
+        let t = (i as f64) / f64::from(sr);
+        // Short chirp probe for crisp cross-correlation peak.
+        let phase = 2.0 * PI * (200.0 * t + 20_000.0 * t * t);
+        *dst = 0.5 * phase.sin();
+    }
+
+    let true_lag = 137usize;
+    let mut delayed = vec![0.0_f64; n];
+    for i in 0..(n - true_lag) {
+        delayed[i + true_lag] = reference[i] * 0.7;
+    }
+
+    let mut cap = MemoryCaptureSource::new("Mock UMIK-1", sr, delayed);
+    let stop = AtomicBool::new(false);
+    let recorded = cap.record((n as f64) / f64::from(sr), &stop).unwrap();
+    assert_eq!(recorded.clipped_samples, 0);
+
+    let est_lag = find_alignment_lag(&reference, &recorded.samples);
+    assert_eq!(
+        est_lag, true_lag as isize,
+        "expected lag {true_lag}, got {est_lag}"
+    );
+}
+
+#[test]
+#[ignore = "requires local Windows audio input hardware (e.g. UMIK-1)"]
+fn local_hardware_enumerate_wasapi_capture_devices() {
+    let devs = enumerate_wasapi_capture_devices().expect("enumerate WASAPI capture devices");
+    for d in &devs {
+        eprintln!("capture device: {} ({})", d.friendly_name, d.endpoint_id);
+    }
+    assert!(!devs.is_empty());
+}

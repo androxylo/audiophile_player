@@ -11,6 +11,7 @@ members = [
     "crates/ap-source",
     "crates/ap-dsp",
     "crates/ap-output-win",
+    "crates/ap-capture",
     "crates/ap-control",
     "crates/ap-upnp",
     "crates/ap-player",

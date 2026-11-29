@@ -51,7 +51,7 @@ use windows_sys::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_EXCLUSIVE,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, EDataFlow, ERole, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eRender,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eRender,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Media::KernelStreaming::{
@@ -1072,6 +1072,18 @@ pub fn build_wasapi_wave_format(
 }
 
 #[cfg(windows)]
+#[doc(hidden)]
+pub mod wasapi_com {
+    //! Minimal COM/MMDevice scaffolding shared with `ap-capture` so hardware audio enumeration
+    //! and `IAudioClient` activation are never duplicated across crates.
+    pub use super::win::{
+        ComGuard, ComPtr, IAudioClientRaw, IAudioClientVtbl, IMMDeviceRaw, IUnknownVtbl,
+        OwnedEvent, WasapiStartGuard, activate_audio_client, enumerate_capture_endpoints,
+        open_endpoint_by_id,
+    };
+}
+
+#[cfg(windows)]
 mod win {
     use super::*;
 
@@ -1088,10 +1100,10 @@ mod win {
     };
 
     #[repr(C)]
-    struct IUnknownVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub struct IUnknownVtbl {
+        pub query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
 
     #[repr(C)]
@@ -1153,7 +1165,7 @@ mod win {
     }
 
     #[repr(C)]
-    pub(super) struct IMMDeviceRaw {
+    pub struct IMMDeviceRaw {
         vtbl: *const IMMDeviceVtbl,
     }
 
@@ -1175,9 +1187,9 @@ mod win {
     }
 
     #[repr(C)]
-    struct IAudioClientVtbl {
-        base: IUnknownVtbl,
-        initialize: unsafe extern "system" fn(
+    pub struct IAudioClientVtbl {
+        pub base: IUnknownVtbl,
+        pub initialize: unsafe extern "system" fn(
             *mut c_void,
             AUDCLNT_SHAREMODE,
             u32,
@@ -1186,27 +1198,27 @@ mod win {
             *const WAVEFORMATEX,
             *const GUID,
         ) -> HRESULT,
-        get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-        get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> HRESULT,
-        get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-        is_format_supported: unsafe extern "system" fn(
+        pub get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        pub get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> HRESULT,
+        pub get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        pub is_format_supported: unsafe extern "system" fn(
             *mut c_void,
             AUDCLNT_SHAREMODE,
             *const WAVEFORMATEX,
             *mut *mut WAVEFORMATEX,
         ) -> HRESULT,
-        get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
-        get_device_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
-        start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        set_event_handle: unsafe extern "system" fn(*mut c_void, HANDLE) -> HRESULT,
-        get_service: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        pub get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
+        pub get_device_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
+        pub start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        pub stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        pub reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        pub set_event_handle: unsafe extern "system" fn(*mut c_void, HANDLE) -> HRESULT,
+        pub get_service: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     }
 
     #[repr(C)]
-    pub(super) struct IAudioClientRaw {
-        vtbl: *const IAudioClientVtbl,
+    pub struct IAudioClientRaw {
+        pub vtbl: *const IAudioClientVtbl,
     }
 
     #[repr(C)]
@@ -1222,12 +1234,12 @@ mod win {
     }
 
     /// RAII COM interface pointer guaranteeing `IUnknown::Release()` on every exit path.
-    pub(super) struct ComPtr<T> {
+    pub struct ComPtr<T> {
         ptr: *mut T,
     }
 
     impl<T> ComPtr<T> {
-        unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
+        pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
             if ptr.is_null() {
                 None
             } else {
@@ -1236,7 +1248,7 @@ mod win {
         }
 
         #[inline]
-        fn as_ptr(&self) -> *mut T {
+        pub fn as_ptr(&self) -> *mut T {
             self.ptr
         }
     }
@@ -1253,12 +1265,12 @@ mod win {
     }
 
     /// RAII COM apartment guard (only calls `CoUninitialize` if `CoInitializeEx` succeeded).
-    pub(super) struct ComGuard {
+    pub struct ComGuard {
         should_uninit: bool,
     }
 
     impl ComGuard {
-        pub(super) fn init_mta() -> Result<Self, OutputError> {
+        pub fn init_mta() -> Result<Self, OutputError> {
             let hr = unsafe { CoInitializeEx(core::ptr::null(), COINIT_MULTITHREADED as u32) };
             if hr == S_OK || hr == S_FALSE {
                 Ok(Self { should_uninit: true })
@@ -1326,10 +1338,10 @@ mod win {
         }
     }
 
-    pub(super) struct OwnedEvent(HANDLE);
+    pub struct OwnedEvent(HANDLE);
 
     impl OwnedEvent {
-        pub(super) fn create_auto_reset() -> Result<Self, OutputError> {
+        pub fn create_auto_reset() -> Result<Self, OutputError> {
             let h = unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) };
             if h.is_null() {
                 return Err(OutputError::Win32 {
@@ -1341,7 +1353,7 @@ mod win {
             Ok(Self(h))
         }
 
-        pub(super) fn raw(&self) -> HANDLE {
+        pub fn raw(&self) -> HANDLE {
             self.0
         }
     }
@@ -1356,12 +1368,12 @@ mod win {
         }
     }
 
-    pub(super) struct WasapiStartGuard<'a> {
+    pub struct WasapiStartGuard<'a> {
         client: &'a ComPtr<IAudioClientRaw>,
     }
 
     impl<'a> WasapiStartGuard<'a> {
-        pub(super) fn start(
+        pub fn start(
             client: &'a ComPtr<IAudioClientRaw>,
             device_name: &str,
         ) -> Result<Self, OutputError> {
@@ -1476,6 +1488,14 @@ mod win {
     }
 
     pub(super) fn enumerate_render_endpoints() -> Result<Vec<WasapiRenderDevice>, OutputError> {
+        enumerate_endpoints_by_flow(eRender)
+    }
+
+    pub fn enumerate_capture_endpoints() -> Result<Vec<WasapiRenderDevice>, OutputError> {
+        enumerate_endpoints_by_flow(eCapture)
+    }
+
+    fn enumerate_endpoints_by_flow(flow: EDataFlow) -> Result<Vec<WasapiRenderDevice>, OutputError> {
         let _com = ComGuard::init_mta()?;
         let enumerator = create_device_enumerator()?;
 
@@ -1484,7 +1504,7 @@ mod win {
             let vtbl = (*enumerator.as_ptr()).vtbl;
             ((*vtbl).enum_audio_endpoints)(
                 enumerator.as_ptr().cast::<c_void>(),
-                eRender,
+                flow,
                 DEVICE_STATE_ACTIVE,
                 &mut coll_raw,
             )
@@ -1543,7 +1563,7 @@ mod win {
         Ok(out)
     }
 
-    pub(super) fn open_endpoint_by_id(
+    pub fn open_endpoint_by_id(
         endpoint_id: &str,
         device_name: &str,
     ) -> Result<ComPtr<IMMDeviceRaw>, OutputError> {
@@ -1571,7 +1591,7 @@ mod win {
         })
     }
 
-    fn activate_audio_client(
+    pub fn activate_audio_client(
         dev: &ComPtr<IMMDeviceRaw>,
         device_name: &str,
     ) -> Result<ComPtr<IAudioClientRaw>, OutputError> {

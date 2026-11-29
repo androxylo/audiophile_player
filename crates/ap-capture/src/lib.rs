@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 androxylo
+
+//! Windows WASAPI microphone/input capture (`eCapture` / UMIK-1) reusing `ap-output-win`'s COM
+//! scaffolding (`IMMDeviceEnumerator`, `IMMDevice`, `IAudioClient`, `ComGuard`, `OwnedEvent`).
+//!
+//! Designed for calibrated room-measurement capture (`roomfir` self-verification mode):
+//! - Enumerates active `eCapture` endpoints (e.g. `"UMIK-1"`).
+//! - Records at the microphone's native capture sample rate (e.g. `48,000 Hz`, 24-bit/f32) into
+//!   pure `f64` mono samples without hidden clipping or resampling.
+//! - Reports exact `peak_abs` and `clipped_samples` for headroom/overs verification (`T8`/`T9`).
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Metadata describing an active Windows WASAPI audio capture endpoint (`eCapture`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasapiCaptureDevice {
+    pub friendly_name: String,
+    pub endpoint_id: String,
+}
+
+/// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping diagnostics.
+#[derive(Debug, Clone)]
+pub struct CapturedAudio {
+    pub device_name: String,
+    pub sample_rate_hz: u32,
+    pub source_channels: u16,
+    pub samples: Vec<f64>,
+    pub peak_abs: f64,
+    pub clipped_samples: usize,
+}
+
+/// Errors produced during capture device enumeration or recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    DeviceNotFound(String),
+    InvalidConfig(String),
+    Win32 {
+        operation: &'static str,
+        code: u32,
+        detail: String,
+    },
+    UnsupportedPlatform(String),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceNotFound(s) => write!(f, "capture device not found: {s}"),
+            Self::InvalidConfig(s) => write!(f, "invalid capture config: {s}"),
+            Self::Win32 {
+                operation,
+                code,
+                detail,
+            } => write!(f, "WASAPI capture {operation} failed (0x{code:08x}): {detail}"),
+            Self::UnsupportedPlatform(s) => write!(f, "unsupported platform: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+/// Trait abstracting mono microphone recording so tests can substitute deterministic in-memory
+/// capture sources without physical hardware.
+pub trait CaptureSource: Send {
+    fn device_name(&self) -> &str;
+    fn sample_rate_hz(&self) -> u32;
+    fn record(
+        &mut self,
+        duration_s: f64,
+        stop_flag: &AtomicBool,
+    ) -> Result<CapturedAudio, CaptureError>;
+}
+
+/// Deterministic in-memory [`CaptureSource`] for unit and integration tests.
+#[derive(Debug, Clone)]
+pub struct MemoryCaptureSource {
+    pub device_name: String,
+    pub sample_rate_hz: u32,
+    pub data: Vec<f64>,
+}
+
+impl MemoryCaptureSource {
+    pub fn new(device_name: impl Into<String>, sample_rate_hz: u32, data: Vec<f64>) -> Self {
+        Self {
+            device_name: device_name.into(),
+            sample_rate_hz,
+            data,
+        }
+    }
+}
+
+impl CaptureSource for MemoryCaptureSource {
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    fn record(
+        &mut self,
+        duration_s: f64,
+        stop_flag: &AtomicBool,
+    ) -> Result<CapturedAudio, CaptureError> {
+        if !duration_s.is_finite() || duration_s <= 0.0 {
+            return Err(CaptureError::InvalidConfig(format!(
+                "duration_s must be finite and > 0, got {duration_s}"
+            )));
+        }
+        let target_len = ((duration_s * f64::from(self.sample_rate_hz)).round() as usize).max(1);
+        let mut out = Vec::with_capacity(target_len);
+        let mut peak_abs = 0.0_f64;
+        let mut clipped_samples = 0usize;
+        for i in 0..target_len {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let s = self.data.get(i).copied().unwrap_or(0.0);
+            let a = s.abs();
+            if a > peak_abs {
+                peak_abs = a;
+            }
+            if a >= 0.9999 {
+                clipped_samples += 1;
+            }
+            out.push(s);
+        }
+        Ok(CapturedAudio {
+            device_name: self.device_name.clone(),
+            sample_rate_hz: self.sample_rate_hz,
+            source_channels: 1,
+            samples: out,
+            peak_abs,
+            clipped_samples,
+        })
+    }
+}
+
+/// Decode a raw WASAPI capture packet (IEEE float32, PCM16, PCM24 packed, PCM24-in-32, or PCM32)
+/// into mono `f64` samples (taking `channel_idx`, clamped to `channels - 1`), updating peak & clip counters.
+pub fn decode_capture_packet_to_mono_f64(
+    bytes: &[u8],
+    frames: usize,
+    channels: u16,
+    bits_per_sample: u16,
+    is_float: bool,
+    channel_idx: usize,
+    out: &mut Vec<f64>,
+    peak_abs: &mut f64,
+    clipped_samples: &mut usize,
+) -> Result<(), CaptureError> {
+    if channels == 0 {
+        return Err(CaptureError::InvalidConfig("capture channels == 0".to_string()));
+    }
+    let ch_count = usize::from(channels);
+    let ch = channel_idx.min(ch_count - 1);
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    if bytes_per_sample == 0 {
+        return Err(CaptureError::InvalidConfig(format!(
+            "unsupported bits_per_sample={bits_per_sample}"
+        )));
+    }
+    let block_align = ch_count * bytes_per_sample;
+    let needed = frames
+        .checked_mul(block_align)
+        .ok_or_else(|| CaptureError::InvalidConfig("packet size overflow".to_string()))?;
+    if bytes.len() < needed {
+        return Err(CaptureError::InvalidConfig(format!(
+            "capture packet truncated: got {} bytes, expected >= {needed}",
+            bytes.len()
+        )));
+    }
+
+    out.reserve(frames);
+    for f in 0..frames {
+        let off = f * block_align + ch * bytes_per_sample;
+        let sample = if is_float && bits_per_sample == 32 {
+            let v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            if v.is_finite() { f64::from(v) } else { 0.0 }
+        } else if !is_float && bits_per_sample == 16 {
+            let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
+            f64::from(v) / 32_768.0
+        } else if !is_float && bits_per_sample == 24 {
+            // 24-bit signed little-endian packed PCM -> sign-extend to i32.
+            let raw = (i32::from(bytes[off]) << 8)
+                | (i32::from(bytes[off + 1]) << 16)
+                | (i32::from(bytes[off + 2]) << 24);
+            f64::from(raw >> 8) / 8_388_608.0
+        } else if !is_float && bits_per_sample == 32 {
+            let v = i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            f64::from(v) / 2_147_483_648.0
+        } else {
+            return Err(CaptureError::InvalidConfig(format!(
+                "unsupported capture sample format: is_float={is_float}, bits={bits_per_sample}"
+            )));
+        };
+
+        let a = sample.abs();
+        if a > *peak_abs {
+            *peak_abs = a;
+        }
+        if a >= 0.9999 {
+            *clipped_samples += 1;
+        }
+        out.push(sample);
+    }
+    Ok(())
+}
+
+/// Enumerate all active Windows WASAPI audio capture endpoints (`eCapture`, `DEVICE_STATE_ACTIVE`),
+/// reusing `ap-output-win`'s COM enumeration loop directly.
+#[cfg(windows)]
+pub fn enumerate_wasapi_capture_devices() -> Result<Vec<WasapiCaptureDevice>, CaptureError> {
+    let devs = ap_output_win::wasapi_exclusive::wasapi_com::enumerate_capture_endpoints()
+        .map_err(|e| CaptureError::DeviceNotFound(e.to_string()))?;
+    Ok(devs
+        .into_iter()
+        .map(|d| WasapiCaptureDevice {
+            friendly_name: d.friendly_name,
+            endpoint_id: d.endpoint_id,
+        })
+        .collect())
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_wasapi_capture_devices() -> Result<Vec<WasapiCaptureDevice>, CaptureError> {
+    Err(CaptureError::UnsupportedPlatform(
+        "WASAPI capture is only supported on Windows".to_string(),
+    ))
+}
+
+/// Select a capture device by optional case-insensitive substring filter (defaulting to a UMIK
+/// device if present, otherwise the first active capture device).
+pub fn select_capture_device(
+    devices: &[WasapiCaptureDevice],
+    filter: Option<&str>,
+) -> Result<WasapiCaptureDevice, CaptureError> {
+    if devices.is_empty() {
+        return Err(CaptureError::DeviceNotFound(
+            "no active WASAPI capture devices found".to_string(),
+        ));
+    }
+    if let Some(pat) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = pat.to_ascii_lowercase();
+        if let Some(d) = devices
+            .iter()
+            .find(|d| d.friendly_name.to_ascii_lowercase().contains(&lower))
+        {
+            return Ok(d.clone());
+        }
+        let avail = devices
+            .iter()
+            .map(|d| d.friendly_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CaptureError::DeviceNotFound(format!(
+            "no capture device matching '{pat}' (available: {avail})"
+        )));
+    }
+    if let Some(umik) = devices
+        .iter()
+        .find(|d| d.friendly_name.to_ascii_lowercase().contains("umik"))
+    {
+        return Ok(umik.clone());
+    }
+    Ok(devices[0].clone())
+}
+
+/// Live Windows WASAPI microphone capture handle (`eCapture`, e.g. UMIK-1).
+pub struct WasapiCaptureSource {
+    device: WasapiCaptureDevice,
+    native_rate_hz: u32,
+    channel_idx: usize,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl WasapiCaptureSource {
+    /// Open a WASAPI capture endpoint matching `device_filter` (e.g. `Some("UMIK-1")`, or `None`
+    /// to prefer a UMIK device / default active capture endpoint) and probe its native mix format.
+    #[cfg(windows)]
+    pub fn open(device_filter: Option<&str>) -> Result<Self, CaptureError> {
+        let devices = enumerate_wasapi_capture_devices()?;
+        let device = select_capture_device(&devices, device_filter)?;
+        let native_rate_hz = win_cap::probe_native_sample_rate(&device)?;
+        Ok(Self {
+            device,
+            native_rate_hz,
+            channel_idx: 0,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn open(_device_filter: Option<&str>) -> Result<Self, CaptureError> {
+        Err(CaptureError::UnsupportedPlatform(
+            "WASAPI capture is only supported on Windows".to_string(),
+        ))
+    }
+
+    pub fn device(&self) -> &WasapiCaptureDevice {
+        &self.device
+    }
+
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_flag)
+    }
+
+    pub fn with_channel(mut self, channel_idx: usize) -> Self {
+        self.channel_idx = channel_idx;
+        self
+    }
+}
+
+impl CaptureSource for WasapiCaptureSource {
+    fn device_name(&self) -> &str {
+        &self.device.friendly_name
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        self.native_rate_hz
+    }
+
+    #[cfg(windows)]
+    fn record(
+        &mut self,
+        duration_s: f64,
+        stop_flag: &AtomicBool,
+    ) -> Result<CapturedAudio, CaptureError> {
+        if !duration_s.is_finite() || duration_s <= 0.0 || duration_s > 120.0 {
+            return Err(CaptureError::InvalidConfig(format!(
+                "capture duration_s must be in (0, 120], got {duration_s}"
+            )));
+        }
+        win_cap::record_shared_native(
+            &self.device,
+            duration_s,
+            self.channel_idx,
+            &self.stop_flag,
+            stop_flag,
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn record(
+        &mut self,
+        _duration_s: f64,
+        _stop_flag: &AtomicBool,
+    ) -> Result<CapturedAudio, CaptureError> {
+        Err(CaptureError::UnsupportedPlatform(
+            "WASAPI capture is only supported on Windows".to_string(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+mod win_cap {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ap_output_win::wasapi_exclusive::wasapi_com::{
+        ComGuard, ComPtr, IUnknownVtbl, OwnedEvent, WasapiStartGuard, activate_audio_client,
+        open_endpoint_by_id,
+    };
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    };
+    use windows_sys::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::core::{GUID, HRESULT};
+
+    use super::{
+        CaptureError, CapturedAudio, WasapiCaptureDevice, decode_capture_packet_to_mono_f64,
+    };
+
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    const IID_IAUDIO_CAPTURE_CLIENT: GUID =
+        GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
+
+    #[repr(C)]
+    struct IAudioCaptureClientVtbl {
+        base: IUnknownVtbl,
+        get_buffer: unsafe extern "system" fn(
+            *mut c_void,
+            *mut *mut u8,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        ) -> HRESULT,
+        release_buffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        get_next_packet_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IAudioCaptureClientRaw {
+        vtbl: *const IAudioCaptureClientVtbl,
+    }
+
+    struct CoTaskMemWaveFormat(*mut WAVEFORMATEX);
+
+    impl Drop for CoTaskMemWaveFormat {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0.cast::<c_void>()) };
+            }
+        }
+    }
+
+    fn guid_eq(a: GUID, b: GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn inspect_wave_format(wf: *const WAVEFORMATEX) -> (u32, u16, u16, bool) {
+        let base = unsafe { &*wf };
+        let rate = base.nSamplesPerSec;
+        let channels = base.nChannels;
+        let bits = base.wBitsPerSample;
+        let is_float = if base.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+            true
+        } else if base.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && base.cbSize >= 22 {
+            let ext = unsafe { &*(wf.cast::<WAVEFORMATEXTENSIBLE>()) };
+            guid_eq(ext.SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
+        } else {
+            false
+        };
+        (rate, channels, bits, is_float)
+    }
+
+    pub(super) fn probe_native_sample_rate(
+        device: &WasapiCaptureDevice,
+    ) -> Result<u32, CaptureError> {
+        let _com = ComGuard::init_mta().map_err(|e| CaptureError::Win32 {
+            operation: "CoInitializeEx",
+            code: 0,
+            detail: e.to_string(),
+        })?;
+        let dev = open_endpoint_by_id(&device.endpoint_id, &device.friendly_name)
+            .map_err(|e| CaptureError::DeviceNotFound(e.to_string()))?;
+        let client = activate_audio_client(&dev, &device.friendly_name).map_err(|e| {
+            CaptureError::Win32 {
+                operation: "Activate(IAudioClient)",
+                code: 0,
+                detail: e.to_string(),
+            }
+        })?;
+
+        let mut wf_raw: *mut WAVEFORMATEX = core::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).get_mix_format)(client.as_ptr().cast::<c_void>(), &mut wf_raw)
+        };
+        if hr < 0 || wf_raw.is_null() {
+            return Err(CaptureError::Win32 {
+                operation: "IAudioClient::GetMixFormat",
+                code: hr as u32,
+                detail: format!("failed to query mix format for '{}'", device.friendly_name),
+            });
+        }
+        let wf_guard = CoTaskMemWaveFormat(wf_raw);
+        let (rate, _ch, _bits, _is_float) = inspect_wave_format(wf_guard.0);
+        if rate == 0 {
+            return Err(CaptureError::InvalidConfig(format!(
+                "capture device '{}' reported 0 Hz mix format",
+                device.friendly_name
+            )));
+        }
+        Ok(rate)
+    }
+
+    pub(super) fn record_shared_native(
+        device: &WasapiCaptureDevice,
+        duration_s: f64,
+        channel_idx: usize,
+        own_stop: &AtomicBool,
+        ext_stop: &AtomicBool,
+    ) -> Result<CapturedAudio, CaptureError> {
+        let _com = ComGuard::init_mta().map_err(|e| CaptureError::Win32 {
+            operation: "CoInitializeEx",
+            code: 0,
+            detail: e.to_string(),
+        })?;
+        let dev = open_endpoint_by_id(&device.endpoint_id, &device.friendly_name)
+            .map_err(|e| CaptureError::DeviceNotFound(e.to_string()))?;
+        let client = activate_audio_client(&dev, &device.friendly_name).map_err(|e| {
+            CaptureError::Win32 {
+                operation: "Activate(IAudioClient)",
+                code: 0,
+                detail: e.to_string(),
+            }
+        })?;
+
+        let mut wf_raw: *mut WAVEFORMATEX = core::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).get_mix_format)(client.as_ptr().cast::<c_void>(), &mut wf_raw)
+        };
+        if hr < 0 || wf_raw.is_null() {
+            return Err(CaptureError::Win32 {
+                operation: "IAudioClient::GetMixFormat",
+                code: hr as u32,
+                detail: format!("failed to query mix format for '{}'", device.friendly_name),
+            });
+        }
+        let wf_guard = CoTaskMemWaveFormat(wf_raw);
+        let (rate_hz, channels, bits_per_sample, is_float) = inspect_wave_format(wf_guard.0);
+
+        // Request 100 ms shared-mode capture buffer with event callback.
+        let hns_buffer_duration: i64 = 1_000_000; // 100 ms in 100-ns units
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).initialize)(
+                client.as_ptr().cast::<c_void>(),
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                hns_buffer_duration,
+                0,
+                wf_guard.0,
+                core::ptr::null(),
+            )
+        };
+        if hr < 0 {
+            return Err(CaptureError::Win32 {
+                operation: "IAudioClient::Initialize(capture)",
+                code: hr as u32,
+                detail: format!(
+                    "failed to initialize capture client for '{}'",
+                    device.friendly_name
+                ),
+            });
+        }
+
+        let event = OwnedEvent::create_auto_reset().map_err(|e| CaptureError::Win32 {
+            operation: "CreateEventW",
+            code: 0,
+            detail: e.to_string(),
+        })?;
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).set_event_handle)(client.as_ptr().cast::<c_void>(), event.raw())
+        };
+        if hr < 0 {
+            return Err(CaptureError::Win32 {
+                operation: "IAudioClient::SetEventHandle",
+                code: hr as u32,
+                detail: format!("failed to set capture event for '{}'", device.friendly_name),
+            });
+        }
+
+        let mut cap_raw: *mut c_void = core::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).get_service)(
+                client.as_ptr().cast::<c_void>(),
+                &IID_IAUDIO_CAPTURE_CLIENT,
+                &mut cap_raw,
+            )
+        };
+        if hr < 0 {
+            return Err(CaptureError::Win32 {
+                operation: "IAudioClient::GetService(IAudioCaptureClient)",
+                code: hr as u32,
+                detail: format!(
+                    "failed to acquire IAudioCaptureClient for '{}'",
+                    device.friendly_name
+                ),
+            });
+        }
+        let cap_client = unsafe { ComPtr::from_raw(cap_raw.cast::<IAudioCaptureClientRaw>()) }
+            .ok_or_else(|| CaptureError::Win32 {
+                operation: "GetService(IAudioCaptureClient)",
+                code: 0,
+                detail: "null IAudioCaptureClient".to_string(),
+            })?;
+
+        let target_frames = ((duration_s * f64::from(rate_hz)).ceil() as usize).max(1);
+        let mut samples = Vec::with_capacity(target_frames);
+        let mut peak_abs = 0.0_f64;
+        let mut clipped_samples = 0usize;
+
+        let _started = WasapiStartGuard::start(&client, &device.friendly_name).map_err(|e| {
+            CaptureError::Win32 {
+                operation: "IAudioClient::Start(capture)",
+                code: 0,
+                detail: e.to_string(),
+            }
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs_f64(duration_s + 2.0);
+        while samples.len() < target_frames
+            && !own_stop.load(Ordering::Relaxed)
+            && !ext_stop.load(Ordering::Relaxed)
+            && Instant::now() < deadline
+        {
+            let wait_res = unsafe { WaitForSingleObject(event.raw(), 100) };
+            if wait_res != WAIT_OBJECT_0 {
+                continue;
+            }
+            loop {
+                let mut pkt_frames: u32 = 0;
+                let hr = unsafe {
+                    let vtbl = (*cap_client.as_ptr()).vtbl;
+                    ((*vtbl).get_next_packet_size)(
+                        cap_client.as_ptr().cast::<c_void>(),
+                        &mut pkt_frames,
+                    )
+                };
+                if hr < 0 || pkt_frames == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = core::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                let hr = unsafe {
+                    let vtbl = (*cap_client.as_ptr()).vtbl;
+                    ((*vtbl).get_buffer)(
+                        cap_client.as_ptr().cast::<c_void>(),
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if hr < 0 {
+                    break;
+                }
+
+                let take_frames = (num_frames as usize).min(target_frames - samples.len());
+                if take_frames > 0 {
+                    if (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0 || data_ptr.is_null() {
+                        samples.resize(samples.len() + take_frames, 0.0);
+                    } else {
+                        let block_align = usize::from(channels) * usize::from(bits_per_sample / 8);
+                        let byte_len = (num_frames as usize) * block_align;
+                        let slice = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+                        let _ = decode_capture_packet_to_mono_f64(
+                            slice,
+                            take_frames,
+                            channels,
+                            bits_per_sample,
+                            is_float,
+                            channel_idx,
+                            &mut samples,
+                            &mut peak_abs,
+                            &mut clipped_samples,
+                        );
+                    }
+                }
+
+                unsafe {
+                    let vtbl = (*cap_client.as_ptr()).vtbl;
+                    let _ = ((*vtbl).release_buffer)(
+                        cap_client.as_ptr().cast::<c_void>(),
+                        num_frames,
+                    );
+                }
+                if samples.len() >= target_frames {
+                    break;
+                }
+            }
+        }
+
+        Ok(CapturedAudio {
+            device_name: device.friendly_name.clone(),
+            sample_rate_hz: rate_hz,
+            source_channels: channels,
+            samples,
+            peak_abs,
+            clipped_samples,
+        })
+    }
+}
