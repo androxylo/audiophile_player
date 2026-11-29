@@ -21,7 +21,8 @@ pub struct WasapiCaptureDevice {
     pub endpoint_id: String,
 }
 
-/// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping & continuity diagnostics.
+/// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping & continuity diagnostics
+/// plus optional measurement-position passthrough metadata (Issue #8 B4).
 #[derive(Debug, Clone)]
 pub struct CapturedAudio {
     pub device_name: String,
@@ -31,6 +32,23 @@ pub struct CapturedAudio {
     pub peak_abs: f64,
     pub clipped_samples: usize,
     pub discontinuities: usize,
+    /// Optional human-readable microphone position tag passed through from the caller (no acoustic logic).
+    pub position_label: Option<String>,
+    /// Optional 3D microphone coordinates `[x, y, z]` in meters passed through from the caller.
+    pub position_m: Option<[f64; 3]>,
+}
+
+impl CapturedAudio {
+    /// Attach caller-supplied position metadata (passthrough only; zero acoustic logic in player).
+    pub fn with_position(
+        mut self,
+        position_label: Option<String>,
+        position_m: Option<[f64; 3]>,
+    ) -> Self {
+        self.position_label = position_label;
+        self.position_m = position_m;
+        self
+    }
 }
 
 /// Errors produced during capture device enumeration or recording.
@@ -167,6 +185,8 @@ impl CaptureSource for MemoryCaptureSource {
             peak_abs,
             clipped_samples,
             discontinuities: 0,
+            position_label: None,
+            position_m: None,
         })
     }
 }
@@ -313,6 +333,8 @@ impl CaptureStreamAccumulator {
             peak_abs: self.peak_abs,
             clipped_samples: self.clipped_samples,
             discontinuities: self.discontinuities,
+            position_label: None,
+            position_m: None,
         })
     }
 }

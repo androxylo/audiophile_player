@@ -91,8 +91,13 @@ fn memory_capture_aligns_with_ap_verify_find_alignment_lag() {
 
     let mut cap = MemoryCaptureSource::new("Mock UMIK-1", sr, delayed);
     let stop = AtomicBool::new(false);
-    let recorded = cap.record((n as f64) / f64::from(sr), &stop).unwrap();
+    let recorded = cap
+        .record((n as f64) / f64::from(sr), &stop)
+        .unwrap()
+        .with_position(Some("main_seat".to_string()), Some([2.0, 3.2, 1.0]));
     assert_eq!(recorded.clipped_samples, 0);
+    assert_eq!(recorded.position_label.as_deref(), Some("main_seat"));
+    assert_eq!(recorded.position_m, Some([2.0, 3.2, 1.0]));
 
     let est_lag = find_alignment_lag(&reference, &recorded.samples);
     assert_eq!(
