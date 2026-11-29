@@ -5,8 +5,9 @@ use std::f64::consts::PI;
 use std::sync::atomic::AtomicBool;
 
 use ap_capture::{
-    CaptureSource, MemoryCaptureSource, WasapiCaptureDevice, decode_capture_packet_to_mono_f64,
-    enumerate_wasapi_capture_devices, select_capture_device,
+    CAPTURE_FLAG_DATA_DISCONTINUITY, CAPTURE_FLAG_SILENT, CaptureError, CaptureSource,
+    CaptureStreamAccumulator, MemoryCaptureSource, WasapiCaptureDevice,
+    decode_capture_packet_to_mono_f64, enumerate_wasapi_capture_devices, select_capture_device,
 };
 use ap_verify::analog::find_alignment_lag;
 
@@ -98,6 +99,72 @@ fn memory_capture_aligns_with_ap_verify_find_alignment_lag() {
         est_lag, true_lag as isize,
         "expected lag {true_lag}, got {est_lag}"
     );
+}
+
+#[test]
+fn cap1_cap2_accumulator_rejects_short_captures_aborts_and_midstream_discontinuities() {
+    let mut pkt = Vec::new();
+    for s in [0.25_f32, -0.25_f32] {
+        pkt.extend_from_slice(&s.to_le_bytes());
+    }
+
+    // CAP1: short capture / timeout must return IncompleteCapture, never Ok.
+    let mut short_acc = CaptureStreamAccumulator::new("Mock UMIK-1", 48_000, 1, 32, true, 0, 4);
+    short_acc.push_packet(Some(&pkt), 2, 0).unwrap();
+    let err = short_acc.finish(false, true).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CaptureError::IncompleteCapture {
+                captured_frames: 2,
+                expected_frames: 4,
+                ..
+            }
+        ),
+        "expected IncompleteCapture on timeout, got {err:?}"
+    );
+
+    // CAP1: abort flag returns IncompleteCapture even if frames were captured.
+    let mut abort_acc = CaptureStreamAccumulator::new("Mock UMIK-1", 48_000, 1, 32, true, 0, 2);
+    abort_acc.push_packet(Some(&pkt), 2, 0).unwrap();
+    let err = abort_acc.finish(true, false).unwrap_err();
+    assert!(matches!(err, CaptureError::IncompleteCapture { .. }));
+
+    // CAP2: mid-stream DATA_DISCONTINUITY must return CaptureError::Discontinuity.
+    let mut disc_acc = CaptureStreamAccumulator::new("Mock UMIK-1", 48_000, 1, 32, true, 0, 4);
+    disc_acc.push_packet(Some(&pkt), 2, 0).unwrap();
+    let err = disc_acc
+        .push_packet(Some(&pkt), 2, CAPTURE_FLAG_DATA_DISCONTINUITY)
+        .unwrap_err();
+    assert!(
+        matches!(err, CaptureError::Discontinuity { count: 1, .. }),
+        "expected Discontinuity on mid-stream gap, got {err:?}"
+    );
+
+    // Healthy stream with SILENT packet completes cleanly with discontinuities == 0.
+    let mut ok_acc = CaptureStreamAccumulator::new("Mock UMIK-1", 48_000, 1, 32, true, 0, 4);
+    ok_acc.push_packet(Some(&pkt), 2, 0).unwrap();
+    ok_acc.push_packet(None, 2, CAPTURE_FLAG_SILENT).unwrap();
+    let audio = ok_acc.finish(false, false).unwrap();
+    assert_eq!(audio.samples.len(), 4);
+    assert_eq!(audio.discontinuities, 0);
+}
+
+#[test]
+fn cap3_select_capture_device_excludes_own_virtual_loopback_endpoints() {
+    let devs = vec![
+        WasapiCaptureDevice {
+            friendly_name: "Audiophile Player Virtual Capture (UMIK-1)".to_string(),
+            endpoint_id: "SWD\\MMDEVAPI\\apexclusiveaudio_1".to_string(),
+        },
+        WasapiCaptureDevice {
+            friendly_name: "Line In (Realtek)".to_string(),
+            endpoint_id: "SWD\\MMDEVAPI\\real_mic".to_string(),
+        },
+    ];
+    let picked = select_capture_device(&devs, None).unwrap();
+    assert_eq!(picked.endpoint_id, "SWD\\MMDEVAPI\\real_mic");
+    assert!(select_capture_device(&devs[..1], None).is_err());
 }
 
 #[test]

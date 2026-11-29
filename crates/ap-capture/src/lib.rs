@@ -21,7 +21,7 @@ pub struct WasapiCaptureDevice {
     pub endpoint_id: String,
 }
 
-/// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping diagnostics.
+/// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping & continuity diagnostics.
 #[derive(Debug, Clone)]
 pub struct CapturedAudio {
     pub device_name: String,
@@ -30,6 +30,7 @@ pub struct CapturedAudio {
     pub samples: Vec<f64>,
     pub peak_abs: f64,
     pub clipped_samples: usize,
+    pub discontinuities: usize,
 }
 
 /// Errors produced during capture device enumeration or recording.
@@ -41,6 +42,15 @@ pub enum CaptureError {
         operation: &'static str,
         code: u32,
         detail: String,
+    },
+    Discontinuity {
+        count: usize,
+        detail: String,
+    },
+    IncompleteCapture {
+        captured_frames: usize,
+        expected_frames: usize,
+        reason: String,
     },
     UnsupportedPlatform(String),
 }
@@ -55,6 +65,17 @@ impl fmt::Display for CaptureError {
                 code,
                 detail,
             } => write!(f, "WASAPI capture {operation} failed (0x{code:08x}): {detail}"),
+            Self::Discontinuity { count, detail } => {
+                write!(f, "WASAPI capture discontinuity ({count} event(s)): {detail}")
+            }
+            Self::IncompleteCapture {
+                captured_frames,
+                expected_frames,
+                reason,
+            } => write!(
+                f,
+                "incomplete capture ({captured_frames}/{expected_frames} frames): {reason}"
+            ),
             Self::UnsupportedPlatform(s) => write!(f, "unsupported platform: {s}"),
         }
     }
@@ -115,8 +136,10 @@ impl CaptureSource for MemoryCaptureSource {
         let mut out = Vec::with_capacity(target_len);
         let mut peak_abs = 0.0_f64;
         let mut clipped_samples = 0usize;
+        let mut aborted = false;
         for i in 0..target_len {
             if stop_flag.load(Ordering::Relaxed) {
+                aborted = true;
                 break;
             }
             let s = self.data.get(i).copied().unwrap_or(0.0);
@@ -129,6 +152,13 @@ impl CaptureSource for MemoryCaptureSource {
             }
             out.push(s);
         }
+        if aborted || out.len() < target_len {
+            return Err(CaptureError::IncompleteCapture {
+                captured_frames: out.len(),
+                expected_frames: target_len,
+                reason: "capture aborted before reaching target frames".to_string(),
+            });
+        }
         Ok(CapturedAudio {
             device_name: self.device_name.clone(),
             sample_rate_hz: self.sample_rate_hz,
@@ -136,6 +166,153 @@ impl CaptureSource for MemoryCaptureSource {
             samples: out,
             peak_abs,
             clipped_samples,
+            discontinuities: 0,
+        })
+    }
+}
+
+/// WASAPI `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` bit (0x1).
+pub const CAPTURE_FLAG_DATA_DISCONTINUITY: u32 = 0x1;
+/// WASAPI `AUDCLNT_BUFFERFLAGS_SILENT` bit (0x2).
+pub const CAPTURE_FLAG_SILENT: u32 = 0x2;
+
+/// Platform-independent capture stream accumulator enforcing CAP1 (no silent short captures),
+/// CAP2 (fail on mid-stream `DATA_DISCONTINUITY`), and CAP5 (bounded initial preallocation).
+pub struct CaptureStreamAccumulator {
+    device_name: String,
+    sample_rate_hz: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    is_float: bool,
+    channel_idx: usize,
+    target_frames: usize,
+    samples: Vec<f64>,
+    peak_abs: f64,
+    clipped_samples: usize,
+    discontinuities: usize,
+    packets_seen: usize,
+}
+
+impl CaptureStreamAccumulator {
+    /// Maximum initial vector preallocation (~3.84 MB) so long/high-rate captures grow cleanly
+    /// instead of reserving hundreds of megabytes up front (CAP5).
+    const MAX_INITIAL_PREALLOC_FRAMES: usize = 48_000 * 10;
+
+    pub fn new(
+        device_name: impl Into<String>,
+        sample_rate_hz: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        is_float: bool,
+        channel_idx: usize,
+        target_frames: usize,
+    ) -> Self {
+        Self {
+            device_name: device_name.into(),
+            sample_rate_hz,
+            channels,
+            bits_per_sample,
+            is_float,
+            channel_idx,
+            target_frames: target_frames.max(1),
+            samples: Vec::with_capacity(target_frames.min(Self::MAX_INITIAL_PREALLOC_FRAMES)),
+            peak_abs: 0.0,
+            clipped_samples: 0,
+            discontinuities: 0,
+            packets_seen: 0,
+        }
+    }
+
+    pub fn captured_frames(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.samples.len() >= self.target_frames
+    }
+
+    /// Consume one captured packet. Fails immediately on mid-stream `DATA_DISCONTINUITY` (CAP2)
+    /// or malformed/truncated packet bytes.
+    pub fn push_packet(
+        &mut self,
+        bytes: Option<&[u8]>,
+        num_frames: usize,
+        flags: u32,
+    ) -> Result<(), CaptureError> {
+        let is_discontinuous = (flags & CAPTURE_FLAG_DATA_DISCONTINUITY) != 0;
+        if is_discontinuous && self.packets_seen > 0 {
+            self.discontinuities += 1;
+            return Err(CaptureError::Discontinuity {
+                count: self.discontinuities,
+                detail: format!(
+                    "AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY detected on '{}' at frame {}",
+                    self.device_name,
+                    self.samples.len()
+                ),
+            });
+        }
+        self.packets_seen += 1;
+
+        let take_frames = num_frames.min(self.target_frames.saturating_sub(self.samples.len()));
+        if take_frames == 0 {
+            return Ok(());
+        }
+        if (flags & CAPTURE_FLAG_SILENT) != 0 || bytes.is_none() {
+            self.samples.resize(self.samples.len() + take_frames, 0.0);
+            return Ok(());
+        }
+        decode_capture_packet_to_mono_f64(
+            bytes.unwrap_or(&[]),
+            take_frames,
+            self.channels,
+            self.bits_per_sample,
+            self.is_float,
+            self.channel_idx,
+            &mut self.samples,
+            &mut self.peak_abs,
+            &mut self.clipped_samples,
+        )
+    }
+
+    /// Finalize the stream, rejecting any incomplete, timed-out, aborted, or discontinuous capture
+    /// (CAP1/CAP2).
+    pub fn finish(self, aborted: bool, timed_out: bool) -> Result<CapturedAudio, CaptureError> {
+        if self.discontinuities > 0 {
+            return Err(CaptureError::Discontinuity {
+                count: self.discontinuities,
+                detail: format!(
+                    "capture on '{}' suffered {} discontinuity event(s)",
+                    self.device_name, self.discontinuities
+                ),
+            });
+        }
+        if aborted {
+            return Err(CaptureError::IncompleteCapture {
+                captured_frames: self.samples.len(),
+                expected_frames: self.target_frames,
+                reason: "capture aborted by stop flag".to_string(),
+            });
+        }
+        if self.samples.len() < self.target_frames {
+            let reason = if timed_out {
+                "capture deadline expired before reaching target frame count"
+            } else {
+                "capture stream ended before reaching target frame count"
+            };
+            return Err(CaptureError::IncompleteCapture {
+                captured_frames: self.samples.len(),
+                expected_frames: self.target_frames,
+                reason: reason.to_string(),
+            });
+        }
+        Ok(CapturedAudio {
+            device_name: self.device_name,
+            sample_rate_hz: self.sample_rate_hz,
+            source_channels: self.channels,
+            samples: self.samples,
+            peak_abs: self.peak_abs,
+            clipped_samples: self.clipped_samples,
+            discontinuities: self.discontinuities,
         })
     }
 }
@@ -233,8 +410,19 @@ pub fn enumerate_wasapi_capture_devices() -> Result<Vec<WasapiCaptureDevice>, Ca
     ))
 }
 
+/// Exclude Audiophile Player's own virtual endpoints so auto-selection never measures a digital
+/// loopback instead of the room microphone (CAP3, mirrors `ap-output-win`).
+pub fn is_own_virtual_capture_endpoint(dev: &WasapiCaptureDevice) -> bool {
+    let name = dev.friendly_name.to_ascii_lowercase();
+    let id = dev.endpoint_id.to_ascii_lowercase();
+    id.contains("apexclusiveaudio")
+        || id.contains("aptidaltest")
+        || name.contains("audiophile player")
+}
+
 /// Select a capture device by optional case-insensitive substring filter (defaulting to a UMIK
-/// device if present, otherwise the first active capture device).
+/// device if present, otherwise the first eligible active capture device), excluding Audiophile
+/// Player's own virtual endpoints.
 pub fn select_capture_device(
     devices: &[WasapiCaptureDevice],
     filter: Option<&str>,
@@ -244,15 +432,25 @@ pub fn select_capture_device(
             "no active WASAPI capture devices found".to_string(),
         ));
     }
+    let eligible: Vec<&WasapiCaptureDevice> = devices
+        .iter()
+        .filter(|d| !is_own_virtual_capture_endpoint(d))
+        .collect();
+    if eligible.is_empty() {
+        return Err(CaptureError::DeviceNotFound(
+            "no eligible WASAPI capture devices found (only virtual loopback endpoints present)"
+                .to_string(),
+        ));
+    }
     if let Some(pat) = filter.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = pat.to_ascii_lowercase();
-        if let Some(d) = devices
+        if let Some(d) = eligible
             .iter()
             .find(|d| d.friendly_name.to_ascii_lowercase().contains(&lower))
         {
-            return Ok(d.clone());
+            return Ok((*d).clone());
         }
-        let avail = devices
+        let avail = eligible
             .iter()
             .map(|d| d.friendly_name.as_str())
             .collect::<Vec<_>>()
@@ -261,13 +459,13 @@ pub fn select_capture_device(
             "no capture device matching '{pat}' (available: {avail})"
         )));
     }
-    if let Some(umik) = devices
+    if let Some(umik) = eligible
         .iter()
         .find(|d| d.friendly_name.to_ascii_lowercase().contains("umik"))
     {
-        return Ok(umik.clone());
+        return Ok((*umik).clone());
     }
-    Ok(devices[0].clone())
+    Ok(eligible[0].clone())
 }
 
 /// Live Windows WASAPI microphone capture handle (`eCapture`, e.g. UMIK-1).
@@ -369,9 +567,9 @@ mod win_cap {
     };
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        WAVEFORMATEXTENSIBLE_0,
+        AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
     use windows_sys::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT,
@@ -382,7 +580,8 @@ mod win_cap {
     use windows_sys::core::{GUID, HRESULT};
 
     use super::{
-        CaptureError, CapturedAudio, WasapiCaptureDevice, decode_capture_packet_to_mono_f64,
+        CAPTURE_FLAG_DATA_DISCONTINUITY, CAPTURE_FLAG_SILENT, CaptureError,
+        CaptureStreamAccumulator, CapturedAudio, WasapiCaptureDevice,
     };
 
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -469,7 +668,9 @@ mod win_cap {
                 for mask in [std_mask, 0_u32] {
                     let wf = build_capture_pcm_format(rate_hz, ch, bits, valid_bits, mask);
                     let fmt_ptr = (&wf as *const WAVEFORMATEXTENSIBLE).cast::<WAVEFORMATEX>();
-                    let client = activate_audio_client(dev, device_name).ok()?;
+                    let Ok(client) = activate_audio_client(dev, device_name) else {
+                        continue;
+                    };
                     let hr_sup = unsafe {
                         let vtbl = (*client.as_ptr()).vtbl;
                         ((*vtbl).is_format_supported)(
@@ -789,9 +990,15 @@ mod win_cap {
             })?;
 
         let target_frames = ((duration_s * f64::from(rate_hz)).ceil() as usize).max(1);
-        let mut samples = Vec::with_capacity(target_frames);
-        let mut peak_abs = 0.0_f64;
-        let mut clipped_samples = 0usize;
+        let mut acc = CaptureStreamAccumulator::new(
+            format!("{} [{mode_tag}]", device.friendly_name),
+            rate_hz,
+            channels,
+            bits_per_sample,
+            is_float,
+            channel_idx,
+            target_frames,
+        );
 
         let _started = WasapiStartGuard::start(&client, &device.friendly_name).map_err(|e| {
             CaptureError::Win32 {
@@ -802,11 +1009,17 @@ mod win_cap {
         })?;
 
         let deadline = Instant::now() + Duration::from_secs_f64(duration_s + 2.0);
-        while samples.len() < target_frames
-            && !own_stop.load(Ordering::Relaxed)
-            && !ext_stop.load(Ordering::Relaxed)
-            && Instant::now() < deadline
-        {
+        let mut aborted = false;
+        let mut timed_out = false;
+        while !acc.is_complete() {
+            if own_stop.load(Ordering::Relaxed) || ext_stop.load(Ordering::Relaxed) {
+                aborted = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
             let wait_res = unsafe { WaitForSingleObject(event.raw(), 100) };
             if wait_res != WAIT_OBJECT_0 {
                 continue;
@@ -820,7 +1033,18 @@ mod win_cap {
                         &mut pkt_frames,
                     )
                 };
-                if hr < 0 || pkt_frames == 0 {
+                if hr < 0 {
+                    return Err(CaptureError::Win32 {
+                        operation: "IAudioCaptureClient::GetNextPacketSize",
+                        code: hr as u32,
+                        detail: format!(
+                            "capture stream failed mid-recording on '{}' at frame {}",
+                            device.friendly_name,
+                            acc.captured_frames()
+                        ),
+                    });
+                }
+                if pkt_frames == 0 {
                     break;
                 }
                 let mut data_ptr: *mut u8 = core::ptr::null_mut();
@@ -838,30 +1062,33 @@ mod win_cap {
                     )
                 };
                 if hr < 0 {
-                    break;
+                    return Err(CaptureError::Win32 {
+                        operation: "IAudioCaptureClient::GetBuffer",
+                        code: hr as u32,
+                        detail: format!(
+                            "capture GetBuffer failed mid-recording on '{}' at frame {}",
+                            device.friendly_name,
+                            acc.captured_frames()
+                        ),
+                    });
                 }
 
-                let take_frames = (num_frames as usize).min(target_frames - samples.len());
-                if take_frames > 0 {
-                    if (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0 || data_ptr.is_null() {
-                        samples.resize(samples.len() + take_frames, 0.0);
-                    } else {
-                        let block_align = usize::from(channels) * usize::from(bits_per_sample / 8);
-                        let byte_len = (num_frames as usize) * block_align;
-                        let slice = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
-                        let _ = decode_capture_packet_to_mono_f64(
-                            slice,
-                            take_frames,
-                            channels,
-                            bits_per_sample,
-                            is_float,
-                            channel_idx,
-                            &mut samples,
-                            &mut peak_abs,
-                            &mut clipped_samples,
-                        );
-                    }
+                let mut norm_flags: u32 = 0;
+                if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY as u32)) != 0 {
+                    norm_flags |= CAPTURE_FLAG_DATA_DISCONTINUITY;
                 }
+                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0 {
+                    norm_flags |= CAPTURE_FLAG_SILENT;
+                }
+
+                let push_res = if (norm_flags & CAPTURE_FLAG_SILENT) != 0 || data_ptr.is_null() {
+                    acc.push_packet(None, num_frames as usize, norm_flags)
+                } else {
+                    let block_align = usize::from(channels) * usize::from(bits_per_sample / 8);
+                    let byte_len = (num_frames as usize) * block_align;
+                    let slice = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+                    acc.push_packet(Some(slice), num_frames as usize, norm_flags)
+                };
 
                 unsafe {
                     let vtbl = (*cap_client.as_ptr()).vtbl;
@@ -870,19 +1097,14 @@ mod win_cap {
                         num_frames,
                     );
                 }
-                if samples.len() >= target_frames {
+
+                push_res?;
+                if acc.is_complete() {
                     break;
                 }
             }
         }
 
-        Ok(CapturedAudio {
-            device_name: format!("{} [{mode_tag}]", device.friendly_name),
-            sample_rate_hz: rate_hz,
-            source_channels: channels,
-            samples,
-            peak_abs,
-            clipped_samples,
-        })
+        acc.finish(aborted, timed_out)
     }
 }
