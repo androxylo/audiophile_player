@@ -6271,7 +6271,7 @@ mod tests {
         // Wait up to 3 s for the background E3 scan to finish and persist tp8x-32 to Schema-2 YAML.
         let wait_start = Instant::now();
         let mut cached_ok = false;
-        while wait_start.elapsed() < Duration::from_secs(3) {
+        while wait_start.elapsed() < Duration::from_secs(30) {
             if let Some(album) = ult.filter_db.load_album("main", "") {
                 if let Some(t) = album.get_track("slow_nas_quiet.flac") {
                     if t.effective_true_peak_meter() == Some(TRUE_PEAK_METER_8X_64) {

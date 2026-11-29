@@ -201,10 +201,11 @@ jobs:
           $notesFile = "dist\RELEASE_NOTES.md"
           Set-Content -LiteralPath $notesFile -Value ($noteLines -join "`n") -Encoding UTF8
 
-          gh release view $tag *> $null
+          $repo = $env:GITHUB_REPOSITORY
+          gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-            gh release edit $tag --title "Audiophile Player $tag" --notes-file $notesFile
+            gh release upload $tag --repo $repo @assets --clobber
+            gh release edit $tag --repo $repo --title "Audiophile Player $tag" --notes-file $notesFile
           } else {
-            gh release create $tag @assets --title "Audiophile Player $tag" --notes-file $notesFile
+            gh release create $tag --repo $repo --target $env:GITHUB_SHA @assets --title "Audiophile Player $tag" --notes-file $notesFile
           }
