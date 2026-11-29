@@ -1008,7 +1008,9 @@ mod win_cap {
             }
         })?;
 
-        let deadline = Instant::now() + Duration::from_secs_f64(duration_s + 2.0);
+        // Allow generous slack (+5s and +15% of duration) for USB Exclusive endpoint spin-up and
+        // multi-pass continuous captures (e.g. 37 s 6-pass sweeps) while still bounding a stalled mic.
+        let deadline = Instant::now() + Duration::from_secs_f64(duration_s * 1.15 + 5.0);
         let mut aborted = false;
         let mut timed_out = false;
         while !acc.is_complete() {
