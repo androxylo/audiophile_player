@@ -362,16 +362,21 @@ mod win_cap {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use ap_output_win::wasapi_exclusive::aligned_buffer_duration_hns;
     use ap_output_win::wasapi_exclusive::wasapi_com::{
-        ComGuard, ComPtr, IUnknownVtbl, OwnedEvent, WasapiStartGuard, activate_audio_client,
-        open_endpoint_by_id,
+        ComGuard, ComPtr, IAudioClientRaw, IMMDeviceRaw, IUnknownVtbl, OwnedEvent,
+        WasapiStartGuard, activate_audio_client, open_endpoint_by_id,
     };
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        WAVEFORMATEXTENSIBLE_0,
     };
-    use windows_sys::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows_sys::Win32::Media::KernelStreaming::{
+        KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT,
+        WAVE_FORMAT_EXTENSIBLE,
+    };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     use windows_sys::core::{GUID, HRESULT};
@@ -385,6 +390,191 @@ mod win_cap {
         GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
     const IID_IAUDIO_CAPTURE_CLIENT: GUID =
         GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
+    const IID_IAUDIO_CLIENT2: GUID =
+        GUID::from_u128(0x726778cd_f60a_4eda_82de_e47610cd78aa);
+    const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: i32 = 0x8889_0019_u32 as i32;
+    const AUDCLNT_STREAMOPTIONS_RAW: u32 = 0x1;
+
+    #[repr(C)]
+    struct AudioClientProperties {
+        cb_size: u32,
+        b_is_offload: i32,
+        e_category: u32, // 0 = AudioCategory_Other
+        options: u32,    // 1 = AUDCLNT_STREAMOPTIONS_RAW (bypasses Windows Noise Suppression / APO!)
+    }
+
+    #[repr(C)]
+    struct IAudioClient2Vtbl {
+        // Inherits IUnknown (3) + IAudioClient (12) = 15 methods before IAudioClient2 methods.
+        base_and_client: [*const c_void; 15],
+        is_offload_capable: unsafe extern "system" fn(*mut c_void, u32, *mut i32) -> HRESULT,
+        set_client_properties:
+            unsafe extern "system" fn(*mut c_void, *const AudioClientProperties) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IAudioClient2Raw {
+        vtbl: *const IAudioClient2Vtbl,
+    }
+
+    fn build_capture_pcm_format(
+        sample_rate_hz: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        valid_bits: u16,
+        channel_mask: u32,
+    ) -> WAVEFORMATEXTENSIBLE {
+        let block_align = channels * (bits_per_sample / 8);
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: channels,
+                nSamplesPerSec: sample_rate_hz,
+                nAvgBytesPerSec: sample_rate_hz * u32::from(block_align),
+                nBlockAlign: block_align,
+                wBitsPerSample: bits_per_sample,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: valid_bits,
+            },
+            dwChannelMask: channel_mask,
+            SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+        }
+    }
+
+    /// Try initializing `AUDCLNT_SHAREMODE_EXCLUSIVE` on the capture device (bit-exact raw mic,
+    /// completely bypassing Windows `audiodg.exe` Noise Suppression / Voice Clarity / AGC APOs).
+    fn try_open_exclusive_capture(
+        dev: &ComPtr<IMMDeviceRaw>,
+        device_name: &str,
+        rate_hz: u32,
+        mix_channels: u16,
+    ) -> Option<(ComPtr<IAudioClientRaw>, u16, u16, bool)> {
+        let mut ch_order = vec![mix_channels];
+        for c in [2_u16, 1_u16] {
+            if !ch_order.contains(&c) {
+                ch_order.push(c);
+            }
+        }
+        let bit_candidates: [(u16, u16); 4] = [(24, 24), (32, 24), (32, 32), (16, 16)];
+
+        for &ch in &ch_order {
+            let std_mask = if ch == 1 {
+                SPEAKER_FRONT_CENTER
+            } else {
+                SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+            };
+            for &(bits, valid_bits) in &bit_candidates {
+                for mask in [std_mask, 0_u32] {
+                    let wf = build_capture_pcm_format(rate_hz, ch, bits, valid_bits, mask);
+                    let fmt_ptr = (&wf as *const WAVEFORMATEXTENSIBLE).cast::<WAVEFORMATEX>();
+                    let client = activate_audio_client(dev, device_name).ok()?;
+                    let hr_sup = unsafe {
+                        let vtbl = (*client.as_ptr()).vtbl;
+                        ((*vtbl).is_format_supported)(
+                            client.as_ptr().cast::<c_void>(),
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            fmt_ptr,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    if hr_sup != 0 {
+                        continue;
+                    }
+                    let mut def_period: i64 = 0;
+                    let mut min_period: i64 = 0;
+                    let _ = unsafe {
+                        let vtbl = (*client.as_ptr()).vtbl;
+                        ((*vtbl).get_device_period)(
+                            client.as_ptr().cast::<c_void>(),
+                            &mut def_period,
+                            &mut min_period,
+                        )
+                    };
+                    let req_hns = def_period.max(min_period).max(100_000);
+                    let hr = unsafe {
+                        let vtbl = (*client.as_ptr()).vtbl;
+                        ((*vtbl).initialize)(
+                            client.as_ptr().cast::<c_void>(),
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            req_hns,
+                            req_hns,
+                            fmt_ptr,
+                            core::ptr::null(),
+                        )
+                    };
+                    if hr == 0 {
+                        return Some((client, ch, bits, false));
+                    }
+                    if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                        let mut aligned_frames: u32 = 0;
+                        let hr_sz = unsafe {
+                            let vtbl = (*client.as_ptr()).vtbl;
+                            ((*vtbl).get_buffer_size)(
+                                client.as_ptr().cast::<c_void>(),
+                                &mut aligned_frames,
+                            )
+                        };
+                        drop(client);
+                        if hr_sz >= 0 && aligned_frames > 0 {
+                            let aligned_hns = aligned_buffer_duration_hns(aligned_frames, rate_hz);
+                            if let Ok(fresh) = activate_audio_client(dev, device_name) {
+                                let hr2 = unsafe {
+                                    let vtbl = (*fresh.as_ptr()).vtbl;
+                                    ((*vtbl).initialize)(
+                                        fresh.as_ptr().cast::<c_void>(),
+                                        AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        aligned_hns,
+                                        aligned_hns,
+                                        fmt_ptr,
+                                        core::ptr::null(),
+                                    )
+                                };
+                                if hr2 == 0 {
+                                    return Some((fresh, ch, bits, false));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Best-effort `IAudioClient2::SetClientProperties(AUDCLNT_STREAMOPTIONS_RAW)` to disable
+    /// Windows Shared-Mode mic enhancements / Noise Suppression / Voice Clarity APOs.
+    fn try_enable_raw_shared_mode(client: &ComPtr<IAudioClientRaw>) -> bool {
+        let mut raw2: *mut c_void = core::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = (*client.as_ptr()).vtbl;
+            ((*vtbl).base.query_interface)(
+                client.as_ptr().cast::<c_void>(),
+                &IID_IAUDIO_CLIENT2,
+                &mut raw2,
+            )
+        };
+        if hr < 0 || raw2.is_null() {
+            return false;
+        }
+        let Some(client2) = (unsafe { ComPtr::from_raw(raw2.cast::<IAudioClient2Raw>()) }) else {
+            return false;
+        };
+        let props = AudioClientProperties {
+            cb_size: core::mem::size_of::<AudioClientProperties>() as u32,
+            b_is_offload: 0,
+            e_category: 0, // AudioCategory_Other
+            options: AUDCLNT_STREAMOPTIONS_RAW,
+        };
+        let hr2 = unsafe {
+            let vtbl = (*client2.as_ptr()).vtbl;
+            ((*vtbl).set_client_properties)(client2.as_ptr().cast::<c_void>(), &props)
+        };
+        hr2 >= 0
+    }
 
     #[repr(C)]
     struct IAudioCaptureClientVtbl {
@@ -512,32 +702,48 @@ mod win_cap {
             });
         }
         let wf_guard = CoTaskMemWaveFormat(wf_raw);
-        let (rate_hz, channels, bits_per_sample, is_float) = inspect_wave_format(wf_guard.0);
+        let (rate_hz, mix_channels, mix_bits, mix_is_float) = inspect_wave_format(wf_guard.0);
 
-        // Request 100 ms shared-mode capture buffer with event callback.
-        let hns_buffer_duration: i64 = 1_000_000; // 100 ms in 100-ns units
-        let hr = unsafe {
-            let vtbl = (*client.as_ptr()).vtbl;
-            ((*vtbl).initialize)(
-                client.as_ptr().cast::<c_void>(),
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                hns_buffer_duration,
-                0,
-                wf_guard.0,
-                core::ptr::null(),
-            )
-        };
-        if hr < 0 {
-            return Err(CaptureError::Win32 {
-                operation: "IAudioClient::Initialize(capture)",
-                code: hr as u32,
-                detail: format!(
-                    "failed to initialize capture client for '{}'",
-                    device.friendly_name
-                ),
-            });
-        }
+        // Prefer bit-exact WASAPI Exclusive capture (bypasses Windows Noise Suppression / Voice Clarity APOs!).
+        // Fall back to Shared Mode with AUDCLNT_STREAMOPTIONS_RAW if Exclusive capture is unavailable.
+        let (client, channels, bits_per_sample, is_float, mode_tag) =
+            if let Some((ex_client, ex_ch, ex_bits, ex_float)) =
+                try_open_exclusive_capture(&dev, &device.friendly_name, rate_hz, mix_channels)
+            {
+                drop(client);
+                (ex_client, ex_ch, ex_bits, ex_float, "WASAPI Exclusive")
+            } else {
+                let raw_ok = try_enable_raw_shared_mode(&client);
+                let hns_buffer_duration: i64 = 1_000_000; // 100 ms
+                let hr = unsafe {
+                    let vtbl = (*client.as_ptr()).vtbl;
+                    ((*vtbl).initialize)(
+                        client.as_ptr().cast::<c_void>(),
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        hns_buffer_duration,
+                        0,
+                        wf_guard.0,
+                        core::ptr::null(),
+                    )
+                };
+                if hr < 0 {
+                    return Err(CaptureError::Win32 {
+                        operation: "IAudioClient::Initialize(capture)",
+                        code: hr as u32,
+                        detail: format!(
+                            "failed to initialize capture client for '{}'",
+                            device.friendly_name
+                        ),
+                    });
+                }
+                let tag = if raw_ok {
+                    "WASAPI Shared-RAW"
+                } else {
+                    "WASAPI Shared"
+                };
+                (client, mix_channels, mix_bits, mix_is_float, tag)
+            };
 
         let event = OwnedEvent::create_auto_reset().map_err(|e| CaptureError::Win32 {
             operation: "CreateEventW",
@@ -671,7 +877,7 @@ mod win_cap {
         }
 
         Ok(CapturedAudio {
-            device_name: device.friendly_name.clone(),
+            device_name: format!("{} [{mode_tag}]", device.friendly_name),
             sample_rate_hz: rate_hz,
             source_channels: channels,
             samples,
