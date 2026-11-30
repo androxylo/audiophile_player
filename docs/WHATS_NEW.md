@@ -4,6 +4,14 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.4.0 — Calibrated WASAPI Exclusive Mic Capture (`ap-capture`) & Multi-Position Passthrough
+
+| | |
+|---|---|
+| 🎙️ **New `ap-capture` crate (WASAPI `eCapture` / UMIK-1)** | Added calibrated mono `f64` microphone capture reusing `ap-output-win`'s COM scaffolding, preferring WASAPI Exclusive (`AUDCLNT_SHAREMODE_EXCLUSIVE`) with Shared-RAW fallback (`AUDCLNT_STREAMOPTIONS_RAW`) to bypass Windows mic APOs and Voice Clarity processing. |
+| 🛡️ **CAP1–CAP5 capture integrity hardening** | Added `CaptureStreamAccumulator` enforcing strict capture completeness (rejecting short/timed-out captures), failing immediately on mid-stream `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`, excluding virtual loopback endpoints from mic auto-selection, and bounding initial frame preallocation. |
+| ⏱️ **Long multi-pass capture & position metadata** | Widened Exclusive capture deadline slack (`duration_s * 1.15 + 5.0`) for long 6-pass continuous room-verification sweeps and added optional `position_label` / `position_m` passthrough metadata (`CapturedAudio::with_position`) for multi-position `roomfir` campaigns. |
+
 ## v0.3.0 — Known-Peak Headroom v2, Schema-3 Cache, Exact Gapless & Hardening
 
 | | |
