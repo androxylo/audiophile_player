@@ -110,6 +110,13 @@ flowchart LR
 - 🧪 **Reference DAC:** Schiit Gungnir 2 (Unison USB, NOS, 352.8 / 384 kHz). A native 8fS DAC is still the best match. Lower-rate DACs are supported, but they hear the 8fS chain through one extra (very clean) conversion step.
 - 🐢 **Ultimate mode is CPU-hungry.** The 4M-tap filters take a while to start on a modest PC. A [library scan](docs/GETTING_STARTED.md#scan-your-library-optional) makes later plays faster and exact from the first second.
 
+## 💬 Community & Discussion
+
+Join the ongoing discussion threads covering both **Audiophile Player** and its companion room-correction project **[roomfir](https://github.com/androxylo/roomfir)** (impressions, filter tips, room-correction results, and questions):
+
+- **Super Best Audio Friends (SBAF):** [Opensource Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
+- **Head-Fi:** [Free Audiophile Player — Headless Windows WDM-KS Player, Pure f64 8fS, Up to 4M Taps, UPnP](https://www.head-fi.org/threads/free-audiophile-player-%E2%80%94-headless-windows-wdm-ks-player-pure-f64-8fs-up-to-4m-taps-upnp.982084/)
+
 ## License
 
 Copyright (C) 2026 **androxylo**
