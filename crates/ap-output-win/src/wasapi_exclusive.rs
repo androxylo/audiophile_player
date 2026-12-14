@@ -78,6 +78,10 @@ use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 pub struct WasapiRenderDevice {
     pub friendly_name: String,
     pub endpoint_id: String,
+    /// Immutable Windows audio-adapter friendly name (`PKEY_DeviceInterface_FriendlyName`),
+    /// populated during live COM enumeration so CAP3 virtual-endpoint exclusion still matches
+    /// even when `endpoint_id` is a GUID and the user renames the endpoint (PLY-4).
+    pub adapter_name: Option<String>,
 }
 
 /// Pure, unit-testable computation of the aligned 100-nanosecond period required by
@@ -142,13 +146,21 @@ pub fn classify_wasapi_hr(
 }
 
 /// Exclude Audiophile Player's own virtual exclusive capture endpoint so auto-selection
-/// never loops output back into itself.
+/// never loops output back into itself (CAP3 / PLY-4).
+///
+/// Real Windows WASAPI `endpoint_id` values are opaque GUIDs (`{0.0.0.00000000}.{GUID}`), so
+/// live exclusion checks both the immutable driver adapter name (`PKEY_DeviceInterface_FriendlyName`)
+/// and `friendly_name`, keeping the `endpoint_id` check as a secondary guard for symbolic/SWD IDs.
 fn is_own_virtual_endpoint(dev: &WasapiRenderDevice) -> bool {
-    let name = dev.friendly_name.to_ascii_lowercase();
-    let id = dev.endpoint_id.to_ascii_lowercase();
-    id.contains("apexclusiveaudio")
-        || id.contains("aptidaltest")
-        || name.contains("audiophile player")
+    let matches_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("audiophile player")
+            || lower.contains("apexclusiveaudio")
+            || lower.contains("aptidaltest")
+    };
+    dev.adapter_name.as_deref().is_some_and(matches_marker)
+        || matches_marker(&dev.friendly_name)
+        || matches_marker(&dev.endpoint_id)
 }
 
 /// Pure, unit-testable WASAPI render endpoint selection policy (mirrors `select_wdm_ks_device`).
@@ -1098,6 +1110,12 @@ mod win {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
     };
+    // PKEY_DeviceInterface_FriendlyName = {026E516E-B814-414B-83CD-856D6FEF4822}, pid 2
+    // Immutable audio adapter/driver name (not changed when the user renames the endpoint).
+    const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+        pid: 2,
+    };
 
     #[repr(C)]
     pub struct IUnknownVtbl {
@@ -1431,29 +1449,14 @@ mod win {
         })
     }
 
-    fn read_endpoint_friendly_name(dev: &ComPtr<IMMDeviceRaw>) -> String {
-        let mut store_raw: *mut IPropertyStoreRaw = core::ptr::null_mut();
-        let hr = unsafe {
-            let vtbl = (*dev.as_ptr()).vtbl;
-            ((*vtbl).open_property_store)(dev.as_ptr().cast::<c_void>(), STGM_READ, &mut store_raw)
-        };
-        if hr < 0 {
-            return String::new();
-        }
-        let Some(store) = (unsafe { ComPtr::from_raw(store_raw) }) else {
-            return String::new();
-        };
+    fn read_property_string(store: &ComPtr<IPropertyStoreRaw>, key: &PROPERTYKEY) -> Option<String> {
         let mut pv = PropVariantGuard::zeroed();
         let hr = unsafe {
             let vtbl = (*store.as_ptr()).vtbl;
-            ((*vtbl).get_value)(
-                store.as_ptr().cast::<c_void>(),
-                &PKEY_DEVICE_FRIENDLY_NAME,
-                &mut pv.0,
-            )
+            ((*vtbl).get_value)(store.as_ptr().cast::<c_void>(), key, &mut pv.0)
         };
         if hr < 0 {
-            return String::new();
+            return None;
         }
         unsafe {
             if pv.0.Anonymous.Anonymous.vt == VT_LPWSTR {
@@ -1463,11 +1466,31 @@ mod win {
                     while *p.add(len) != 0 {
                         len += 1;
                     }
-                    return String::from_utf16_lossy(core::slice::from_raw_parts(p, len));
+                    let s = String::from_utf16_lossy(core::slice::from_raw_parts(p, len));
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
                 }
             }
         }
-        String::new()
+        None
+    }
+
+    fn read_endpoint_names(dev: &ComPtr<IMMDeviceRaw>) -> (String, Option<String>) {
+        let mut store_raw: *mut IPropertyStoreRaw = core::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = (*dev.as_ptr()).vtbl;
+            ((*vtbl).open_property_store)(dev.as_ptr().cast::<c_void>(), STGM_READ, &mut store_raw)
+        };
+        if hr < 0 {
+            return (String::new(), None);
+        }
+        let Some(store) = (unsafe { ComPtr::from_raw(store_raw) }) else {
+            return (String::new(), None);
+        };
+        let friendly = read_property_string(&store, &PKEY_DEVICE_FRIENDLY_NAME).unwrap_or_default();
+        let adapter = read_property_string(&store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
+        (friendly, adapter)
     }
 
     fn read_endpoint_id(dev: &ComPtr<IMMDeviceRaw>) -> Result<String, OutputError> {
@@ -1549,7 +1572,7 @@ mod win {
             let Ok(endpoint_id) = read_endpoint_id(&dev) else {
                 continue;
             };
-            let friendly_name = read_endpoint_friendly_name(&dev);
+            let (friendly_name, adapter_name) = read_endpoint_names(&dev);
             let display_name = if friendly_name.is_empty() {
                 endpoint_id.clone()
             } else {
@@ -1558,6 +1581,7 @@ mod win {
             out.push(WasapiRenderDevice {
                 friendly_name: display_name,
                 endpoint_id,
+                adapter_name,
             });
         }
         Ok(out)

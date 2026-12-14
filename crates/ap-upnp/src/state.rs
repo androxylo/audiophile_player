@@ -566,13 +566,60 @@ impl UpnpRendererState {
 
     /// Mark whatever UPnP track is currently active as `PLAYING` on the WDM-KS DAC.
     pub fn engine_mark_playing_current(&self, decoded_duration_s: Option<f64>) {
+        self.engine_mark_playing_current_for_session(decoded_duration_s, None);
+    }
+
+    /// Transport-generation-checked variant of [`Self::engine_mark_playing_current`]: ignores
+    /// stale `TrackStart` notifications when `expected_transport_gen` no longer matches the
+    /// current UPnP transport session (Dual-Repo Review 2 PLY-2).
+    pub fn engine_mark_playing_current_for_session(
+        &self,
+        decoded_duration_s: Option<f64>,
+        expected_transport_gen: Option<u64>,
+    ) {
         let uri = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return;
+                }
+            }
             st.current.as_ref().map(|c| c.uri.clone())
         };
         if let Some(u) = uri {
-            self.engine_mark_playing_with_gen(&u, decoded_duration_s, None);
+            self.engine_mark_playing_with_session(
+                &u,
+                decoded_duration_s,
+                None,
+                expected_transport_gen,
+            );
         }
+    }
+
+    /// Called by the engine when local Web UI / CLI `Resume` restarts a paused UPnP stream
+    /// (Dual-Repo Review 2 PLY-2): bumps and returns a fresh `transport_gen` (and transitions a
+    /// matching `CurrentURI` into `TRANSITIONING`) so any subsequent UPnP `Stop` / `Pause` /
+    /// `SetAVTransportURI` invalidates in-flight `TrackStart` / `EndOfQueue` / `FatalError`
+    /// callbacks from the resumed stream.
+    pub fn engine_begin_local_resume(&self, uri: &str) -> u64 {
+        let mut changed = false;
+        let tgen = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let tgen = Self::bump_transport_gen(&mut st);
+            if st.current.as_ref().is_some_and(|c| c.uri == uri) {
+                if st.transport_state != TransportState::Transitioning {
+                    st.transport_state = TransportState::Transitioning;
+                    changed = true;
+                }
+                st.transport_status = "OK".to_string();
+                st.playing_started_at = None;
+            }
+            tgen
+        };
+        if changed {
+            self.emit_avt_last_change();
+        }
+        tgen
     }
 
     /// Peek `NextURI` for producer-side gapless prefetch WITHOUT prematurely promoting

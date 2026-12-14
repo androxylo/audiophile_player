@@ -56,10 +56,12 @@ fn select_capture_device_prefers_umik_by_default_and_matches_filter() {
         WasapiCaptureDevice {
             friendly_name: "Built-in Mic".to_string(),
             endpoint_id: "id-1".to_string(),
+            adapter_name: Some("Built-in Audio".to_string()),
         },
         WasapiCaptureDevice {
             friendly_name: "Microphone (UMIK-1 Gain: 18dB)".to_string(),
             endpoint_id: "id-2".to_string(),
+            adapter_name: Some("UMIK-1 Gain: 18dB".to_string()),
         },
     ];
     let auto = select_capture_device(&devs, None).unwrap();
@@ -160,16 +162,29 @@ fn cap3_select_capture_device_excludes_own_virtual_loopback_endpoints() {
     let devs = vec![
         WasapiCaptureDevice {
             friendly_name: "Audiophile Player Virtual Capture (UMIK-1)".to_string(),
-            endpoint_id: "SWD\\MMDEVAPI\\apexclusiveaudio_1".to_string(),
+            endpoint_id: "{0.0.1.00000000}.{aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string(),
+            adapter_name: Some("Audiophile Player".to_string()),
+        },
+        WasapiCaptureDevice {
+            // PLY-4: renamed virtual endpoint with opaque GUID ID must still be excluded via
+            // immutable `PKEY_DeviceInterface_FriendlyName` (`adapter_name`).
+            friendly_name: "Custom Studio Mic (UMIK-1)".to_string(),
+            endpoint_id: "{0.0.1.00000000}.{bbbb2222-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string(),
+            adapter_name: Some("Audiophile Player".to_string()),
         },
         WasapiCaptureDevice {
             friendly_name: "Line In (Realtek)".to_string(),
-            endpoint_id: "SWD\\MMDEVAPI\\real_mic".to_string(),
+            endpoint_id: "{0.0.1.00000000}.{cccc3333-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string(),
+            adapter_name: Some("Realtek High Definition Audio".to_string()),
         },
     ];
     let picked = select_capture_device(&devs, None).unwrap();
-    assert_eq!(picked.endpoint_id, "SWD\\MMDEVAPI\\real_mic");
-    assert!(select_capture_device(&devs[..1], None).is_err());
+    assert_eq!(
+        picked.endpoint_id,
+        "{0.0.1.00000000}.{cccc3333-bbbb-cccc-dddd-eeeeeeeeeeee}"
+    );
+    assert!(select_capture_device(&devs[..2], None).is_err());
+    assert!(select_capture_device(&devs, Some("Custom Studio Mic")).is_err());
 }
 
 #[test]

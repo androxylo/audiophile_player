@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct WasapiCaptureDevice {
     pub friendly_name: String,
     pub endpoint_id: String,
+    /// Immutable Windows audio-adapter friendly name (`PKEY_DeviceInterface_FriendlyName`),
+    /// populated during live COM enumeration so CAP3 virtual-endpoint exclusion matches even when
+    /// `endpoint_id` is an opaque Windows GUID and the endpoint was renamed (PLY-4).
+    pub adapter_name: Option<String>,
 }
 
 /// Captured mono audio buffer in pure `f64` (`[-1.0, 1.0]`) with clipping & continuity diagnostics
@@ -421,6 +425,7 @@ pub fn enumerate_wasapi_capture_devices() -> Result<Vec<WasapiCaptureDevice>, Ca
         .map(|d| WasapiCaptureDevice {
             friendly_name: d.friendly_name,
             endpoint_id: d.endpoint_id,
+            adapter_name: d.adapter_name,
         })
         .collect())
 }
@@ -433,13 +438,21 @@ pub fn enumerate_wasapi_capture_devices() -> Result<Vec<WasapiCaptureDevice>, Ca
 }
 
 /// Exclude Audiophile Player's own virtual endpoints so auto-selection never measures a digital
-/// loopback instead of the room microphone (CAP3, mirrors `ap-output-win`).
+/// loopback instead of the room microphone (CAP3 / PLY-4, mirrors `ap-output-win`).
+///
+/// Real Windows WASAPI `endpoint_id` strings are opaque GUIDs (`{0.0.1.00000000}.{GUID}`), so
+/// live exclusion checks both the immutable driver adapter name (`PKEY_DeviceInterface_FriendlyName`)
+/// and `friendly_name`, keeping the `endpoint_id` check as a secondary guard for symbolic/SWD IDs.
 pub fn is_own_virtual_capture_endpoint(dev: &WasapiCaptureDevice) -> bool {
-    let name = dev.friendly_name.to_ascii_lowercase();
-    let id = dev.endpoint_id.to_ascii_lowercase();
-    id.contains("apexclusiveaudio")
-        || id.contains("aptidaltest")
-        || name.contains("audiophile player")
+    let matches_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("audiophile player")
+            || lower.contains("apexclusiveaudio")
+            || lower.contains("aptidaltest")
+    };
+    dev.adapter_name.as_deref().is_some_and(matches_marker)
+        || matches_marker(&dev.friendly_name)
+        || matches_marker(&dev.endpoint_id)
 }
 
 /// Select a capture device by optional case-insensitive substring filter (defaulting to a UMIK

@@ -763,7 +763,10 @@ impl<'a> EngineState<'a> {
                     }
                     PlayDirective::UpnpStream { mut request } => {
                         request.prefetched_next_gen = None;
-                        request.transport_gen = None;
+                        request.transport_gen = self
+                            .upnp_state
+                            .as_deref()
+                            .map(|u| u.engine_begin_local_resume(&request.uri));
                         self.start_directive(PlayDirective::UpnpStream { request }, true);
                         DispatchOutcome::Applied
                     }
@@ -1835,7 +1838,7 @@ fn publish_track_start_ui(
                     upnp_transport_gen,
                 );
             } else {
-                upnp.engine_mark_playing_current(total_duration_s);
+                upnp.engine_mark_playing_current_for_session(total_duration_s, upnp_transport_gen);
             }
         }
     }
@@ -7283,6 +7286,64 @@ mod tests {
         );
         assert!(state.is_paused);
         assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+
+        // 6. Dual-Repo Review 2 PLY-2: local Web UI Resume on paused UPnP stream MUST stamp a
+        //    fresh transport_gen so a subsequent UPnP Stop invalidates buffered TrackStart
+        //    (preventing UPnP state from getting stuck at PLAYING while the engine is paused).
+        assert_eq!(
+            state.dispatch(ControlCommand::Resume),
+            DispatchOutcome::Applied
+        );
+        assert!(!state.is_paused);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+        let (resumed_uri, resumed_gen) = match &state.last_play {
+            PlayDirective::UpnpStream { request } => (
+                request.uri.clone(),
+                request
+                    .transport_gen
+                    .expect("local Resume of UPnP stream must stamp transport_gen"),
+            ),
+            other => panic!("expected UpnpStream after Resume, got {other:?}"),
+        };
+
+        // Control point sends Stop while TrackStart from local Resume is in flight.
+        upnp_state.stop();
+        let pause_after_resume = shared.take_pending_command().unwrap();
+        assert_eq!(pause_after_resume, ControlCommand::PauseUpnp);
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+
+        // Buffered TrackStart (both URI-addressed and fallback current-URI) MUST be ignored!
+        upnp_state.engine_mark_playing_with_session(&resumed_uri, Some(120.0), None, Some(resumed_gen));
+        upnp_state.engine_mark_playing_current_for_session(Some(120.0), Some(resumed_gen));
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Stopped,
+            "PLY-2: stale TrackStart from locally-resumed UPnP stream must not resurrect PLAYING after Stop"
+        );
+        assert_eq!(state.dispatch(pause_after_resume), DispatchOutcome::Applied);
+        assert!(state.is_paused);
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+
+        // Local Resume WITHOUT intervening Stop still transitions cleanly TRANSITIONING -> PLAYING.
+        assert_eq!(
+            state.dispatch(ControlCommand::Resume),
+            DispatchOutcome::Applied
+        );
+        let resumed_gen_2 = match &state.last_play {
+            PlayDirective::UpnpStream { request } => request.transport_gen.unwrap(),
+            other => panic!("expected UpnpStream after second Resume, got {other:?}"),
+        };
+        assert_ne!(resumed_gen_2, resumed_gen);
+        upnp_state.engine_mark_playing_with_session(
+            &resumed_uri,
+            Some(120.0),
+            None,
+            Some(resumed_gen_2),
+        );
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Playing);
 
         upnp_srv.shutdown();
         let _ = std::fs::remove_dir_all(&root);

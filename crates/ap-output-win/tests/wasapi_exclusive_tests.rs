@@ -69,15 +69,25 @@ fn select_wasapi_device_prefers_usb_dac_and_excludes_own_virtual_endpoint() {
     let devices = vec![
         WasapiRenderDevice {
             friendly_name: "Line (Audiophile Player Exclusive)".to_string(),
-            endpoint_id: "{0.0.0.00000000}.{apexclusiveaudio-1}".to_string(),
+            endpoint_id: "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".to_string(),
+            adapter_name: Some("Audiophile Player".to_string()),
+        },
+        WasapiRenderDevice {
+            // PLY-4: user-renamed virtual endpoint with opaque GUID ID is STILL excluded via
+            // immutable `PKEY_DeviceInterface_FriendlyName` (`adapter_name`).
+            friendly_name: "Renamed Virtual DAC (Custom)".to_string(),
+            endpoint_id: "{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".to_string(),
+            adapter_name: Some("Audiophile Player".to_string()),
         },
         WasapiRenderDevice {
             friendly_name: "NVIDIA High Definition Audio (HDMI)".to_string(),
             endpoint_id: "{0.0.0.00000000}.{hdmi-1}".to_string(),
+            adapter_name: Some("NVIDIA High Definition Audio".to_string()),
         },
         WasapiRenderDevice {
             friendly_name: "Speakers (Schiit Gungnir 2 Unison 384)".to_string(),
             endpoint_id: "{0.0.0.00000000}.{usb-dac-1}".to_string(),
+            adapter_name: Some("Gungnir 2 Unison 384".to_string()),
         },
     ];
 
@@ -87,9 +97,11 @@ fn select_wasapi_device_prefers_usb_dac_and_excludes_own_virtual_endpoint() {
     let filtered = select_wasapi_device(&devices, Some("nvidia")).unwrap();
     assert!(filtered.friendly_name.contains("NVIDIA"));
 
-    // Own virtual capture endpoint must never be selectable even when matched by substring.
+    // Own virtual capture endpoint must never be selectable even when matched by substring or renamed.
     let err = select_wasapi_device(&devices, Some("Audiophile Player")).unwrap_err();
     assert!(matches!(err, OutputError::DeviceNotFound(_)));
+    let err_renamed = select_wasapi_device(&devices, Some("Renamed Virtual")).unwrap_err();
+    assert!(matches!(err_renamed, OutputError::DeviceNotFound(_)));
 }
 
 #[test]
