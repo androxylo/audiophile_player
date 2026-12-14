@@ -36,6 +36,10 @@ pub struct UpnpPlayRequest {
     /// `SetNextAVTransportURI` prefetch (`None` for explicit `Play`/`Seek`/`SetAVTransportURI`
     /// restarts of `CurrentURI`, Review #6 Findings #8 & #17).
     pub prefetched_next_gen: Option<u64>,
+    /// Monotonic UPnP transport session generation stamped by `UpnpRendererState` so stale
+    /// engine callbacks (`TrackStart`, `EndOfQueue`, `FatalError`) from a stopped/superseded
+    /// stream can never clobber a newer `SetAVTransportURI` / `Play` / `Stop` transition.
+    pub transport_gen: Option<u64>,
 }
 
 impl Eq for UpnpPlayRequest {}
@@ -70,8 +74,14 @@ pub enum ControlCommand {
     PlayStreamCapture(StreamCaptureRequest),
     /// Skip immediately (with smooth fade-out) to the next track in the active playback mode.
     Next,
-    /// Unified Pause/Stop: fade out cleanly and release the WDM-KS DAC pin immediately.
+    /// Unified Pause/Stop from local Web UI / CLI: fade out cleanly, preempt any active UPnP
+    /// playback, and release the WDM-KS DAC pin immediately.
     Pause,
+    /// UPnP-initiated Pause/Stop (`AVTransport::Stop`, `Pause`, or empty `SetAVTransportURI`):
+    /// stops playback and releases the DAC pin WITHOUT calling `engine_mark_preempted()`, so a
+    /// pipelined `Stop -> SetAVTransportURI -> Play` sequence can never clobber the new track's
+    /// `Transitioning` state back to `Stopped`.
+    PauseUpnp,
     /// Resume playback after Pause / EndOfQueue in the last active mode (no-op if already playing).
     Resume,
 }
@@ -252,6 +262,10 @@ impl SharedControl {
             ControlCommand::Pause => {
                 st.log
                     .push("Command: Pause (stopping playback & releasing DAC driver)");
+            }
+            ControlCommand::PauseUpnp => {
+                st.log
+                    .push("Command: UPnP Pause/Stop (stopping playback & releasing DAC driver)");
             }
             ControlCommand::Resume => {
                 st.log.push("Command: Resume");

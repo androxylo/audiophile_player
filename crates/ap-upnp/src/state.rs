@@ -90,6 +90,7 @@ impl UpnpTrackDescriptor {
             duration_s: self.duration_s,
             seek_offset_s,
             prefetched_next_gen: None,
+            transport_gen: None,
         }
     }
 
@@ -104,6 +105,7 @@ impl UpnpTrackDescriptor {
             duration_s: self.duration_s,
             seek_offset_s: None,
             prefetched_next_gen: Some(next_gen),
+            transport_gen: None,
         }
     }
 }
@@ -127,6 +129,12 @@ struct InnerUpnpState {
     /// Queued `NextURI` paired with its monotonic `SetNextAVTransportURI` generation token.
     next: Option<(u64, UpnpTrackDescriptor)>,
     next_gen_seq: u64,
+    /// Monotonic transport session generation incremented on every transport-changing SOAP action
+    /// (`SetAVTransportURI`, `Play`, active `Seek`, `Stop`, `Pause`, `Next`) and local preemption.
+    /// NOT incremented on `SetNextAVTransportURI` so gapless prefetch stays paired with the active
+    /// session. Prevents stale engine callbacks (`TrackStart`, `EndOfQueue`, `FatalError`) from
+    /// clobbering a newer UPnP transition.
+    transport_gen: u64,
     /// Bounded cache of recently prefetched `(gen, descriptor)` pairs so replacing `NextURI`
     /// (`B -> B2`) after the producer already prefetched `B` still promotes `B` accurately when
     /// `B` becomes audible while keeping `B2` queued in `next` (Review #6 Finding #8).
@@ -160,6 +168,7 @@ impl UpnpRendererState {
                 current: None,
                 next: None,
                 next_gen_seq: 0,
+                transport_gen: 0,
                 prefetched_nexts: VecDeque::new(),
                 playing_started_at: None,
                 accumulated_elapsed_s: 0.0,
@@ -216,14 +225,18 @@ impl UpnpRendererState {
         }
     }
 
+    fn bump_transport_gen(st: &mut InnerUpnpState) -> u64 {
+        st.transport_gen = st.transport_gen.wrapping_add(1).max(1);
+        st.transport_gen
+    }
+
     /// Handle UPnP `AVTransport::SetAVTransportURI`.
     pub fn set_av_transport_uri(&self, uri: String, metadata: String) {
         let trimmed_uri = uri.trim().to_string();
-        let mut play_now: Option<UpnpPlayRequest> = None;
-        let mut stop_now = false;
 
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let tgen = Self::bump_transport_gen(&mut st);
             st.transport_status = "OK".to_string();
             st.playing_started_at = None;
             st.accumulated_elapsed_s = 0.0;
@@ -239,7 +252,7 @@ impl UpnpRendererState {
                 );
                 st.transport_state = TransportState::NoMediaPresent;
                 if was_active {
-                    stop_now = true;
+                    self.control.submit_command(ControlCommand::PauseUpnp);
                 }
             } else {
                 let desc = UpnpTrackDescriptor::from_uri_and_metadata(trimmed_uri, metadata);
@@ -251,7 +264,9 @@ impl UpnpRendererState {
                     // UPnP AVTransport 1.0: SetAVTransportURI while PLAYING transitions directly
                     // to playing the new URI (and any redundant Play right after is idempotent).
                     st.transport_state = TransportState::Transitioning;
-                    play_now = Some(desc.to_play_request());
+                    let mut req = desc.to_play_request();
+                    req.transport_gen = Some(tgen);
+                    self.control.submit_command(ControlCommand::PlayUpnp(req));
                 } else {
                     st.transport_state = TransportState::Stopped;
                 }
@@ -259,11 +274,6 @@ impl UpnpRendererState {
             }
         }
 
-        if let Some(req) = play_now {
-            self.control.submit_command(ControlCommand::PlayUpnp(req));
-        } else if stop_now {
-            self.control.submit_command(ControlCommand::Pause);
-        }
         self.emit_avt_last_change();
     }
 
@@ -291,10 +301,9 @@ impl UpnpRendererState {
     /// Resumes from `accumulated_elapsed_s` when called from `PAUSED_PLAYBACK` (Review #5 #7)
     /// instead of restarting from byte 0.
     pub fn play(&self) -> Result<(), (u16, &'static str)> {
-        let req_to_start: Option<UpnpPlayRequest>;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let (req, resume_offset) = {
+            let (mut req, resume_offset) = {
                 let Some(cur) = st.current.as_ref() else {
                     return Err((701, "Transition not available"));
                 };
@@ -312,15 +321,14 @@ impl UpnpRendererState {
                 };
                 (cur.to_play_request_at(offset), offset)
             };
+            let tgen = Self::bump_transport_gen(&mut st);
             st.transport_state = TransportState::Transitioning;
             st.transport_status = "OK".to_string();
             st.playing_started_at = None;
             if resume_offset.is_none() {
                 st.accumulated_elapsed_s = 0.0;
             }
-            req_to_start = Some(req);
-        }
-        if let Some(req) = req_to_start {
+            req.transport_gen = Some(tgen);
             self.control.submit_command(ControlCommand::PlayUpnp(req));
         }
         self.emit_avt_last_change();
@@ -335,7 +343,6 @@ impl UpnpRendererState {
         let Some(target_s) = crate::xml::parse_upnp_duration(target) else {
             return Err((711, "Illegal seek target"));
         };
-        let play_now: Option<UpnpPlayRequest>;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cur) = st.current.as_ref() else {
@@ -354,7 +361,7 @@ impl UpnpRendererState {
                 st.transport_state,
                 TransportState::Playing | TransportState::Transitioning
             );
-            let req = cur.to_play_request_at(if clamped_s > 0.0 {
+            let mut req = cur.to_play_request_at(if clamped_s > 0.0 {
                 Some(clamped_s)
             } else {
                 None
@@ -362,15 +369,12 @@ impl UpnpRendererState {
             st.accumulated_elapsed_s = clamped_s;
             st.playing_started_at = None;
             if was_active {
+                let tgen = Self::bump_transport_gen(&mut st);
                 st.transport_state = TransportState::Transitioning;
                 st.transport_status = "OK".to_string();
-                play_now = Some(req);
-            } else {
-                play_now = None;
+                req.transport_gen = Some(tgen);
+                self.control.submit_command(ControlCommand::PlayUpnp(req));
             }
-        }
-        if let Some(req) = play_now {
-            self.control.submit_command(ControlCommand::PlayUpnp(req));
         }
         self.emit_avt_last_change();
         Ok(())
@@ -380,6 +384,7 @@ impl UpnpRendererState {
     pub fn stop(&self) {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = Self::bump_transport_gen(&mut st);
             st.next = None;
             st.prefetched_nexts.clear();
             st.playing_started_at = None;
@@ -390,8 +395,8 @@ impl UpnpRendererState {
             } else {
                 TransportState::NoMediaPresent
             };
+            self.control.submit_command(ControlCommand::PauseUpnp);
         }
-        self.control.submit_command(ControlCommand::Pause);
         self.emit_avt_last_change();
     }
 
@@ -399,6 +404,7 @@ impl UpnpRendererState {
     pub fn pause(&self) {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = Self::bump_transport_gen(&mut st);
             if st.transport_state == TransportState::Playing {
                 if let Some(started) = st.playing_started_at.take() {
                     st.accumulated_elapsed_s += started.elapsed().as_secs_f64();
@@ -409,30 +415,30 @@ impl UpnpRendererState {
             } else {
                 TransportState::NoMediaPresent
             };
+            self.control.submit_command(ControlCommand::PauseUpnp);
         }
-        self.control.submit_command(ControlCommand::Pause);
         self.emit_avt_last_change();
     }
 
     /// Handle UPnP `AVTransport::Next` (advances immediately to queued `NextURI` if present).
     pub fn next_track(&self) -> Result<(), (u16, &'static str)> {
-        let promoted = {
+        {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some((_, next)) = st.next.take() else {
                 return Err((701, "Transition not available"));
             };
+            let tgen = Self::bump_transport_gen(&mut st);
             st.prefetched_nexts.clear();
-            let req = next.to_play_request();
+            let mut req = next.to_play_request();
+            req.transport_gen = Some(tgen);
             st.current = Some(next);
             st.transport_state = TransportState::Transitioning;
             st.transport_status = "OK".to_string();
             st.playing_started_at = None;
             st.accumulated_elapsed_s = 0.0;
             st.active_duration_s = None;
-            req
-        };
-        self.control
-            .submit_command(ControlCommand::PlayUpnp(promoted));
+            self.control.submit_command(ControlCommand::PlayUpnp(req));
+        }
         self.emit_avt_last_change();
         Ok(())
     }
@@ -481,9 +487,27 @@ impl UpnpRendererState {
         decoded_duration_s: Option<f64>,
         prefetched_next_gen: Option<u64>,
     ) {
+        self.engine_mark_playing_with_session(uri, decoded_duration_s, prefetched_next_gen, None);
+    }
+
+    /// Transport-generation-checked variant of [`Self::engine_mark_playing_with_gen`]: ignores
+    /// stale `TrackStart` notifications when `expected_transport_gen` no longer matches the
+    /// current UPnP transport session (e.g. after `Stop`, `Pause`, or a newer `SetAVTransportURI`).
+    pub fn engine_mark_playing_with_session(
+        &self,
+        uri: &str,
+        decoded_duration_s: Option<f64>,
+        prefetched_next_gen: Option<u64>,
+        expected_transport_gen: Option<u64>,
+    ) {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return;
+                }
+            }
             if let Some(next_gen) = prefetched_next_gen {
                 let promoted_desc = if st.next.as_ref().is_some_and(|(g, _)| *g == next_gen) {
                     st.prefetched_nexts.retain(|(g, _)| *g != next_gen);
@@ -573,17 +597,34 @@ impl UpnpRendererState {
             }
             st.prefetched_nexts.push_back((next_gen, next.clone()));
         }
-        Some(next.to_play_request_prefetched(next_gen))
+        let mut req = next.to_play_request_prefetched(next_gen);
+        req.transport_gen = Some(st.transport_gen);
+        Some(req)
     }
 
     /// Called by the DSP producer or consumer when advancing immediately to queued `NextURI`:
     /// atomically promotes `NextURI` -> `CurrentURI`.
     pub fn engine_take_next_for_gapless(&self) -> Option<UpnpPlayRequest> {
+        self.engine_take_next_for_gapless_for_gen(None)
+    }
+
+    /// Transport-generation-checked variant of [`Self::engine_take_next_for_gapless`].
+    pub fn engine_take_next_for_gapless_for_gen(
+        &self,
+        expected_transport_gen: Option<u64>,
+    ) -> Option<UpnpPlayRequest> {
         let promoted = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return None;
+                }
+            }
             let (next_gen, next) = st.next.take()?;
+            let tgen = Self::bump_transport_gen(&mut st);
             st.prefetched_nexts.retain(|(g, _)| *g != next_gen);
-            let req = next.to_play_request();
+            let mut req = next.to_play_request();
+            req.transport_gen = Some(tgen);
             st.current = Some(next);
             st.playing_started_at = Some(Instant::now());
             st.accumulated_elapsed_s = 0.0;
@@ -596,9 +637,20 @@ impl UpnpRendererState {
 
     /// Called by the engine when a UPnP stream finishes naturally (EOF with no `NextURI`).
     pub fn engine_mark_finished(&self) {
+        self.engine_mark_finished_for_gen(None);
+    }
+
+    /// Transport-generation-checked variant of [`Self::engine_mark_finished`]: ignores stale
+    /// `EndOfQueue` events after a newer `SetAVTransportURI` / `Play` / `Stop` has already run.
+    pub fn engine_mark_finished_for_gen(&self, expected_transport_gen: Option<u64>) {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return;
+                }
+            }
             st.prefetched_nexts.clear();
             if matches!(
                 st.transport_state,
@@ -620,10 +672,21 @@ impl UpnpRendererState {
     }
 
     /// Called by the engine when opening/decoding a UPnP stream fails.
-    pub fn engine_mark_error(&self, _reason: &str) {
+    pub fn engine_mark_error(&self, reason: &str) {
+        self.engine_mark_error_for_gen(None, reason);
+    }
+
+    /// Transport-generation-checked variant of [`Self::engine_mark_error`]: ignores stale
+    /// `FatalError` events after a newer `SetAVTransportURI` / `Play` / `Stop` has already run.
+    pub fn engine_mark_error_for_gen(&self, expected_transport_gen: Option<u64>, _reason: &str) {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return;
+                }
+            }
             st.transport_status = "ERROR_OCCURRED".to_string();
             if st.transport_state != TransportState::Stopped {
                 st.transport_state = if st.current.is_some() {
@@ -650,6 +713,7 @@ impl UpnpRendererState {
                 st.transport_state,
                 TransportState::Playing | TransportState::Transitioning
             ) {
+                let _ = Self::bump_transport_gen(&mut st);
                 st.transport_state = if st.current.is_some() {
                     TransportState::Stopped
                 } else {

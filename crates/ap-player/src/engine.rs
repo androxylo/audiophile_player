@@ -710,7 +710,8 @@ impl<'a> EngineState<'a> {
                 self.just_skipped_track = true;
                 DispatchOutcome::Applied
             }
-            ControlCommand::Pause => {
+            ControlCommand::Pause | ControlCommand::PauseUpnp => {
+                let from_upnp = matches!(cmd, ControlCommand::PauseUpnp);
                 let was_playing = !self.is_paused;
                 let saved_resume_track = if was_playing {
                     self.last_started_track.clone()
@@ -727,15 +728,19 @@ impl<'a> EngineState<'a> {
                         cap.mark_user_paused(request.generation);
                     }
                 }
-                self.notify_upnp_preempted();
-                let backend = self.shared.output_backend();
-                self.pause_with_message(format!(
-                    "Paused — {backend} stream closed (DAC available to Audirvana)"
-                ));
+                if !from_upnp {
+                    self.notify_upnp_preempted();
+                }
+                if was_playing {
+                    let backend = self.shared.output_backend();
+                    self.pause_with_message(format!(
+                        "Paused — {backend} stream closed (DAC available to Audirvana)"
+                    ));
+                    println!("  [paused] {backend} stream closed (DAC released).");
+                    let _ = io::stdout().flush();
+                }
                 self.resume_track = saved_resume_track;
                 self.paused_at_end_of_queue = false;
-                println!("  [paused] {backend} stream closed (DAC released).");
-                let _ = io::stdout().flush();
                 DispatchOutcome::Applied
             }
             ControlCommand::Resume => {
@@ -758,6 +763,7 @@ impl<'a> EngineState<'a> {
                     }
                     PlayDirective::UpnpStream { mut request } => {
                         request.prefetched_next_gen = None;
+                        request.transport_gen = None;
                         self.start_directive(PlayDirective::UpnpStream { request }, true);
                         DispatchOutcome::Applied
                     }
@@ -1756,6 +1762,7 @@ fn publish_track_start_ui(
     path: &Path,
     upnp_uri: Option<&str>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     report: &ap_dsp::pipeline::PipelineReport,
     total_duration_s: Option<f64>,
@@ -1821,7 +1828,12 @@ fn publish_track_start_ui(
     if mode_label == PlayModeLabel::UpnpRenderer {
         if let Some(upnp) = upnp_state {
             if let Some(uri) = upnp_uri {
-                upnp.engine_mark_playing_with_gen(uri, total_duration_s, upnp_next_gen);
+                upnp.engine_mark_playing_with_session(
+                    uri,
+                    total_duration_s,
+                    upnp_next_gen,
+                    upnp_transport_gen,
+                );
             } else {
                 upnp.engine_mark_playing_current(total_duration_s);
             }
@@ -1884,17 +1896,18 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
 
     match event {
         StreamEvent::EndOfQueue(msg) => {
-            if matches!(state.last_play, PlayDirective::UpnpStream { .. }) {
+            if let PlayDirective::UpnpStream { ref request } = state.last_play {
+                let transport_gen = request.transport_gen;
                 if let Some(next_req) = state
                     .upnp_state
                     .as_deref()
-                    .and_then(UpnpRendererState::engine_take_next_for_gapless)
+                    .and_then(|u| u.engine_take_next_for_gapless_for_gen(transport_gen))
                 {
                     state.start_directive(PlayDirective::UpnpStream { request: next_req }, true);
                     return ConsumerStepResult::Continue;
                 }
                 if let Some(ref upnp) = state.upnp_state {
-                    upnp.engine_mark_finished();
+                    upnp.engine_mark_finished_for_gen(transport_gen);
                 }
             }
             state.pause_with_message(msg);
@@ -1902,9 +1915,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
             state.paused_at_end_of_queue = true;
         }
         StreamEvent::FatalError(msg) => {
-            if matches!(state.last_play, PlayDirective::UpnpStream { .. }) {
+            if let PlayDirective::UpnpStream { ref request } = state.last_play {
+                let transport_gen = request.transport_gen;
                 if let Some(ref upnp) = state.upnp_state {
-                    upnp.engine_mark_error(&msg);
+                    upnp.engine_mark_error_for_gen(transport_gen, &msg);
                 }
             }
             state.pause_with_message(msg);
@@ -2003,6 +2017,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 path,
                 upnp_uri,
                 upnp_next_gen,
+                upnp_transport_gen,
                 mode_label,
                 report,
                 total_duration_s,
@@ -2048,6 +2063,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 &path,
                 upnp_uri.as_deref(),
                 upnp_next_gen,
+                upnp_transport_gen,
                 mode_label,
                 &report,
                 total_duration_s,
@@ -2088,6 +2104,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                 path: next_path,
                                 upnp_uri: next_uri,
                                 upnp_next_gen: next_gen,
+                                upnp_transport_gen: next_tgen,
                                 mode_label: next_mode,
                                 report: next_rep,
                                 total_duration_s: next_dur,
@@ -2100,6 +2117,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                     &next_path,
                                     next_uri.as_deref(),
                                     next_gen,
+                                    next_tgen,
                                     next_mode,
                                     &next_rep,
                                     next_dur,
@@ -2152,6 +2170,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         path: next_path,
                         upnp_uri: next_uri,
                         upnp_next_gen: next_gen,
+                        upnp_transport_gen: next_tgen,
                         mode_label: next_mode,
                         report: next_rep,
                         total_duration_s: next_dur,
@@ -2164,6 +2183,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                             &next_path,
                             next_uri.as_deref(),
                             next_gen,
+                            next_tgen,
                             next_mode,
                             &next_rep,
                             next_dur,
@@ -2621,6 +2641,7 @@ fn run_capture_directive(
                             &PathBuf::from(&label),
                             None,
                             None,
+                            None,
                             PlayModeLabel::StreamCapture,
                             None,
                             g,
@@ -2798,6 +2819,14 @@ fn run_upnp_directive(
             TrackStreamOutcome::Empty(msg)
             | TrackStreamOutcome::Unsupported(msg)
             | TrackStreamOutcome::Failed(msg) => {
+                if ctx.ctrl.epoch() != epoch
+                    || ctx.buf.current_epoch() != epoch
+                    || cancel_flag.load(Ordering::Acquire)
+                {
+                    gapless.clear();
+                    aborted = true;
+                    break;
+                }
                 gapless.update(next_carry, next_pend);
                 eprintln!("  [upnp error] {msg}");
                 ctx.shared.record_action(msg.clone());
@@ -3173,6 +3202,7 @@ fn dispatch_ultimate_source<S, F>(
     next_local_track: Option<(&Path, &Arc<AtomicBool>, &mut NextTrackPreScanner)>,
     upnp_uri: Option<String>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
     gapless: &mut GaplessState,
@@ -3203,6 +3233,7 @@ where
         local_path,
         upnp_uri,
         upnp_next_gen,
+        upnp_transport_gen,
         mode_label,
         total_duration_s,
         &mut gapless.carried_tail,
@@ -3325,6 +3356,7 @@ fn stream_single_track(
             next_local_track.map(|p| (p, epoch_cancel, prescanner)),
             None,
             None,
+            None,
             mode_label,
             total_duration_s,
             gapless,
@@ -3338,6 +3370,7 @@ fn stream_single_track(
         epoch,
         &mut source,
         chosen,
+        None,
         None,
         None,
         mode_label,
@@ -3427,6 +3460,7 @@ fn stream_upnp_request(
                 None,
                 Some(req.uri.clone()),
                 next_gen,
+                req.transport_gen,
                 PlayModeLabel::UpnpRenderer,
                 seg_duration,
                 gapless,
@@ -3441,6 +3475,7 @@ fn stream_upnp_request(
                 &PathBuf::from(&seg_label),
                 Some(&req.uri),
                 next_gen,
+                req.transport_gen,
                 PlayModeLabel::UpnpRenderer,
                 seg_duration,
                 gapless,
@@ -3484,6 +3519,7 @@ fn stream_open_audio_source<S: AudioBlockSource>(
     label_path: &Path,
     upnp_uri: Option<&str>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
     gapless: &mut GaplessState,
@@ -3646,6 +3682,7 @@ fn stream_open_audio_source<S: AudioBlockSource>(
         path: label_path.to_path_buf(),
         upnp_uri: upnp_uri.map(str::to_string),
         upnp_next_gen,
+        upnp_transport_gen,
         mode_label,
         report: session.report().clone(),
         total_duration_s,
@@ -4713,6 +4750,7 @@ mod tests {
                 path: f01.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
@@ -4726,6 +4764,7 @@ mod tests {
                 path: f02.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
@@ -4788,6 +4827,7 @@ mod tests {
                 path: f02.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
@@ -4822,6 +4862,7 @@ mod tests {
                 path: f02,
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
@@ -5322,6 +5363,7 @@ mod tests {
                 path: f02.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(5.0),
@@ -5398,6 +5440,7 @@ mod tests {
                 path: f01.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
@@ -5425,6 +5468,7 @@ mod tests {
                 path: f02.clone(),
                 upnp_uri: None,
         upnp_next_gen: None,
+        upnp_transport_gen: None,
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
@@ -5913,6 +5957,7 @@ mod tests {
                 path: PathBuf::from("a.flac [UPnP FLAC]"),
                 upnp_uri: Some("http://127.0.0.1:59999/a.flac".into()),
                 upnp_next_gen: None,
+                upnp_transport_gen: None,
                 mode_label: PlayModeLabel::UpnpRenderer,
                 report,
                 total_duration_s: Some(10.0),
@@ -7130,5 +7175,116 @@ mod tests {
         ctrl.set(buf.current_epoch(), ProducerDirective::Shutdown);
         prod_h.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upnp_stop_seturi_play_race_does_not_clobber_transitioning_and_ignores_stale_end_events() {
+        use ap_upnp::TransportState;
+        use std::net::Ipv4Addr;
+
+        let root = std::env::temp_dir().join(format!(
+            "ap_cli_upnp_stop_play_race_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        shared.attach_sink_stop_flag(Arc::clone(&stop_flag));
+
+        let mut upnp_srv = UpnpRendererServer::start(
+            shared.clone(),
+            UpnpRendererConfig {
+                friendly_name: "UPnP Stop Play Race Test".to_string(),
+                port: None,
+                bind_ip: Some(Ipv4Addr::LOCALHOST),
+                enable_ssdp: false,
+            },
+        )
+        .unwrap();
+        let upnp_state = Arc::clone(upnp_srv.state());
+
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep0 = buf.current_epoch();
+        let prod_ctrl = ProducerControl::new(ep0, ProducerDirective::Paused);
+
+        // 1. Track A is actively playing.
+        upnp_state.set_av_transport_uri("http://127.0.0.1:59999/a.flac".into(), String::new());
+        upnp_state.play().unwrap();
+        let play_a = shared.take_pending_command().unwrap();
+
+        let mut state = EngineState::with_upnp(
+            ep0,
+            PlayDirective::Random { root: root.clone() },
+            &buf,
+            &prod_ctrl,
+            &shared,
+            Some(Arc::clone(&upnp_state)),
+        );
+        assert_eq!(state.dispatch(play_a), DispatchOutcome::Applied);
+        if let PlayDirective::UpnpStream { ref request } = state.last_play {
+            upnp_state.engine_mark_playing_with_session(
+                &request.uri,
+                Some(120.0),
+                None,
+                request.transport_gen,
+            );
+        }
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Playing);
+
+        // 2. Control point sends Stop (queues PauseUpnp), consumer pops PauseUpnp, AND before
+        //    consumer executes dispatch(PauseUpnp) the control point already sent
+        //    SetAVTransportURI(B) + Play(B) (moving UPnP state to TRANSITIONING).
+        upnp_state.stop();
+        let pause_from_stop = shared.take_pending_command().unwrap();
+        assert_eq!(pause_from_stop, ControlCommand::PauseUpnp);
+
+        upnp_state.set_av_transport_uri("http://127.0.0.1:59999/b.flac".into(), String::new());
+        upnp_state.play().unwrap();
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+
+        // Consumer dispatches the earlier PauseUpnp: MUST pause engine locally WITHOUT calling
+        // engine_mark_preempted() (so Track B stays TRANSITIONING, NOT clobbered to STOPPED!).
+        assert_eq!(state.dispatch(pause_from_stop), DispatchOutcome::Applied);
+        assert!(state.is_paused);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning,
+            "UPnP-initiated Stop must never clobber a newer Play's TRANSITIONING state back to STOPPED"
+        );
+
+        // 3. Redundant PauseUpnp while already paused must be a quiet no-op with no epoch churn.
+        let ep_while_paused = state.active_epoch;
+        assert_eq!(
+            state.dispatch(ControlCommand::PauseUpnp),
+            DispatchOutcome::Applied
+        );
+        assert_eq!(state.active_epoch, ep_while_paused);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+
+        // 4. Consumer pops queued PlayUpnp(B) and starts Track B cleanly.
+        let play_b = shared.take_pending_command().unwrap();
+        assert_eq!(state.dispatch(play_b), DispatchOutcome::Applied);
+        assert!(!state.is_paused);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+
+        // 5. Local Web UI Pause (`ControlCommand::Pause`) MUST still preempt UPnP -> STOPPED.
+        assert_eq!(
+            state.dispatch(ControlCommand::Pause),
+            DispatchOutcome::Applied
+        );
+        assert!(state.is_paused);
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+
+        upnp_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

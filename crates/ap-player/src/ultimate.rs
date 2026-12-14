@@ -343,6 +343,12 @@ fn fail_flushing_prev(
     pending_end: &mut bool,
     msg: String,
 ) -> UltimateStreamResult {
+    if buf.current_epoch() != epoch {
+        *carry = None;
+        *backup = None;
+        *pending_end = false;
+        return UltimateStreamResult::Aborted;
+    }
     if !flush_prev_on_incompatible(pipeline, buf, epoch, carry, backup, pending_end) {
         UltimateStreamResult::Aborted
     } else {
@@ -402,6 +408,9 @@ where
                 break;
             }
             Err(err) => {
+                if is_aborted() || buf.current_epoch() != epoch {
+                    return W0Outcome::Aborted;
+                }
                 return W0Outcome::Failed(format!(
                     "FLAC/stream decode error during W0 on '{}': {err}",
                     display_path.display()
@@ -1312,6 +1321,7 @@ where
         local_path,
         upnp_uri,
         upnp_next_gen,
+        None,
         mode_label,
         duration_hint_s,
         incoming_carryover,
@@ -1338,6 +1348,7 @@ pub(crate) fn stream_track_ultimate_with_w2_hook<S, F, H>(
     local_path: Option<&Path>,
     upnp_uri: Option<String>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     duration_hint_s: Option<f64>,
     incoming_carryover: &mut Option<GaplessCarryover>,
@@ -1363,6 +1374,7 @@ where
         local_path,
         upnp_uri,
         upnp_next_gen,
+        upnp_transport_gen,
         mode_label,
         duration_hint_s,
         incoming_carryover,
@@ -1386,6 +1398,7 @@ fn stream_track_ultimate_inner<S, F>(
     local_path: Option<&Path>,
     upnp_uri: Option<String>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     duration_hint_s: Option<f64>,
     incoming_carryover: &mut Option<GaplessCarryover>,
@@ -1457,6 +1470,7 @@ where
             local_path,
             upnp_uri,
             upnp_next_gen,
+            upnp_transport_gen,
             mode_label,
             total_duration_s,
             incoming_carryover,
@@ -1563,6 +1577,7 @@ where
             local_path,
             upnp_uri,
             upnp_next_gen,
+            upnp_transport_gen,
             mode_label,
             Some(actual_dur_s),
             incoming_carryover,
@@ -1949,6 +1964,7 @@ where
             path: display_path.to_path_buf(),
             upnp_uri,
             upnp_next_gen,
+            upnp_transport_gen,
             mode_label,
             report: session.report().clone(),
             total_duration_s,
@@ -2104,6 +2120,9 @@ where
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    if is_aborted() || buf.current_epoch() != epoch {
+                        return UltimateStreamResult::Aborted;
+                    }
                     let msg = format!(
                         "FLAC/stream decode error during W4 on '{}': {err}",
                         display_path.display()
@@ -2845,6 +2864,7 @@ fn stream_short_track_normal<S, F>(
     local_path: Option<&Path>,
     upnp_uri: Option<String>,
     upnp_next_gen: Option<u64>,
+    upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
     incoming_carryover: &mut Option<GaplessCarryover>,
@@ -3026,6 +3046,9 @@ where
                         break;
                     }
                     Err(err) => {
+                        if is_aborted() || buf.current_epoch() != epoch {
+                            return UltimateStreamResult::Aborted;
+                        }
                         return fail_flushing_prev(
                             pipeline,
                             buf,
@@ -3264,6 +3287,7 @@ where
             path: display_path.to_path_buf(),
             upnp_uri,
             upnp_next_gen,
+            upnp_transport_gen,
             mode_label,
             report: session.report().clone(),
             total_duration_s,
@@ -3318,6 +3342,10 @@ where
                     }
                 }
                 Err(err) => {
+                    if is_aborted() || buf.current_epoch() != epoch {
+                        *panic_backup_carry = None;
+                        return UltimateStreamResult::Aborted;
+                    }
                     eprintln!("  [short track err] {err}");
                     had_error = true;
                     error_warning = Some(err);
@@ -3453,6 +3481,10 @@ where
                 },
                 Ok(None) => break,
                 Err(err) => {
+                    if is_aborted() || buf.current_epoch() != epoch {
+                        *panic_backup_carry = None;
+                        return UltimateStreamResult::Aborted;
+                    }
                     eprintln!("  [short track err] {err}");
                     had_error = true;
                     error_warning = Some(err);
@@ -6851,6 +6883,154 @@ mod tests {
             "CQ2/HP-06: short track with hot ending in REW flush tail must have 0 overs (peak={:+.3} dBFS, G={:+.3} dB)",
             qstats.max_pre_quant_peak_dbfs(),
             rep.headroom.total_gain_db()
+        );
+
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn ultimate_w0_and_w4_http_cancel_returns_aborted_instead_of_failed() {
+        struct CancellingStreamSource {
+            spec: StreamSpec,
+            cancel_at_block: usize,
+            blocks_read: usize,
+            aborted: Arc<AtomicBool>,
+        }
+        impl AudioBlockSource for CancellingStreamSource {
+            fn spec(&self) -> StreamSpec {
+                self.spec
+            }
+            fn total_frames(&self) -> Option<u64> {
+                Some(u64::from(self.spec.sample_rate_hz) * 120)
+            }
+            fn peak_meta(&self) -> ap_core::headroom::TrackPeakMetadata {
+                ap_core::headroom::TrackPeakMetadata::default()
+            }
+            fn is_streaming(&self) -> bool {
+                true
+            }
+            fn read_next_block(
+                &mut self,
+                max_frames: usize,
+            ) -> Result<Option<StereoF64Buffer>, String> {
+                if self.blocks_read >= self.cancel_at_block {
+                    self.aborted.store(true, Ordering::SeqCst);
+                    return Err("streaming FLAC decode error: HTTP stream cancelled".to_string());
+                }
+                self.blocks_read += 1;
+                Ok(Some(StereoF64Buffer {
+                    sample_rate_hz: self.spec.sample_rate_hz,
+                    left: vec![0.05; max_frames],
+                    right: vec![0.05; max_frames],
+                }))
+            }
+        }
+
+        let db_root = std::env::temp_dir().join(format!(
+            "ap_ult_w0_w4_cancel_aborted_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&db_root);
+        let ult = UltimateRuntimeContext::for_test(UltimateConfig::default(), db_root.clone());
+        let pipeline = AudioPipeline::new(UpsamplerPolicy::default()).unwrap();
+        let spec = StreamSpec {
+            sample_rate_hz: 48_000,
+            bits_per_sample: 24,
+            channels: 2,
+        };
+
+        // 1. Cancellation mid-W0 must return UltimateStreamResult::Aborted (NOT Failed!).
+        let buf = BoundedBlockStreamBuffer::new(384_000 * 60);
+        let ep = buf.current_epoch();
+        let aborted_w0 = Arc::new(AtomicBool::new(false));
+        let aborted_w0_cb = Arc::clone(&aborted_w0);
+        let mut src_w0 = CancellingStreamSource {
+            spec,
+            cancel_at_block: 2,
+            blocks_read: 0,
+            aborted: aborted_w0,
+        };
+        let mut carry = None;
+        let mut backup = None;
+        let mut pend = false;
+        let res_w0 = stream_track_ultimate(
+            &pipeline,
+            &ult,
+            &buf,
+            ep,
+            || aborted_w0_cb.load(Ordering::Acquire),
+            &mut src_w0,
+            Path::new("Cody High - Stay Here [UPnP FLAC]"),
+            None,
+            Some("http://127.0.0.1:50000/cody.flac".to_string()),
+            None,
+            PlayModeLabel::UpnpRenderer,
+            Some(120.0),
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            true,
+            16_384,
+        );
+        assert!(
+            matches!(res_w0, UltimateStreamResult::Aborted),
+            "W0 HTTP stream cancellation must return Aborted (not Failed), got {res_w0:?}"
+        );
+
+        // 2. Cancellation mid-W4 must ALSO return UltimateStreamResult::Aborted cleanly!
+        //    Drain `buf2` on a background consumer thread so pushing W2's 30 s blocks does not
+        //    stall on buffer backpressure before reaching W4.
+        let buf2 = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep2 = buf2.current_epoch();
+        let drain_stop = Arc::new(AtomicBool::new(false));
+        let drain_stop_bg = Arc::clone(&drain_stop);
+        let buf2_bg = Arc::clone(&buf2);
+        let drain_h = std::thread::spawn(move || {
+            while !drain_stop_bg.load(Ordering::Acquire) {
+                let _ = buf2_bg.pop_for_epoch_timeout(ep2, Duration::from_millis(20));
+            }
+        });
+        let aborted_w4 = Arc::new(AtomicBool::new(false));
+        let aborted_w4_cb = Arc::clone(&aborted_w4);
+        // 30 s @ 48 kHz = 1_440_000 frames; 1_440_000 / 16_384 = 87.89 -> 88 blocks in W0,
+        // so block 90 cancels cleanly inside W4!
+        let mut src_w4 = CancellingStreamSource {
+            spec,
+            cancel_at_block: 90,
+            blocks_read: 0,
+            aborted: aborted_w4,
+        };
+        let mut carry2 = None;
+        let mut backup2 = None;
+        let mut pend2 = false;
+        let res_w4 = stream_track_ultimate(
+            &pipeline,
+            &ult,
+            &buf2,
+            ep2,
+            || aborted_w4_cb.load(Ordering::Acquire),
+            &mut src_w4,
+            Path::new("James Francies - My Day Will Come [UPnP FLAC]"),
+            None,
+            Some("http://127.0.0.1:50000/james.flac".to_string()),
+            None,
+            PlayModeLabel::UpnpRenderer,
+            Some(120.0),
+            &mut carry2,
+            &mut backup2,
+            &mut pend2,
+            true,
+            16_384,
+        );
+        drain_stop.store(true, Ordering::Release);
+        buf2.close();
+        let _ = drain_h.join();
+        assert!(
+            matches!(res_w4, UltimateStreamResult::Aborted),
+            "W4 HTTP stream cancellation must return Aborted (not Played/Failed), got {res_w4:?}"
         );
 
         let _ = fs::remove_dir_all(&db_root);

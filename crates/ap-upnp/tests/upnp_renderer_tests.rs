@@ -236,7 +236,7 @@ fn serves_description_scpds_and_simulated_foobar2000_soap_session() {
         "<InstanceID>0</InstanceID>",
     );
     assert!(stop.starts_with("HTTP/1.1 200 OK"));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Pause));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::PauseUpnp));
     assert_eq!(srv.state().snapshot().transport_state, TransportState::Stopped);
 
     srv.shutdown();
@@ -378,7 +378,7 @@ fn seek_and_pause_resume_preserve_position_and_per_peer_cap_prevents_starvation(
         "Pause",
         "<InstanceID>0</InstanceID>",
     );
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Pause));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::PauseUpnp));
     assert_eq!(srv.state().snapshot().transport_state, TransportState::PausedPlayback);
 
     let _ = soap_post(
@@ -645,4 +645,67 @@ fn review6_gena_per_sid_strict_seq_ordering_per_peer_cap_and_ssdp_unicast_mx0() 
         parse_msearch_request(mcast_no_mx, &udn).is_none(),
         "multicast M-SEARCH missing MX must still be ignored"
     );
+}
+
+#[test]
+fn stale_engine_callbacks_never_clobber_newer_upnp_transport_generation() {
+    let shared = SharedControl::new(PathBuf::from(r"C:\Music"), "Gungnir 2");
+    let mut srv = UpnpRendererServer::start(
+        shared.clone(),
+        UpnpRendererConfig {
+            friendly_name: "Transport Gen Guard Test".to_string(),
+            port: None,
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            enable_ssdp: false,
+        },
+    )
+    .unwrap();
+    let st = srv.state();
+
+    // Track A starts playing (gen A).
+    st.set_av_transport_uri("http://127.0.0.1:50000/a.flac".into(), String::new());
+    st.play().unwrap();
+    let req_a = match shared.take_pending_command() {
+        Some(ControlCommand::PlayUpnp(r)) => r,
+        other => panic!("expected PlayUpnp(A), got {other:?}"),
+    };
+    let gen_a = req_a.transport_gen.expect("PlayUpnp must stamp transport_gen");
+    st.engine_mark_playing_with_session(&req_a.uri, Some(180.0), None, Some(gen_a));
+    assert_eq!(st.snapshot().transport_state, TransportState::Playing);
+
+    // Control point switches to Track B: Stop -> SetAVTransportURI(B) -> Play.
+    st.stop();
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::PauseUpnp));
+    st.set_av_transport_uri("http://127.0.0.1:50000/b.flac".into(), String::new());
+    st.play().unwrap();
+    let req_b = match shared.take_pending_command() {
+        Some(ControlCommand::PlayUpnp(r)) => r,
+        other => panic!("expected PlayUpnp(B), got {other:?}"),
+    };
+    let gen_b = req_b.transport_gen.expect("PlayUpnp(B) must stamp transport_gen");
+    assert_ne!(gen_a, gen_b);
+    assert_eq!(st.snapshot().transport_state, TransportState::Transitioning);
+
+    // Stale Track A callbacks (EndOfQueue, FatalError, TrackStart) must all be ignored and leave
+    // Track B cleanly in TRANSITIONING with OK status!
+    st.engine_mark_finished_for_gen(Some(gen_a));
+    assert_eq!(st.snapshot().transport_state, TransportState::Transitioning);
+    st.engine_mark_error_for_gen(Some(gen_a), "stale W0 cancel");
+    let snap = st.snapshot();
+    assert_eq!(snap.transport_state, TransportState::Transitioning);
+    assert_eq!(snap.transport_status, "OK");
+    st.engine_mark_playing_with_session(&req_a.uri, Some(180.0), None, Some(gen_a));
+    assert_eq!(st.snapshot().transport_state, TransportState::Transitioning);
+
+    // Track B stops -> stale TrackStart from gen_b must NOT resurrect PLAYING on the same URI!
+    st.stop();
+    assert_eq!(st.snapshot().transport_state, TransportState::Stopped);
+    st.engine_mark_playing_with_session(&req_b.uri, Some(200.0), None, Some(gen_b));
+    assert_eq!(
+        st.snapshot().transport_state,
+        TransportState::Stopped,
+        "stale TrackStart after Stop must not resurrect PLAYING"
+    );
+
+    srv.shutdown();
 }

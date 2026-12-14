@@ -94,6 +94,9 @@ pub enum StreamEvent {
         /// Generation token when this UPnP track came from a gapless `SetNextAVTransportURI`
         /// prefetch (`None` for explicit `Play`/`Seek` restarts of `CurrentURI`, Review #6 #8/#17).
         upnp_next_gen: Option<u64>,
+        /// Monotonic UPnP transport session generation stamped by `UpnpRendererState` so stale
+        /// `TrackStart` notifications from stopped/superseded streams cannot resurrect `PLAYING`.
+        upnp_transport_gen: Option<u64>,
         mode_label: PlayModeLabel,
         report: PipelineReport,
         total_duration_s: Option<f64>,
