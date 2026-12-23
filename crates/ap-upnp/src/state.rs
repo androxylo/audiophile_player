@@ -148,6 +148,10 @@ struct InnerUpnpState {
 /// Thread-safe state hub bridging UPnP SOAP actions, GENA eventing, and the playback engine.
 pub struct UpnpRendererState {
     inner: Mutex<InnerUpnpState>,
+    /// Serializes `render_avt_event_xml()` + `gena.notify_service()` so `LastChange` SEQ numbers
+    /// never reorder snapshots across concurrent HTTP-worker and engine emitters (AP-R3-4).
+    /// Lock order: never acquire `avt_emit_lock` while holding `inner`.
+    avt_emit_lock: Mutex<()>,
     control: Arc<SharedControl>,
     gena: Arc<GenaEventHub>,
     udn: String,
@@ -175,6 +179,7 @@ impl UpnpRendererState {
                 active_duration_s: None,
                 volume_notice_logged: false,
             }),
+            avt_emit_lock: Mutex::new(()),
             control,
             gena,
             udn,
@@ -596,30 +601,106 @@ impl UpnpRendererState {
         }
     }
 
-    /// Called by the engine when local Web UI / CLI `Resume` restarts a paused UPnP stream
-    /// (Dual-Repo Review 2 PLY-2): bumps and returns a fresh `transport_gen` (and transitions a
-    /// matching `CurrentURI` into `TRANSITIONING`) so any subsequent UPnP `Stop` / `Pause` /
-    /// `SetAVTransportURI` invalidates in-flight `TrackStart` / `EndOfQueue` / `FatalError`
-    /// callbacks from the resumed stream.
-    pub fn engine_begin_local_resume(&self, uri: &str) -> u64 {
-        let mut changed = false;
-        let tgen = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let tgen = Self::bump_transport_gen(&mut st);
-            if st.current.as_ref().is_some_and(|c| c.uri == uri) {
-                if st.transport_state != TransportState::Transitioning {
-                    st.transport_state = TransportState::Transitioning;
-                    changed = true;
-                }
-                st.transport_status = "OK".to_string();
-                st.playing_started_at = None;
+    /// Return the current monotonic `transport_gen` token.
+    pub fn current_transport_gen(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).transport_gen
+    }
+
+    /// Build a fresh [`UpnpPlayRequest`] from `CurrentURI` when it matches `uri` (and
+    /// `expected_transport_gen`, if supplied) so `EngineState::last_play` stays in sync across
+    /// gapless `NextURI` promotions (AP-R3-1).
+    pub fn current_play_request_for_uri(
+        &self,
+        uri: &str,
+        expected_transport_gen: Option<u64>,
+    ) -> Option<UpnpPlayRequest> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = expected_transport_gen {
+            if st.transport_gen != exp {
+                return None;
             }
-            tgen
-        };
-        if changed {
-            self.emit_avt_last_change();
         }
-        tgen
+        let cur = st.current.as_ref().filter(|c| c.uri == uri)?;
+        let mut req = cur.to_play_request();
+        req.transport_gen = Some(st.transport_gen);
+        Some(req)
+    }
+
+    /// Look up the [`UpnpPlayRequest`] for a prefetched gapless track (used when a deferred DAC
+    /// probe forces a re-render before `publish_track_start_ui` promotes it to `current`).
+    pub fn engine_play_request_for_prefetched(
+        &self,
+        uri: &str,
+        next_gen: u64,
+        expected_transport_gen: Option<u64>,
+    ) -> Option<UpnpPlayRequest> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = expected_transport_gen {
+            if st.transport_gen != exp {
+                return None;
+            }
+        }
+        let prefetched = if let Some((_, desc)) = st.next.as_ref().filter(|(g, _)| *g == next_gen) {
+            Some(desc)
+        } else {
+            st.prefetched_nexts
+                .iter()
+                .find(|(g, _)| *g == next_gen)
+                .map(|(_, desc)| desc)
+        };
+        let mut req = if let Some(desc) = prefetched {
+            desc.to_play_request_prefetched(next_gen)
+        } else if let Some(cur) = st.current.as_ref().filter(|c| c.uri == uri) {
+            cur.to_play_request()
+        } else {
+            return None;
+        };
+        req.transport_gen = Some(st.transport_gen);
+        Some(req)
+    }
+
+    /// Called by the engine when local Web UI / CLI `Resume` restarts a paused UPnP stream
+    /// (Dual-Repo Review 2 PLY-2 + AP-R3-1/2/3): checks `expected_transport_gen`, requires
+    /// `STOPPED` or `PAUSED_PLAYBACK` with no queued control command, reconciles `seek_offset_s`
+    /// with `accumulated_elapsed_s`, bumps `transport_gen`, transitions `CurrentURI` into
+    /// `TRANSITIONING`, and returns the authoritative [`UpnpPlayRequest`].
+    pub fn engine_begin_local_resume_current(
+        &self,
+        expected_transport_gen: Option<u64>,
+    ) -> Option<UpnpPlayRequest> {
+        let req = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_transport_gen {
+                if st.transport_gen != exp {
+                    return None;
+                }
+            }
+            if !matches!(
+                st.transport_state,
+                TransportState::Stopped | TransportState::PausedPlayback
+            ) {
+                return None;
+            }
+            if self.control.has_pending_command() {
+                return None;
+            }
+            let cur = st.current.as_ref()?.clone();
+            let resume_offset = if st.accumulated_elapsed_s > 0.05 {
+                Some(st.accumulated_elapsed_s)
+            } else {
+                None
+            };
+            let tgen = Self::bump_transport_gen(&mut st);
+            st.transport_state = TransportState::Transitioning;
+            st.transport_status = "OK".to_string();
+            st.playing_started_at = None;
+            st.accumulated_elapsed_s = resume_offset.unwrap_or(0.0);
+            let mut req = cur.to_play_request_at(resume_offset);
+            req.transport_gen = Some(tgen);
+            req
+        };
+        self.emit_avt_last_change();
+        Some(req)
     }
 
     /// Peek `NextURI` for producer-side gapless prefetch WITHOUT prematurely promoting
@@ -752,9 +833,11 @@ impl UpnpRendererState {
     }
 
     /// Called by the engine when local Web UI commands pre-empt active UPnP playback.
-    pub fn engine_mark_preempted(&self) {
+    /// Returns the resulting `transport_gen` captured under `self.inner` so a subsequent local
+    /// `Resume` can detect intervening control-point transitions (AP-R3-3).
+    pub fn engine_mark_preempted(&self) -> u64 {
         let mut changed = false;
-        {
+        let tgen = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 st.transport_state,
@@ -772,10 +855,12 @@ impl UpnpRendererState {
                 st.accumulated_elapsed_s = 0.0;
                 changed = true;
             }
-        }
+            st.transport_gen
+        };
         if changed {
             self.emit_avt_last_change();
         }
+        tgen
     }
 
     /// Render the GENA `e:propertyset` XML containing `LastChange` for `AVTransport:1`.
@@ -860,6 +945,7 @@ impl UpnpRendererState {
     }
 
     fn emit_avt_last_change(&self) {
+        let _emit_guard = self.avt_emit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let xml = self.render_avt_event_xml();
         self.gena.notify_service(GenaService::AvTransport, xml);
     }

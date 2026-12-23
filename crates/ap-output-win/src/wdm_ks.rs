@@ -3818,3 +3818,92 @@ mod tests {
         assert_eq!(i32::from_le_bytes(dst[4..8].try_into().unwrap()), -0x0001_0000);
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    //! Stage-3 review: MSB-aligned i32 frames -> encode_frames_into -> decode_wire_frames.
+    use super::{DacWireFormat, WireDitherState, decode_wire_frames, encode_frames_into};
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    const ALL: [DacWireFormat; 4] = [
+        DacWireFormat::Int32,
+        DacWireFormat::Int24In32,
+        DacWireFormat::Int24Packed,
+        DacWireFormat::Int16,
+    ];
+
+    fn grid_mask(fmt: DacWireFormat) -> i32 {
+        match fmt {
+            DacWireFormat::Int32 => -1,
+            DacWireFormat::Int24In32 | DacWireFormat::Int24Packed => !0xFF,
+            DacWireFormat::Int16 => !0xFFFF,
+        }
+    }
+
+    fn roundtrip(frames: &[[i32; 2]], fmt: DacWireFormat) -> Vec<[i32; 2]> {
+        let mut dst = vec![0u8; frames.len() * fmt.bytes_per_frame()];
+        let mut dither = WireDitherState::default();
+        let n = encode_frames_into(&mut dst, frames, fmt, &mut dither);
+        assert_eq!(n, dst.len());
+        decode_wire_frames(&dst, fmt).unwrap()
+    }
+
+    #[test]
+    fn review_roundtrip_wire_on_grid_frames_bit_perfect_all_formats() {
+        let mut rng = XorShift(0x1357_9bdf_2468_ace0);
+        for fmt in ALL {
+            let m = grid_mask(fmt);
+            let mut frames: Vec<[i32; 2]> = vec![
+                [i32::MIN, i32::MAX & m],
+                [0, -1 & m],
+                [1i32.wrapping_shl(32 - (fmt.bytes_per_sample() as u32 * 8).min(32)) & m, i32::MIN],
+                [(-(1i32 << 23)) << 8 & m, ((1i32 << 23) - 1) << 8 & m], // 24-bit extremes
+                [i32::from(i16::MIN) << 16, i32::from(i16::MAX) << 16],
+            ];
+            for _ in 0..4096 {
+                frames.push([(rng.next() as i32) & m, ((rng.next() >> 32) as i32) & m]);
+            }
+            let back = roundtrip(&frames, fmt);
+            assert_eq!(back, frames, "{fmt:?} on-grid roundtrip");
+        }
+    }
+
+    #[test]
+    fn review_roundtrip_wire_off_grid_frames_within_dither_bound() {
+        let mut rng = XorShift(0xfeed_face);
+        for fmt in [DacWireFormat::Int24In32, DacWireFormat::Int24Packed, DacWireFormat::Int16] {
+            let step = f64::from(!grid_mask(fmt) as u32 + 1);
+            let mut frames: Vec<[i32; 2]> = vec![[i32::MAX, i32::MIN], [i32::MIN + 1, i32::MAX - 1]];
+            for _ in 0..4096 {
+                frames.push([rng.next() as i32, (rng.next() >> 32) as i32]);
+            }
+            let back = roundtrip(&frames, fmt);
+            for (a, b) in frames.iter().zip(&back) {
+                for ch in 0..2 {
+                    assert_eq!(b[ch] & !grid_mask(fmt), 0, "{fmt:?} output off grid");
+                    let err = (f64::from(b[ch]) - f64::from(a[ch])).abs();
+                    assert!(err <= 1.5 * step, "{fmt:?}: {} -> {} (err {} LSB)", a[ch], b[ch], err / step);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_wire_decode_rejects_partial_frames_and_accepts_empty() {
+        for fmt in ALL {
+            assert_eq!(decode_wire_frames(&[], fmt).unwrap(), Vec::<[i32; 2]>::new());
+            assert!(decode_wire_frames(&vec![0u8; fmt.bytes_per_frame() + 1], fmt).is_err());
+        }
+    }
+}

@@ -1980,3 +1980,69 @@ mod redirect_tests {
         assert_eq!(next.path_and_query, "/music/track2.flac");
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    //! Stage-3 review: encode integer/float samples -> private wire decoders -> compare.
+    use super::{WavSampleEncoding, decode_lpcm_be, decode_wav_sample};
+
+    #[test]
+    fn review_roundtrip_wav_int_samples_all_16bit_and_8bit_values() {
+        for s in i16::MIN..=i16::MAX {
+            let v = decode_wav_sample(&s.to_le_bytes(), WavSampleEncoding::PcmI16Le);
+            assert_eq!(v * 32_768.0, f64::from(s));
+        }
+        for b in 0u8..=255 {
+            let v = decode_wav_sample(&[b], WavSampleEncoding::PcmU8);
+            assert_eq!(v * 128.0, f64::from(b as i32 - 128));
+        }
+    }
+
+    #[test]
+    fn review_roundtrip_wav_24_32_bit_sign_extension() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut vals24: Vec<i32> = vec![-(1 << 23), -(1 << 23) + 1, -1, 0, 1, (1 << 23) - 1];
+        let mut vals32: Vec<i32> = vec![i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX];
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            vals24.push(((x as i32) << 8) >> 8);
+            vals32.push((x >> 32) as i32);
+        }
+        for s in vals24 {
+            let le = s.to_le_bytes();
+            let v = decode_wav_sample(&le[..3], WavSampleEncoding::PcmI24Le);
+            assert_eq!(v * 8_388_608.0, f64::from(s), "24-bit LE {s}");
+            let be = s.to_be_bytes();
+            let v = decode_lpcm_be(&be[1..4], 3);
+            assert_eq!(v * 8_388_608.0, f64::from(s), "24-bit BE {s}");
+        }
+        for s in vals32 {
+            let v = decode_wav_sample(&s.to_le_bytes(), WavSampleEncoding::PcmI32Le);
+            assert_eq!(v * 2_147_483_648.0, f64::from(s));
+        }
+        for s in [i16::MIN, -1, 0, 1, i16::MAX] {
+            assert_eq!(decode_lpcm_be(&s.to_be_bytes(), 2) * 32_768.0, f64::from(s));
+        }
+    }
+
+    #[test]
+    fn review_roundtrip_wav_float_samples_bit_exact_and_non_finite_zeroed() {
+        let floats64: [f64; 9] = [0.0, -0.0, 1.0, -1.0, 1e-310, -5e-324, 0.123456789, 2.5, -1e300];
+        for f in floats64 {
+            let v = decode_wav_sample(&f.to_le_bytes(), WavSampleEncoding::Float64Le);
+            assert_eq!(v.to_bits(), f.to_bits(), "{f}");
+            let f32v = f as f32;
+            if !f32v.is_finite() {
+                continue; // -1e300 overflows f32; non-finite handling is checked below
+            }
+            let v = decode_wav_sample(&f32v.to_le_bytes(), WavSampleEncoding::Float32Le);
+            assert_eq!(v.to_bits(), (f32v as f64).to_bits(), "{f32v}");
+        }
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(decode_wav_sample(&f.to_le_bytes(), WavSampleEncoding::Float64Le), 0.0);
+            assert_eq!(decode_wav_sample(&(f as f32).to_le_bytes(), WavSampleEncoding::Float32Le), 0.0);
+        }
+    }
+}

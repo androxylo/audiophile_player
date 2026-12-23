@@ -302,6 +302,12 @@ impl SharedControl {
         st.pending_commands.pop_front()
     }
 
+    /// Returns `true` if any control command is currently queued for the engine consumer.
+    pub fn has_pending_command(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !st.pending_commands.is_empty()
+    }
+
     /// Block cleanly at 0% CPU while paused until either a new command or process shutdown arrives.
     pub fn wait_for_command_or_shutdown(&self) -> Option<ControlCommand> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());

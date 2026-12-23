@@ -172,9 +172,9 @@ pub(crate) fn parse_flow_map(raw: &str, line_no: usize) -> Result<Vec<(String, S
 }
 
 /// Normalize a relative POSIX-style library path (`/` separators, no leading/trailing `/`, no `.` or `..`).
+/// Preserves leading/trailing spaces and literal backslashes in filenames (T3-AP-6).
 pub fn normalize_rel_path(raw: &str) -> String {
-    let replaced = raw.trim().replace('\\', "/");
-    let parts: Vec<&str> = replaced
+    let parts: Vec<&str> = raw
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
@@ -463,8 +463,7 @@ impl LibraryManifest {
 /// Split `"root:rel/path"` into `("root", "rel/path")` (defaults to `("main", key)` when no root
 /// prefix is given; Windows drive letters like `"D:/..."` are NOT split as root names).
 pub fn split_root_key(key: &str) -> (&str, String) {
-    let trimmed = key.trim();
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
+    if let Some((prefix, rest)) = key.split_once(':') {
         // A valid root name is >= 2 ASCII alphanumeric/underscore/hyphen chars (not a 1-letter drive).
         if prefix.len() >= 2
             && prefix
@@ -474,7 +473,7 @@ pub fn split_root_key(key: &str) -> (&str, String) {
             return (prefix, normalize_rel_path(rest));
         }
     }
-    ("main", normalize_rel_path(trimmed))
+    ("main", normalize_rel_path(key))
 }
 
 /// One track's machine-written analysis inside a Schema-2 per-album YAML file.
@@ -562,7 +561,11 @@ impl AlbumTrackAnalysis {
             md5: entry.file.streaminfo_md5.clone(),
             size: entry.file.size,
             mtime_unix_s: entry.file.mtime_unix_s,
-            seconds: entry.scan.duration_s,
+            seconds: if entry.scan.duration_s.is_finite() {
+                entry.scan.duration_s
+            } else {
+                0.0
+            },
             head_hash,
             sample_rate: entry.file.sample_rate,
             bits: entry.file.bits,
@@ -576,15 +579,25 @@ impl AlbumTrackAnalysis {
             hf_noise: entry.results.ultrasonic_noise_detected.clone(),
             lossy_origin: entry.results.lossy_origin_suspected,
             deemphasis: entry.results.deemphasis_flag,
-            lufs: entry.results.integrated_lufs,
-            sample_peak: entry.results.sample_peak,
+            lufs: entry.results.integrated_lufs.filter(|v| v.is_finite()),
+            sample_peak: if entry.results.sample_peak.is_finite() {
+                entry.results.sample_peak
+            } else {
+                0.0
+            },
             // Review #10 §1.3 (I2): never stamp 4x analyzer peaks into Schema-3 cache entries;
             // callers explicitly populate `true_peak_dbtp` + `true_peak_meter = tp8x-64` from
             // `GatedPeakScanner`.
             true_peak_dbtp: None,
             true_peak_meter: None,
             clipped_runs: entry.results.clipped_runs,
-            post_chain_peaks: entry.results.post_chain_peaks.clone(),
+            post_chain_peaks: entry
+                .results
+                .post_chain_peaks
+                .iter()
+                .filter(|p| p.peak_dbfs.is_finite())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -740,9 +753,14 @@ impl AlbumAnalysisFile {
                 Some(h) => format!(", head_hash: {}", yaml_quote(h)),
                 None => String::new(),
             };
+            let seconds = if t.seconds.is_finite() {
+                t.seconds
+            } else {
+                0.0
+            };
             s.push_str(&format!(
-                "    id: {{ md5: {md5_s}, size: {}, mtime: {}, seconds: {:.3}{head_part} }}\n",
-                t.size, t.mtime_unix_s, t.seconds
+                "    id: {{ md5: {md5_s}, size: {}, mtime: {}, seconds: {seconds:.3}{head_part} }}\n",
+                t.size, t.mtime_unix_s
             ));
 
             let feff_part = match t.effective_nyquist_hz {
@@ -784,16 +802,26 @@ impl AlbumAnalysisFile {
                 Some(m) => format!(", meter: {}", yaml_quote(m)),
                 None => String::new(),
             };
+            let sample_peak = if t.sample_peak.is_finite() {
+                t.sample_peak
+            } else {
+                0.0
+            };
             s.push_str(&format!(
-                "    loudness: {{ lufs: {lufs_s}, sample_peak: {:.6}, true_peak_dbtp: {tp_s}{meter_part}, clipped_runs: {} }}\n",
-                t.sample_peak, t.clipped_runs
+                "    loudness: {{ lufs: {lufs_s}, sample_peak: {sample_peak:.6}, true_peak_dbtp: {tp_s}{meter_part}, clipped_runs: {} }}\n",
+                t.clipped_runs
             ));
 
-            if t.post_chain_peaks.is_empty() {
+            let finite_peaks: Vec<&PostChainPeakEntry> = t
+                .post_chain_peaks
+                .iter()
+                .filter(|p| p.peak_dbfs.is_finite())
+                .collect();
+            if finite_peaks.is_empty() {
                 s.push_str("    post_chain_peaks: []\n");
             } else {
                 s.push_str("    post_chain_peaks:\n");
-                for p in &t.post_chain_peaks {
+                for p in finite_peaks {
                     s.push_str(&format!(
                         "      - {{ upsampler: {}, f_eff_hz: {}, out_hz: {}, deemph: {}, hf_noise: {}, rew: {}, peak_dbfs: {:.10} }}\n",
                         yaml_quote(&p.key.upsampler),

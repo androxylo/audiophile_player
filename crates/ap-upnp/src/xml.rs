@@ -26,6 +26,12 @@ pub fn xml_escape(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}' => out.push('\u{FFFD}'),
             c => out.push(c),
         }
     }
@@ -281,11 +287,15 @@ pub fn parse_didl_lite(didl_xml: &str) -> DidlTrackMetadata {
 
 /// Format seconds as UPnP `HH:MM:SS` (e.g. `00:03:45`).
 pub fn format_upnp_duration(seconds: f64) -> String {
+    const MAX_UPNP_DURATION_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
     if !seconds.is_finite() || seconds <= 0.0 {
         return "00:00:00".to_string();
     }
-    let total = seconds.floor() as u64;
-    let hrs = (total / 3600).min(99);
+    if seconds >= MAX_UPNP_DURATION_SECS as f64 {
+        return "99:59:59".to_string();
+    }
+    let total = (seconds.floor() as u64).min(MAX_UPNP_DURATION_SECS);
+    let hrs = total / 3600;
     let mins = (total % 3600) / 60;
     let secs = total % 60;
     format!("{hrs:02}:{mins:02}:{secs:02}")
@@ -303,8 +313,15 @@ pub fn parse_upnp_duration(raw: &str) -> Option<f64> {
             let hh = h.parse::<f64>().ok()?;
             let mm = m.parse::<f64>().ok()?;
             let ss = s.parse::<f64>().ok()?;
-            if hh >= 0.0 && mm >= 0.0 && ss >= 0.0 {
-                Some(hh * 3600.0 + mm * 60.0 + ss)
+            if hh.is_finite()
+                && mm.is_finite()
+                && ss.is_finite()
+                && hh >= 0.0
+                && mm >= 0.0
+                && ss >= 0.0
+            {
+                let total = hh * 3600.0 + mm * 60.0 + ss;
+                total.is_finite().then_some(total)
             } else {
                 None
             }
@@ -312,8 +329,9 @@ pub fn parse_upnp_duration(raw: &str) -> Option<f64> {
         [m, s] => {
             let mm = m.parse::<f64>().ok()?;
             let ss = s.parse::<f64>().ok()?;
-            if mm >= 0.0 && ss >= 0.0 {
-                Some(mm * 60.0 + ss)
+            if mm.is_finite() && ss.is_finite() && mm >= 0.0 && ss >= 0.0 {
+                let total = mm * 60.0 + ss;
+                total.is_finite().then_some(total)
             } else {
                 None
             }

@@ -263,6 +263,9 @@ struct EngineState<'a> {
     /// True when paused because the queue naturally reached `EndOfQueue` (so `Resume` in
     /// `Sequential` mode restarts from track 1 instead of immediately hitting `EndOfQueue` again).
     paused_at_end_of_queue: bool,
+    /// UPnP `transport_gen` observed when transitioning to paused/stopped so a subsequent local
+    /// `Resume` refuses to clobber a concurrent control-point `Stop`/`Play` (AP-R3-3).
+    paused_upnp_gen: Option<u64>,
     /// True after a `Next` skip until the next track actually starts playing, so rapid chained
     /// `Next` clicks advance past a pre-buffered front `TrackStart` without double-skipping on
     /// a late `Next` right after a natural track end.
@@ -368,6 +371,7 @@ impl<'a> EngineState<'a> {
             last_started_track: None,
             resume_track: None,
             paused_at_end_of_queue: false,
+            paused_upnp_gen: None,
             just_skipped_track: awaiting_first,
             pending_flush_skips: 0,
             awaiting_post_skip_start: awaiting_first,
@@ -423,8 +427,7 @@ impl<'a> EngineState<'a> {
             PlayDirective::SingleFile { file } => {
                 self.start_directive(PlayDirective::SingleFile { file }, true);
             }
-            PlayDirective::UpnpStream { mut request } => {
-                request.prefetched_next_gen = None;
+            PlayDirective::UpnpStream { request } => {
                 self.start_directive(PlayDirective::UpnpStream { request }, true);
             }
             PlayDirective::StreamCapture { request } => {
@@ -469,6 +472,7 @@ impl<'a> EngineState<'a> {
         }
         self.resume_track = None;
         self.paused_at_end_of_queue = false;
+        self.paused_upnp_gen = None;
         // Review #3 Finding #20: for PlaySequential / PlayRandom, we have not started playing the
         // first track yet, so a Next arriving before Track 1 plays should advance past Track 1
         // (dropping any buffered TrackStart(01) or restarting with skip_count=1) rather than
@@ -552,11 +556,33 @@ impl<'a> EngineState<'a> {
         }
     }
 
-    fn notify_upnp_preempted(&self) {
+    fn notify_upnp_preempted(&self) -> Option<u64> {
         if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
             if let Some(ref upnp) = self.upnp_state {
-                upnp.engine_mark_preempted();
+                return Some(upnp.engine_mark_preempted());
             }
+        }
+        None
+    }
+
+    fn sync_last_play_for_upnp_transition(
+        &mut self,
+        uri: &str,
+        transport_gen: Option<u64>,
+    ) {
+        if !matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
+            return;
+        }
+        if let Some(upnp) = self.upnp_state.as_deref() {
+            if let Some(req) = upnp.current_play_request_for_uri(uri, transport_gen) {
+                self.last_play = PlayDirective::UpnpStream { request: req };
+            }
+        } else if let PlayDirective::UpnpStream { ref mut request } = self.last_play {
+            request.uri = uri.to_string();
+            request.display_name = uri.to_string();
+            request.seek_offset_s = None;
+            request.prefetched_next_gen = None;
+            request.transport_gen = transport_gen;
         }
     }
 
@@ -728,9 +754,15 @@ impl<'a> EngineState<'a> {
                         cap.mark_user_paused(request.generation);
                     }
                 }
-                if !from_upnp {
-                    self.notify_upnp_preempted();
-                }
+                let paused_upnp_gen = if !from_upnp {
+                    self.notify_upnp_preempted()
+                } else if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
+                    self.upnp_state
+                        .as_deref()
+                        .map(|u| u.current_transport_gen())
+                } else {
+                    None
+                };
                 if was_playing {
                     let backend = self.shared.output_backend();
                     self.pause_with_message(format!(
@@ -741,6 +773,9 @@ impl<'a> EngineState<'a> {
                 }
                 self.resume_track = saved_resume_track;
                 self.paused_at_end_of_queue = false;
+                if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
+                    self.paused_upnp_gen = paused_upnp_gen;
+                }
                 DispatchOutcome::Applied
             }
             ControlCommand::Resume => {
@@ -762,13 +797,24 @@ impl<'a> EngineState<'a> {
                         DispatchOutcome::Rejected
                     }
                     PlayDirective::UpnpStream { mut request } => {
-                        request.prefetched_next_gen = None;
-                        request.transport_gen = self
-                            .upnp_state
-                            .as_deref()
-                            .map(|u| u.engine_begin_local_resume(&request.uri));
-                        self.start_directive(PlayDirective::UpnpStream { request }, true);
-                        DispatchOutcome::Applied
+                        if let Some(upnp) = self.upnp_state.as_deref() {
+                            let Some(resumed_req) =
+                                upnp.engine_begin_local_resume_current(self.paused_upnp_gen)
+                            else {
+                                return DispatchOutcome::Rejected;
+                            };
+                            self.start_directive(
+                                PlayDirective::UpnpStream {
+                                    request: resumed_req,
+                                },
+                                true,
+                            );
+                            DispatchOutcome::Applied
+                        } else {
+                            request.prefetched_next_gen = None;
+                            self.start_directive(PlayDirective::UpnpStream { request }, true);
+                            DispatchOutcome::Applied
+                        }
                     }
                     PlayDirective::SingleFile { file } => {
                         self.start_directive(PlayDirective::SingleFile { file }, true);
@@ -1911,6 +1957,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 }
                 if let Some(ref upnp) = state.upnp_state {
                     upnp.engine_mark_finished_for_gen(transport_gen);
+                    state.paused_upnp_gen = Some(upnp.current_transport_gen());
                 }
             }
             state.pause_with_message(msg);
@@ -1922,6 +1969,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 let transport_gen = request.transport_gen;
                 if let Some(ref upnp) = state.upnp_state {
                     upnp.engine_mark_error_for_gen(transport_gen, &msg);
+                    state.paused_upnp_gen = Some(upnp.current_transport_gen());
                 }
             }
             state.pause_with_message(msg);
@@ -2049,6 +2097,20 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                     expected.sample_rate_hz,
                                     expected.wire_format.label()
                                 );
+                                if mode_label == PlayModeLabel::UpnpRenderer {
+                                    if let (Some(ng), Some(uri)) = (upnp_next_gen, upnp_uri.as_deref()) {
+                                        if let Some(req) = state.upnp_state.as_deref().and_then(|u| {
+                                            u.engine_play_request_for_prefetched(
+                                                uri,
+                                                ng,
+                                                upnp_transport_gen,
+                                            )
+                                        }) {
+                                            state.last_play =
+                                                PlayDirective::UpnpStream { request: req };
+                                        }
+                                    }
+                                }
                                 state.rerender_current_track(path);
                                 return ConsumerStepResult::Continue;
                             }
@@ -2071,6 +2133,11 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 &report,
                 total_duration_s,
             );
+            if mode_label == PlayModeLabel::UpnpRenderer && upnp_next_gen.is_some() {
+                if let Some(ref uri) = upnp_uri {
+                    state.sync_last_play_for_upnp_transition(uri, upnp_transport_gen);
+                }
+            }
 
             // Review #4 Finding #20 & Review #5 Finding #19 + Review #10 EN2:
             // Keep the hardware sink open continuously across same-epoch, same-rate, same-wire-format
@@ -2086,13 +2153,14 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 let hit_track_end = Arc::new(AtomicBool::new(false));
                 let hit_end_cb = Arc::clone(&hit_track_end);
                 let stream_done = AtomicBool::new(false);
-                let crossed_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+                let crossed_tracks: Mutex<Vec<(PathBuf, Option<(String, Option<u64>)>)>> =
+                    Mutex::new(Vec::new());
                 let active_wire_fmt = report.wire_format;
                 let upnp_ref = state.upnp_state.as_deref();
 
                 let play_res = thread::scope(|s| {
                     let done_ref = &stream_done;
-                    let crossed_ref = &crossed_paths;
+                    let crossed_ref = &crossed_tracks;
                     let obs = s.spawn(move || {
                         loop {
                             let Some(ev) = stream_buf
@@ -2125,10 +2193,17 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                     &next_rep,
                                     next_dur,
                                 );
+                                let upnp_tx = if next_mode == PlayModeLabel::UpnpRenderer
+                                    && next_gen.is_some()
+                                {
+                                    next_uri.map(|u| (u, next_tgen))
+                                } else {
+                                    None
+                                };
                                 crossed_ref
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push(next_path);
+                                    .push((next_path, upnp_tx));
                             }
                         }
                     });
@@ -2191,14 +2266,23 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                             &next_rep,
                             next_dur,
                         );
-                        crossed_paths
+                        let upnp_tx =
+                            if next_mode == PlayModeLabel::UpnpRenderer && next_gen.is_some() {
+                                next_uri.map(|u| (u, next_tgen))
+                            } else {
+                                None
+                            };
+                        crossed_tracks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .push(next_path);
+                            .push((next_path, upnp_tx));
                     }
                 }
-                for p in crossed_paths.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                for (p, upnp_tx) in crossed_tracks.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     state.record_anchor(p.clone());
+                    if let Some((uri, tgen)) = upnp_tx {
+                        state.sync_last_play_for_upnp_transition(&uri, tgen);
+                    }
                     active_track_path = p;
                 }
                 stream_buf.drain_deferred_drops();
@@ -7346,6 +7430,171 @@ mod tests {
             Some(resumed_gen_2),
         );
         assert_eq!(upnp_state.snapshot().transport_state, TransportState::Playing);
+
+        upnp_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upnp_local_resume_handles_gapless_position_and_race_r3() {
+        use ap_upnp::TransportState;
+        use std::net::Ipv4Addr;
+
+        let root = std::env::temp_dir().join(format!(
+            "ap_cli_upnp_r3_local_resume_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let shared = SharedControl::new(root.clone(), "Test DAC");
+        let mut upnp_srv = UpnpRendererServer::start(
+            shared.clone(),
+            UpnpRendererConfig {
+                friendly_name: "UPnP R3 Local Resume Test".to_string(),
+                port: None,
+                bind_ip: Some(Ipv4Addr::LOCALHOST),
+                enable_ssdp: false,
+            },
+        )
+        .unwrap();
+        let upnp_state = Arc::clone(upnp_srv.state());
+
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep0 = buf.current_epoch();
+        let prod_ctrl = ProducerControl::new(ep0, ProducerDirective::Paused);
+        let mut state = EngineState::with_upnp(
+            ep0,
+            PlayDirective::Random { root: root.clone() },
+            &buf,
+            &prod_ctrl,
+            &shared,
+            Some(Arc::clone(&upnp_state)),
+        );
+
+        let uri_a = "http://127.0.0.1:59999/a.flac";
+        let uri_b = "http://127.0.0.1:59999/b.flac";
+        let didl_dur = |dur: &str| {
+            format!(
+                "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><res duration=\"{dur}\">x</res></item></DIDL-Lite>"
+            )
+        };
+
+        // AP-R3-1: gapless handoff A -> B, then local Pause -> Resume must restart B, not A.
+        upnp_state.set_av_transport_uri(uri_a.into(), didl_dur("0:05:00"));
+        upnp_state.play().unwrap();
+        let play_a = shared.take_pending_command().unwrap();
+        assert_eq!(state.dispatch(play_a), DispatchOutcome::Applied);
+        if let PlayDirective::UpnpStream { ref request } = state.last_play {
+            upnp_state.engine_mark_playing_with_session(
+                &request.uri,
+                Some(300.0),
+                None,
+                request.transport_gen,
+            );
+        }
+
+        upnp_state.set_next_av_transport_uri(uri_b.into(), didl_dur("0:04:00"));
+        let pre_b = upnp_state.engine_peek_next_for_prefetch(None).unwrap();
+        upnp_state.engine_mark_playing_with_session(
+            &pre_b.uri,
+            Some(240.0),
+            pre_b.prefetched_next_gen,
+            pre_b.transport_gen,
+        );
+        state.sync_last_play_for_upnp_transition(&pre_b.uri, pre_b.transport_gen);
+
+        assert_eq!(state.dispatch(ControlCommand::Pause), DispatchOutcome::Applied);
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+        assert_eq!(state.dispatch(ControlCommand::Resume), DispatchOutcome::Applied);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+        let resumed_b = match &state.last_play {
+            PlayDirective::UpnpStream { request } => request.clone(),
+            other => panic!("expected UpnpStream after Resume, got {other:?}"),
+        };
+        assert_eq!(resumed_b.uri, uri_b);
+        assert_eq!(resumed_b.seek_offset_s, None);
+        upnp_state.engine_mark_playing_with_session(
+            &resumed_b.uri,
+            Some(240.0),
+            None,
+            resumed_b.transport_gen,
+        );
+        let snap = upnp_state.snapshot();
+        assert_eq!(snap.transport_state, TransportState::Playing);
+        assert_eq!(snap.current.as_ref().unwrap().uri, uri_b);
+
+        // AP-R3-2 (a): UPnP Pause preserves elapsed_s; local Resume matches RelTime.
+        std::thread::sleep(Duration::from_millis(120));
+        upnp_state.pause();
+        let pause_upnp = shared.take_pending_command().unwrap();
+        assert_eq!(state.dispatch(pause_upnp), DispatchOutcome::Applied);
+        let paused_rel = upnp_state.snapshot().elapsed_s;
+        assert!(paused_rel >= 0.08, "expected elapsed >= 0.08, got {paused_rel}");
+        assert_eq!(state.dispatch(ControlCommand::Resume), DispatchOutcome::Applied);
+        let resumed_paused = match &state.last_play {
+            PlayDirective::UpnpStream { request } => request.clone(),
+            other => panic!("expected UpnpStream after Resume, got {other:?}"),
+        };
+        let off = resumed_paused
+            .seek_offset_s
+            .expect("local Resume from PAUSED_PLAYBACK must carry seek_offset_s");
+        assert!((off - paused_rel).abs() < 0.05);
+        upnp_state.engine_mark_playing_with_session(
+            &resumed_paused.uri,
+            Some(240.0),
+            None,
+            resumed_paused.transport_gen,
+        );
+        assert!((upnp_state.snapshot().elapsed_s - off).abs() < 0.25);
+
+        // AP-R3-2 (b): Seek(90s) -> local Pause (preempt zeroes elapsed) -> Resume starts at 0.
+        upnp_state.seek("REL_TIME", "00:01:30").unwrap();
+        let seek_cmd = shared.take_pending_command().unwrap();
+        assert_eq!(state.dispatch(seek_cmd), DispatchOutcome::Applied);
+        if let PlayDirective::UpnpStream { ref request } = state.last_play {
+            upnp_state.engine_mark_playing_with_session(
+                &request.uri,
+                Some(240.0),
+                None,
+                request.transport_gen,
+            );
+        }
+        assert_eq!(state.dispatch(ControlCommand::Pause), DispatchOutcome::Applied);
+        assert_eq!(state.dispatch(ControlCommand::Resume), DispatchOutcome::Applied);
+        let resumed_after_preempt = match &state.last_play {
+            PlayDirective::UpnpStream { request } => request.clone(),
+            other => panic!("expected UpnpStream after Resume, got {other:?}"),
+        };
+        assert_eq!(resumed_after_preempt.seek_offset_s, None);
+        upnp_state.engine_mark_playing_with_session(
+            &resumed_after_preempt.uri,
+            Some(240.0),
+            None,
+            resumed_after_preempt.transport_gen,
+        );
+        assert!(upnp_state.snapshot().elapsed_s < 0.5);
+
+        // AP-R3-3: CP Stop or Play arriving while paused causes Resume to be rejected cleanly.
+        assert_eq!(state.dispatch(ControlCommand::Pause), DispatchOutcome::Applied);
+        upnp_state.stop();
+        let gen_after_stop = upnp_state.current_transport_gen();
+        assert_eq!(state.dispatch(ControlCommand::Resume), DispatchOutcome::Rejected);
+        assert!(state.is_paused);
+        assert_eq!(upnp_state.snapshot().transport_state, TransportState::Stopped);
+        assert_eq!(upnp_state.current_transport_gen(), gen_after_stop);
+        let _ = shared.take_pending_command();
+
+        upnp_state.play().unwrap();
+        let gen_after_play = upnp_state.current_transport_gen();
+        assert_eq!(state.dispatch(ControlCommand::Resume), DispatchOutcome::Rejected);
+        assert!(state.is_paused);
+        assert_eq!(
+            upnp_state.snapshot().transport_state,
+            TransportState::Transitioning
+        );
+        assert_eq!(upnp_state.current_transport_gen(), gen_after_play);
 
         upnp_srv.shutdown();
         let _ = std::fs::remove_dir_all(&root);
