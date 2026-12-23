@@ -4,6 +4,16 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.4.1 — UPnP Race & Resume Fixes, Virtual Capture Exclusion & Hardening
+
+| | |
+|---|---|
+| 📡 **UPnP transport-generation & gapless resume fixes** | Prevented `Stop`/`Pause` → `Play` state clobbers and stale `TrackStart`/`EndOfQueue`/`FatalError` callbacks via monotonic `transport_gen` tracking and serialized `PauseUpnp` routing (`7271084`). Stamped `transport_gen` on local `Resume` (`PLY-2`), kept `last_play` synced across gapless `NextURI` promotions, reconciled `seek_offset_s` with `accumulated_elapsed_s`, refused local resume across concurrent control-point transitions (`AP-R3-1..3`), and serialized `LastChange` GENA `SEQ` emission (`AP-R3-4`). |
+| 🛑 **Clean W0/W4 HTTP cancel handling** | Checked abort/epoch state on streaming FLAC decode error arms so intentional UPnP cancellations report `Aborted` instead of spurious `W0` / `W4` decode error logs. |
+| 🎙️ **Capture virtual endpoint exclusion (`PLY-4`)** | Read immutable `PKEY_DeviceInterface_FriendlyName` alongside `PKEY_Device_FriendlyName` and excluded the player's own virtual endpoint by adapter name and friendly name even with opaque GUID IDs or user-renamed devices. |
+| 🛡️ **Filter DB, XML & duration sanitization (`T3-AP-1..6`)** | Preserved leading/trailing spaces and literal backslashes in `normalize_rel_path`/`split_root_key`, filtered non-finite floats when serializing analysis entries, replaced XML 1.0 invalid control characters with `U+FFFD`, and clamped/validated UPnP duration formatting and parsing. |
+| 🧪 **Non-Windows build gates & Stage-3 review tests** | Fixed non-Windows stubs, Windows-only test gates, and `approx_constant` (`B-1..B-4`), added Stage-3 roundtrip review tests across core, control, DSP, source, player, UPnP, WASAPI, and capture, and linked the SBAF and Head-Fi community threads in `README.md`. |
+
 ## v0.4.0 — Calibrated WASAPI Exclusive Mic Capture (`ap-capture`) & Multi-Position Passthrough
 
 | | |
