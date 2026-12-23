@@ -586,7 +586,7 @@ mod tests {
             ("ok", JsonValue::from(true)),
             ("count", JsonValue::from(42_i64)),
             ("neg", JsonValue::from(-7_i64)),
-            ("pi", JsonValue::from(3.14159_f64)),
+            ("pi", JsonValue::from(std::f64::consts::PI)),
             ("empty", JsonValue::Null),
             ("path", JsonValue::from(r#"D:\Music\Mahler\01 "Adagio".flac"#)),
             (

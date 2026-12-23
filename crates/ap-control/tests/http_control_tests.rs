@@ -1030,6 +1030,7 @@ fn stalled_root_renders_full_control_html_with_pause_and_never_starves_other_vol
     let _ = fs::remove_dir_all(&local_dir);
 }
 
+#[cfg(windows)]
 #[test]
 fn review5_post_play_actions_render_html_control_page_on_timeout_and_volume_key_isolates_links() {
     // Review #5 Finding #31 + follow-up to Review #4 #3:

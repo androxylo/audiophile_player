@@ -1265,6 +1265,7 @@ fn write_response(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn fs_volume_key_isolates_reparse_targets_to_destination_volume_and_caps_cycles() {
         let reader = |p: &Path| -> Option<PathBuf> {

@@ -4242,10 +4242,12 @@ mod tests {
     fn single_file_next_builds_folder_only_sequential_cursor_after_file() {
         let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
         let ep0 = buf.current_epoch();
-        let file = PathBuf::from(r"C:\Music\Album\02.flac");
+        let root_dir = PathBuf::from("music");
+        let album_dir = root_dir.join("album");
+        let file = album_dir.join("02.flac");
         let init = PlayDirective::SingleFile { file: file.clone() };
         let ctrl = ProducerControl::new(ep0, ProducerDirective::Active(init.clone()));
-        let shared = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        let shared = SharedControl::new(root_dir, "Test DAC");
 
         let mut state = EngineState::new(ep0, init, &buf, &ctrl, &shared);
         state.dispatch(ControlCommand::Next);
@@ -4257,7 +4259,7 @@ mod tests {
                 folder_only,
                 ..
             } => {
-                assert_eq!(root, &PathBuf::from(r"C:\Music\Album"));
+                assert_eq!(root, &album_dir);
                 assert_eq!(start_after.as_ref(), Some(&file));
                 assert!(*folder_only);
             }

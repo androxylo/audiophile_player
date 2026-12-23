@@ -15,6 +15,8 @@
 //! the DAC. If Audirvana or another exclusive player holds the DAC, `OutputError::DeviceBusy`
 //! is reported clearly without falling back to the Windows mixer.
 
+#![cfg(windows)]
+
 use std::sync::Mutex;
 use std::time::Duration;
 

@@ -1232,24 +1232,30 @@ mod tests {
         );
 
         // CS2: config rejects writable DB/choices paths inside music_dir.
-        let bad_toml = r#"
-[player]
-music_dir = 'C:\Users\demo\Music'
-[filters]
-choices_file = 'C:\Users\demo\Music\my-filters.yaml'
-"#;
+        #[cfg(windows)]
+        let (music_dir, choices_path, db_dir) = (
+            r"C:\Users\demo\Music",
+            r"C:\Users\demo\Music\my-filters.yaml",
+            r"C:\Users\demo\Music\filterdb",
+        );
+        #[cfg(not(windows))]
+        let (music_dir, choices_path, db_dir) = (
+            "/tmp/demo/music",
+            "/tmp/demo/music/my-filters.yaml",
+            "/tmp/demo/music/filterdb",
+        );
+        let bad_toml = format!(
+            "\n[player]\nmusic_dir = '{music_dir}'\n[filters]\nchoices_file = '{choices_path}'\n"
+        );
         assert!(
-            ap_core::config::PlayerConfig::from_toml_str(bad_toml).is_err(),
+            ap_core::config::PlayerConfig::from_toml_str(&bad_toml).is_err(),
             "CS2: choices_file inside music_dir must be rejected"
         );
-        let bad_db_toml = r#"
-[player]
-music_dir = 'C:\Users\demo\Music'
-[filters]
-dir = 'C:\Users\demo\Music\filterdb'
-"#;
+        let bad_db_toml = format!(
+            "\n[player]\nmusic_dir = '{music_dir}'\n[filters]\ndir = '{db_dir}'\n"
+        );
         assert!(
-            ap_core::config::PlayerConfig::from_toml_str(bad_db_toml).is_err(),
+            ap_core::config::PlayerConfig::from_toml_str(&bad_db_toml).is_err(),
             "CS2: filters.dir inside music_dir must be rejected"
         );
 

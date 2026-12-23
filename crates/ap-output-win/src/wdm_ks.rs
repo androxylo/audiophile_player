@@ -100,7 +100,7 @@ pub fn probe_ks_device_format(
     _sample_rate_hz: u32,
     _wire_format: DacWireFormat,
 ) -> Result<(), OutputError> {
-    Err(OutputError::Other(
+    Err(OutputError::DeviceNotFound(
         "WDM-KS probing is only supported on Windows".to_string(),
     ))
 }
