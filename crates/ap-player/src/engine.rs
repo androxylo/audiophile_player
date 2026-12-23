@@ -4989,24 +4989,28 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
 
         let shared = SharedControl::new(dir.clone(), "Mock DAC");
-        let server = ControlServer::start(shared.clone(), None).unwrap();
-        let upnp_srv = UpnpRendererServer::start(
-            shared.clone(),
-            UpnpRendererConfig {
-                friendly_name: "Teardown Test Renderer".to_string(),
-                port: None,
-                bind_ip: Some(Ipv4Addr::LOCALHOST),
-                enable_ssdp: false,
-            },
-        )
-        .unwrap();
-        let upnp_port = upnp_srv.port();
-        let url = server.url();
-        let port: u16 = url
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.trim_end_matches('/').parse().ok())
-            .expect("valid port in ControlServer URL");
+        // Bind isolated ports outside ControlServer's default range (8085..=8199),
+        // DEFAULT_UPNP_PORT_START..=END (49152..=49250), and Windows' dynamic ephemeral range
+        // (49152..=65535) so parallel sibling tests cannot immediately steal a just-closed port
+        // before `MockSink::drop` probes it.
+        let (server, port) = (39000u16..=39499)
+            .find_map(|p| ControlServer::start(shared.clone(), Some(p)).ok().map(|s| (s, p)))
+            .expect("bind isolated HTTP port for teardown test");
+        let (upnp_srv, upnp_port) = (39500u16..=39999)
+            .find_map(|p| {
+                UpnpRendererServer::start(
+                    shared.clone(),
+                    UpnpRendererConfig {
+                        friendly_name: "Teardown Test Renderer".to_string(),
+                        port: Some(p),
+                        bind_ip: Some(Ipv4Addr::LOCALHOST),
+                        enable_ssdp: false,
+                    },
+                )
+                .ok()
+                .map(|s| (s, p))
+            })
+            .expect("bind isolated UPnP port for teardown test");
 
         let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let sink_dropped_gate = Arc::new((Mutex::new(false), Condvar::new()));
