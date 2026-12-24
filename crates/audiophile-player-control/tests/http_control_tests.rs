@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! TDD unit & live localhost HTTP integration tests for `audiophile-player-control`.
+//! Live localhost HTTP integration tests for `audiophile-player-control` (Web UI Step 1).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -12,11 +12,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use audiophile_player_control::GITHUB_MANUAL_URL;
+use audiophile_player_control::browser::{encode_path_token, url_encode};
 use audiophile_player_control::log::ActionLog;
 use audiophile_player_control::server::{
     ControlServer, DEFAULT_PORT_END, DEFAULT_PORT_START, bind_first_available_port,
 };
-use audiophile_player_control::state::{ControlCommand, SharedControl};
+use audiophile_player_control::state::{ControlCommand, PlayModeLabel, SharedControl};
+use audiophile_player_core::json::JsonValue;
+
+const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const STRICT_CSP: &str = "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
 
 fn make_temp_music_dir(tag: &str) -> PathBuf {
     let stamp = SystemTime::now()
@@ -41,6 +46,106 @@ fn http_request(addr: std::net::SocketAddr, raw: &str) -> String {
     resp
 }
 
+fn split_response(resp: &str) -> (&str, &str) {
+    resp.split_once("\r\n\r\n").unwrap_or((resp, ""))
+}
+
+fn parse_json_body(resp: &str) -> JsonValue {
+    let (_, body) = split_response(resp);
+    JsonValue::parse(body).unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body:?}"))
+}
+
+fn assert_error_envelope(resp: &str, expected_status_prefix: &str, expected_code: &str) {
+    assert!(
+        resp.starts_with(expected_status_prefix),
+        "expected {expected_status_prefix}, got: {resp:?}"
+    );
+    let json = parse_json_body(resp);
+    assert_eq!(json.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let err = json.get("error").expect("error object required");
+    assert_eq!(
+        err.get("code").and_then(JsonValue::as_str),
+        Some(expected_code),
+        "unexpected error envelope: {resp:?}"
+    );
+    assert!(
+        err.get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| !m.is_empty()),
+        "error.message must be non-empty: {resp:?}"
+    );
+}
+
+fn extract_header_value<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
+    let (head, _) = split_response(resp);
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn login_and_get_cookie(addr: std::net::SocketAddr, shared: &SharedControl) -> (String, String) {
+    let port = addr.port();
+    let nonce = shared.issue_login_nonce().unwrap();
+    let login_resp = http_request(
+        addr,
+        &format!("GET /login?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(
+        login_resp.starts_with("HTTP/1.1 303 See Other"),
+        "expected 303 login redirect, got: {login_resp:?}"
+    );
+    let set_cookie = extract_header_value(&login_resp, "set-cookie")
+        .expect("Set-Cookie header missing on /login")
+        .to_string();
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "missing HttpOnly: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "missing SameSite=Strict: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("Path=/"),
+        "missing Path=/: {set_cookie}"
+    );
+    let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
+    (cookie_pair, nonce)
+}
+
+fn cookie_post(addr: std::net::SocketAddr, cookie: &str, path: &str, body: &str) -> String {
+    let port = addr.port();
+    http_request(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn bearer_req(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> String {
+    let port = addr.port();
+    http_request(
+        addr,
+        &format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
 #[test]
 fn action_log_is_strictly_bounded_and_discards_oldest_entries() {
     let mut log = ActionLog::new(50);
@@ -60,8 +165,6 @@ fn default_port_range_starts_at_8085_avoids_80_and_8080_and_skips_loopback_and_w
     assert!(!(DEFAULT_PORT_START..=DEFAULT_PORT_END).contains(&80));
     assert!(!(DEFAULT_PORT_START..=DEFAULT_PORT_END).contains(&8080));
 
-    // Occupy port A on 127.0.0.1 and port B on wildcard 0.0.0.0 (which Windows otherwise
-    // lets 127.0.0.1 shadow if not probed!) — picker must safely skip BOTH without disturbing them.
     let (occ_v4_loopback, port_a) = bind_first_available_port(8140, 8180).unwrap();
     let port_b = port_a + 1;
     let occ_wildcard = TcpListener::bind(("0.0.0.0", port_b));
@@ -77,73 +180,150 @@ fn default_port_range_starts_at_8085_avoids_80_and_8080_and_skips_loopback_and_w
         assert!(picked_port > port_a);
     }
 
-    // Confirm original occupied listeners are still completely alive & untouched.
     assert_eq!(occ_v4_loopback.local_addr().unwrap().port(), port_a);
     drop(occ_wildcard);
     drop(occ_v4_loopback);
 }
 
 #[test]
-fn http_server_serves_scrollable_no_volume_ui_and_routes_play_pause_commands() {
-    let dir = make_temp_music_dir("http_e2e");
-    fs::create_dir_all(dir.join("AlbumOne")).unwrap();
-    fs::write(dir.join("sample.flac"), b"").unwrap();
+fn spa_assets_nonce_cookie_auth_legacy_404_and_restart_invalidation() {
+    let dir = make_temp_music_dir("spa_step1");
+    let sub = dir.join("AlbumOne");
+    fs::create_dir_all(&sub).unwrap();
+    let sample = dir.join("sample.flac");
+    fs::write(&sample, b"").unwrap();
 
     let shared = SharedControl::new(dir.clone(), "Gungnir 2 Unison 384");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let stop_flag = Arc::new(AtomicBool::new(false));
     shared.attach_sink_stop_flag(Arc::clone(&stop_flag));
 
-    // Bind cleanly in default conventional range
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
-    let port = server.addr().port();
-    assert!(
-        (DEFAULT_PORT_START..=DEFAULT_PORT_END).contains(&port),
-        "unexpected port {port}"
-    );
+    let addr = server.addr();
+    let port = addr.port();
+    assert!((DEFAULT_PORT_START..=DEFAULT_PORT_END).contains(&port));
 
-    // 1. GET / must render scrollable folder browser, manual link, Play Random/Sequential, Pause,
-    //    bottom action log — and STRICTLY NO volume control.
-    let page = http_request(
-        server.addr(),
-        &format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+    // 1. Unauthenticated GET / returns only minimal launcher prompt with strict CSP (no player state leaked).
+    let unauth_page = http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
-    assert!(page.starts_with("HTTP/1.1 200 OK"), "got: {page}");
-    assert!(page.contains(GITHUB_MANUAL_URL));
-    assert!(page.contains("Play Random"));
-    assert!(page.contains("Play Sequential"));
-    assert!(page.contains("/action/next"));
-    assert!(page.contains(">Next<"));
-    // When paused (not playing), the pause button renders as Resume -> /action/resume!
-    assert!(page.contains("action=\"/action/resume\""));
-    assert!(page.contains(">Resume<"));
-    assert!(page.contains("overflow-y:auto")); // scrollable folder & action log
-    assert!(page.contains("AlbumOne"));
-    assert!(page.contains("&#9835; sample</button>"));
-    assert!(!page.contains("&#9835; sample.flac</button>"));
-    assert!(page.contains("sample.flac")); // hidden path input retains exact filename
-    assert!(
-        !page.contains(".. (Parent Folder)"),
-        "root folder view must not show parent link above allowed root"
+    assert!(unauth_page.starts_with("HTTP/1.1 200 OK"));
+    assert!(unauth_page.contains(STRICT_CSP));
+    assert!(unauth_page.contains("audiophile-player open"));
+    assert!(!unauth_page.contains("Gungnir 2 Unison 384"));
+    assert!(!unauth_page.contains("AlbumOne"));
+
+    // 2. Single-use nonce grants HttpOnly SameSite=Strict cookie once; replay is rejected.
+    let (cookie, nonce) = login_and_get_cookie(addr, &shared);
+    let replay = http_request(
+        addr,
+        &format!("GET /login?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
     assert!(
-        !page.to_ascii_lowercase().contains("volume"),
+        replay.starts_with("HTTP/1.1 403 Forbidden"),
+        "reused nonce must fail with 403: {replay:?}"
+    );
+    assert!(replay.contains("Referrer-Policy: no-referrer"));
+
+    // 3. Authenticated GET / serves index.html, and every referenced asset is served with strict CSP.
+    let index_resp = http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    assert!(index_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(index_resp.contains(STRICT_CSP));
+    assert!(index_resp.contains("Cache-Control: no-cache"));
+    assert!(index_resp.contains(GITHUB_MANUAL_URL));
+    assert!(
+        !index_resp.to_ascii_lowercase().contains("volume"),
         "volume control must NEVER exist on the page"
     );
+    let (_, html_body) = split_response(&index_resp);
+    for asset in ["/app.css", "/app.js"] {
+        assert!(
+            html_body.contains(asset),
+            "index.html should reference {asset}"
+        );
+        let asset_resp = http_request(
+            addr,
+            &format!("GET {asset} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            asset_resp.starts_with("HTTP/1.1 200 OK"),
+            "asset {asset} failed: {asset_resp:?}"
+        );
+        assert!(asset_resp.contains(STRICT_CSP));
+        assert!(asset_resp.contains("Cache-Control: no-cache"));
+    }
 
-    // 2. POST /action/play-sequential dispatches PlaySequential and trips stop_flag to switch cleanly
-    let body = format!(
-        "dir={}",
-        audiophile_player_control::browser::url_encode(&dir.to_string_lossy())
+    // 4. Legacy unauthenticated routes are permanently retired (404).
+    for (method, route) in [
+        ("GET", "/api/status"),
+        ("POST", "/action/play-random"),
+        ("POST", "/action/play-sequential"),
+        ("POST", "/action/play-file"),
+        ("POST", "/action/next"),
+        ("POST", "/action/pause"),
+        ("POST", "/action/resume"),
+    ] {
+        let resp = http_request(
+            addr,
+            &format!(
+                "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 404 Not Found"),
+            "expected retired route {method} {route} to return 404, got: {resp:?}"
+        );
+    }
+
+    // 5. Cookie-authenticated browse returns ap.browse/1 with tokens & breadcrumbs.
+    let browse_resp = http_request(
+        addr,
+        &format!(
+            "GET /api/v1/browse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
     );
-    let post_seq = format!(
-        "POST /action/play-sequential HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
+    assert!(browse_resp.starts_with("HTTP/1.1 200 OK"));
+    let browse = parse_json_body(&browse_resp);
+    assert_eq!(
+        browse.get("schema").and_then(JsonValue::as_str),
+        Some("ap.browse/1")
     );
-    let resp_seq = http_request(server.addr(), &post_seq);
+    assert_eq!(browse.get("parent"), Some(&JsonValue::Null));
+    let root_token = browse
+        .get("dir")
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    let files = browse.get("files").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(files.len(), 1);
+    let file_token = files[0]
+        .get("token")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        files[0].get("name").and_then(JsonValue::as_str),
+        Some("sample.flac")
+    );
+
+    // 6. Cookie-authenticated POST with dir_token / file_token works.
+    let play_dir_resp = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/play",
+        &format!(
+            r#"{{"order":"sequential","dir_token":{}}}"#,
+            JsonValue::from(root_token).to_compact_string()
+        ),
+    );
     assert!(
-        resp_seq.starts_with("HTTP/1.1 303 See Other"),
-        "got: {resp_seq}"
+        play_dir_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {play_dir_resp}"
     );
     assert_eq!(
         shared.take_pending_command(),
@@ -151,100 +331,116 @@ fn http_server_serves_scrollable_no_volume_ui_and_routes_play_pause_commands() {
     );
     assert!(stop_flag.load(Ordering::SeqCst));
 
-    // 3. POST /action/next dispatches Next and sets stop_flag for smooth skip
-    stop_flag.store(false, Ordering::SeqCst);
-    let post_next = format!(
-        "POST /action/next HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
+    let play_file_resp = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/play-file",
+        &format!(
+            r#"{{"file_token":{}}}"#,
+            JsonValue::from(file_token).to_compact_string()
+        ),
     );
-    let resp_next = http_request(server.addr(), &post_next);
-    assert!(resp_next.starts_with("HTTP/1.1 303 See Other"));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Next));
-    assert!(stop_flag.load(Ordering::SeqCst));
-
-    // 4. POST /action/pause dispatches unified Pause (release DAC) and sets stop_flag
-    stop_flag.store(false, Ordering::SeqCst);
-    let post_pause = format!(
-        "POST /action/pause HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
+    assert!(
+        play_file_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {play_file_resp}"
     );
-    let resp_pause = http_request(server.addr(), &post_pause);
-    assert!(resp_pause.starts_with("HTTP/1.1 303 See Other"));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Pause));
-    assert!(stop_flag.load(Ordering::SeqCst));
+    assert!(matches!(
+        shared.take_pending_command(),
+        Some(ControlCommand::PlayFile(p)) if p.ends_with("sample.flac")
+    ));
 
-    // 4b. POST /action/resume dispatches Resume cleanly without tripping stop_flag
-    stop_flag.store(false, Ordering::SeqCst);
-    let post_resume = format!(
-        "POST /action/resume HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
+    // Reject supplying both token and raw path.
+    let both_resp = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/play-file",
+        r#"{"file_token":"a","path":"b"}"#,
     );
-    let resp_resume = http_request(server.addr(), &post_resume);
-    assert!(resp_resume.starts_with("HTTP/1.1 303 See Other"));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Resume));
-    assert!(!stop_flag.load(Ordering::SeqCst));
+    assert_error_envelope(&both_resp, "HTTP/1.1 400 Bad Request", "bad_request");
 
-    // 5. GET /api/status returns valid JSON including recent bounded action log, decision, peak & peak_source
+    // 7. Transport actions via cookie and status output_backend / peak_source.
+    for (route, expected, trips_stop) in [
+        ("/api/v1/next", ControlCommand::Next, true),
+        ("/api/v1/pause", ControlCommand::Pause, true),
+        ("/api/v1/resume", ControlCommand::Resume, false),
+    ] {
+        stop_flag.store(false, Ordering::SeqCst);
+        let resp = cookie_post(addr, &cookie, route, "");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{route} got: {resp}");
+        assert_eq!(shared.take_pending_command(), Some(expected));
+        assert_eq!(stop_flag.load(Ordering::SeqCst), trips_stop);
+    }
+
     shared.set_playing_with_decision_peak_and_source(
-        audiophile_player_control::state::PlayModeLabel::Random,
+        PlayModeLabel::Random,
         "test.flac".to_string(),
         "[ultimate: cached] 16/44100 Hz -> 352800 Hz f64".to_string(),
-        Some(
-            "mode=[ultimate: cached] rule=rule_R_1x_clean peak_source=exact-M G=+0.000dB"
-                .to_string(),
-        ),
+        Some("mode=[ultimate: cached] rule=rule_R_1x_clean".to_string()),
         Some("-0.85 dBFS (exact-M)".to_string()),
         Some("exact-M".to_string()),
     );
     shared.observe_output_peak_u32(1 << 30);
-    let status = http_request(
-        server.addr(),
-        &format!(
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
-        ),
-    );
+    let status = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
     assert!(status.starts_with("HTTP/1.1 200 OK"));
-    assert!(status.contains("application/json"));
-    assert!(status.contains("Command: Pause"));
-    assert!(status.contains("\"decision\":\"mode=[ultimate: cached]"));
-    assert!(status.contains("\"peak\":\"-0.85 dBFS (exact-M) · Live DAC: -6.02 dBFS\""));
-    assert!(status.contains("\"peak_source\":\"exact-M\""));
-    let v1_json = shared.api_v1_status_json();
+    let sjson = parse_json_body(&status);
     assert_eq!(
-        v1_json
-            .get("peak_source")
-            .and_then(audiophile_player_core::json::JsonValue::as_str),
+        sjson.get("schema").and_then(JsonValue::as_str),
+        Some("ap.status/1")
+    );
+    assert_eq!(
+        sjson.get("output_backend").and_then(JsonValue::as_str),
+        Some("WASAPI Exclusive")
+    );
+    assert_eq!(
+        sjson.get("peak_source").and_then(JsonValue::as_str),
         Some("exact-M")
     );
+    assert_eq!(
+        sjson.get("current_peak").and_then(JsonValue::as_str),
+        Some("-0.85 dBFS (exact-M) · Live DAC: -6.02 dBFS")
+    );
 
-    let page_with_peak = http_request(
-        server.addr(),
-        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    // 8. Privileged endpoints (login-nonce, shutdown) reject cookie auth and accept Bearer auth.
+    assert_error_envelope(
+        &cookie_post(addr, &cookie, "/api/v1/login-nonce", ""),
+        "HTTP/1.1 403 Forbidden",
+        "forbidden",
+    );
+    assert_error_envelope(
+        &cookie_post(addr, &cookie, "/api/v1/shutdown", ""),
+        "HTTP/1.1 403 Forbidden",
+        "forbidden",
+    );
+    let minted = bearer_req(addr, "POST", "/api/v1/login-nonce", TEST_TOKEN, "");
+    assert!(minted.starts_with("HTTP/1.1 200 OK"));
+    let mjson = parse_json_body(&minted);
+    assert_eq!(
+        mjson.get("schema").and_then(JsonValue::as_str),
+        Some("ap.login_nonce/1")
     );
     assert!(
-        page_with_peak.contains("Max Peak: -0.85 dBFS (exact-M) · Live DAC: -6.02 dBFS [exact-M]")
+        mjson
+            .get("ui_url")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|u| u.starts_with(&format!("http://127.0.0.1:{port}/login?nonce=")))
     );
-    // When actively playing, the button becomes Pause (Release DAC) -> /action/pause!
-    assert!(page_with_peak.contains("action=\"/action/pause\""));
-    assert!(page_with_peak.contains(">Pause (Release DAC)<"));
 
     server.shutdown();
-    // Our server must have released the port (if a parallel test immediately reused the
-    // shared default port range, it will not serve our server's unique temp music_dir).
-    if TcpListener::bind(server.addr()).is_err() {
-        let probe = http_request(
-            server.addr(),
-            &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert!(
-            !probe.contains("Gungnir 2 Unison 384"),
-            "old server still answering on {} after shutdown: {probe}",
-            server.addr()
-        );
-    }
+
+    // 9. Restarted player (fresh SharedControl) rejects the previous session cookie.
+    let restarted = SharedControl::new(dir.clone(), "Gungnir 2 Unison 384");
+    restarted.set_api_token(TEST_TOKEN.to_string());
+    let mut server2 = ControlServer::start(Arc::clone(&restarted), None).unwrap();
+    let port2 = server2.addr().port();
+    let stale = http_request(
+        server2.addr(),
+        &format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_error_envelope(&stale, "HTTP/1.1 401 Unauthorized", "unauthorized");
+    server2.shutdown();
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -268,52 +464,42 @@ fn folder_browser_lists_windows_ntfs_junction_mounted_directories() {
         .expect("mklink /J failed");
     assert!(status.success(), "mklink /J exited with {status:?}");
 
-    let listing = audiophile_player_control::browser::list_folder_entries(&root);
-    assert!(
-        listing.subdirs.iter().any(|d| d.ends_with("Favorite")),
-        "mounted junction 'Favorite' was missing from subdirs: {:?}",
-        listing.subdirs
-    );
-
-    let sub_listing = audiophile_player_control::browser::list_folder_entries(&junction_path);
-    assert!(
-        sub_listing
-            .flac_files
-            .iter()
-            .any(|f| f.ends_with("mounted_track.flac"))
-    );
-
-    // Verify the live HTTP server also permits browsing AND playing a .flac inside the NTFS
-    // junction mounted under the allowed root (e.g. `~/Music/Favorite`).
     let shared = SharedControl::new(root.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let (cookie, _) = login_and_get_cookie(server.addr(), &shared);
     let port = server.addr().port();
 
-    let j_enc = audiophile_player_control::browser::url_encode(&junction_path.to_string_lossy());
-    let j_page = http_request(
-        server.addr(),
-        &format!("GET /?dir={j_enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-    );
-    assert!(j_page.starts_with("HTTP/1.1 200 OK"), "got: {j_page}");
-    assert!(j_page.contains("mounted_track.flac"));
-    assert!(j_page.contains(".. (Parent Folder)"));
-
-    let track_via_junction = junction_path.join("mounted_track.flac");
-    let body = format!(
-        "path={}&dir={}",
-        audiophile_player_control::browser::url_encode(&track_via_junction.to_string_lossy()),
-        j_enc
-    );
-    let play_resp = http_request(
+    let j_enc = url_encode(&encode_path_token(&junction_path));
+    let j_resp = http_request(
         server.addr(),
         &format!(
-            "POST /action/play-file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
+            "GET /api/v1/browse?dir={j_enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(j_resp.starts_with("HTTP/1.1 200 OK"), "got: {j_resp}");
+    let j_json = parse_json_body(&j_resp);
+    assert!(j_json.get("parent").is_some_and(|p| !p.is_null()));
+    let file_token = j_json
+        .get("files")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|f| f.get("token"))
+        .and_then(JsonValue::as_str)
+        .expect("mounted_track.flac missing inside junction")
+        .to_string();
+
+    let play_resp = cookie_post(
+        server.addr(),
+        &cookie,
+        "/api/v1/play-file",
+        &format!(
+            r#"{{"file_token":{}}}"#,
+            JsonValue::from(file_token).to_compact_string()
         ),
     );
     assert!(
-        play_resp.starts_with("HTTP/1.1 303 See Other"),
+        play_resp.starts_with("HTTP/1.1 200 OK"),
         "expected junction play-file to succeed, got: {play_resp}"
     );
     assert!(matches!(
@@ -331,6 +517,7 @@ fn folder_browser_lists_windows_ntfs_junction_mounted_directories() {
 fn rejects_invalid_missing_or_dns_rebinding_host_headers() {
     let dir = make_temp_music_dir("host_check");
     let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
     let port = server.addr().port();
 
@@ -338,7 +525,6 @@ fn rejects_invalid_missing_or_dns_rebinding_host_headers() {
         format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
         "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
         "GET / HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n".to_string(),
-        "GET /api/status HTTP/1.1\r\n\r\n".to_string(),
         format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nHost: evil.example:{port}\r\n\r\n"),
     ];
     for req in &bad_requests {
@@ -349,10 +535,15 @@ fn rejects_invalid_missing_or_dns_rebinding_host_headers() {
         );
     }
 
+    let bad_api = http_request(server.addr(), "GET /api/v1/status HTTP/1.1\r\n\r\n");
+    assert_error_envelope(&bad_api, "HTTP/1.1 403 Forbidden", "forbidden");
+
     for good_host in [format!("127.0.0.1:{port}"), format!("LOCALHOST:{port}")] {
         let resp = http_request(
             server.addr(),
-            &format!("GET /api/status HTTP/1.1\r\nHost: {good_host}\r\n\r\n"),
+            &format!(
+                "GET /api/v1/status HTTP/1.1\r\nHost: {good_host}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+            ),
         );
         assert!(
             resp.starts_with("HTTP/1.1 200 OK"),
@@ -365,58 +556,75 @@ fn rejects_invalid_missing_or_dns_rebinding_host_headers() {
 }
 
 #[test]
-fn rejects_cross_site_csrf_posts_and_cross_site_dir_probes() {
+fn cookie_post_requires_origin_and_sec_fetch_site_and_blocks_csrf() {
     let dir = make_temp_music_dir("csrf_check");
     let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let (cookie, _) = login_and_get_cookie(server.addr(), &shared);
     let port = server.addr().port();
 
     let csrf_posts = [
+        // Missing Origin
         format!(
-            "POST /action/next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"
+            "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
         ),
+        // Foreign Origin
         format!(
-            "POST /action/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nContent-Length: 0\r\n\r\n"
+            "POST /api/v1/next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
         ),
+        // Origin: null
         format!(
-            "POST /action/next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+            "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: null\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
         ),
+        // Missing Sec-Fetch-Site
         format!(
-            "POST /action/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-site\r\nContent-Length: 0\r\n\r\n"
+            "POST /api/v1/next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
         ),
+        // Cross-site Sec-Fetch-Site
+        format!(
+            "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+        ),
+        // Same-site Sec-Fetch-Site
+        format!(
+            "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-site\r\nContent-Length: 0\r\n\r\n"
+        ),
+        // Duplicate ap_session cookie must fail closed (401)
     ];
     for req in &csrf_posts {
         let resp = http_request(server.addr(), req);
-        assert!(
-            resp.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 CSRF rejection for {req:?}, got {resp:?}"
-        );
+        assert_error_envelope(&resp, "HTTP/1.1 403 Forbidden", "forbidden");
         assert_eq!(shared.take_pending_command(), None);
     }
 
-    // Cross-site GET /?dir=... and /api/status are also rejected.
-    let dir_enc = audiophile_player_control::browser::url_encode(&dir.to_string_lossy());
-    for req in [
-        format!(
-            "GET /?dir={dir_enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    let dup_cookie = http_request(
+        server.addr(),
+        &format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}; {cookie}\r\n\r\n"
         ),
-        format!(
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    );
+    assert_error_envelope(&dup_cookie, "HTTP/1.1 401 Unauthorized", "unauthorized");
+
+    // Cross-site GET /api/v1/browse is also rejected.
+    let xs_browse = http_request(
+        server.addr(),
+        &format!(
+            "GET /api/v1/browse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
         ),
-    ] {
-        let resp = http_request(server.addr(), &req);
-        assert!(
-            resp.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 for cross-site GET {req:?}, got {resp:?}"
-        );
-    }
+    );
+    assert_error_envelope(&xs_browse, "HTTP/1.1 403 Forbidden", "forbidden");
+
+    // Bearer request succeeds without Cookie, Origin, or Sec-Fetch-Site.
+    let bearer_ok = bearer_req(server.addr(), "POST", "/api/v1/next", TEST_TOKEN, "");
+    assert!(bearer_ok.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Next));
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn rejects_unc_device_reserved_and_out_of_root_paths_on_get_and_post() {
+fn rejects_unc_device_reserved_and_out_of_root_paths_on_browse_and_play() {
     let dir = make_temp_music_dir("path_sec");
     let sub = dir.join("AlbumOne");
     fs::create_dir_all(&sub).unwrap();
@@ -425,7 +633,9 @@ fn rejects_unc_device_reserved_and_out_of_root_paths_on_get_and_post() {
     fs::write(&valid_flac, b"").unwrap();
 
     let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let (cookie, _) = login_and_get_cookie(server.addr(), &shared);
     let port = server.addr().port();
 
     let parent_escape = dir
@@ -444,33 +654,28 @@ fn rejects_unc_device_reserved_and_out_of_root_paths_on_get_and_post() {
     ];
 
     for bad in bad_dirs {
-        let enc = audiophile_player_control::browser::url_encode(bad);
+        let enc = url_encode(bad);
         let resp = http_request(
             server.addr(),
-            &format!("GET /?dir={enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-        );
-        assert!(
-            resp.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 for GET ?dir={bad}, got {resp:?}"
-        );
-
-        let body = format!("dir={enc}");
-        let post_resp = http_request(
-            server.addr(),
             &format!(
-                "POST /action/play-random HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
+                "GET /api/v1/browse?dir={enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
             ),
         );
-        assert!(
-            post_resp.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 for POST play-random dir={bad}, got {post_resp:?}"
+        assert_error_envelope(&resp, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+        let post_resp = cookie_post(
+            server.addr(),
+            &cookie,
+            "/api/v1/play",
+            &format!(
+                r#"{{"order":"random","dir_token":{}}}"#,
+                JsonValue::from(bad).to_compact_string()
+            ),
         );
+        assert_error_envelope(&post_resp, "HTTP/1.1 403 Forbidden", "path_rejected");
         assert_eq!(shared.take_pending_command(), None);
     }
 
-    // PlayFile must reject devices, UNC, directories, non-.flac files, and out-of-root paths.
     let bad_files = [
         "CONIN$".to_string(),
         dir.join("CON.flac").to_string_lossy().into_owned(),
@@ -481,41 +686,32 @@ fn rejects_unc_device_reserved_and_out_of_root_paths_on_get_and_post() {
         r"C:\Windows\System32\drivers\etc\hosts".to_string(),
     ];
     for bad in &bad_files {
-        let body = format!(
-            "path={}",
-            audiophile_player_control::browser::url_encode(bad)
-        );
-        let resp = http_request(
+        let resp = cookie_post(
             server.addr(),
+            &cookie,
+            "/api/v1/play-file",
             &format!(
-                "POST /action/play-file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
+                r#"{{"file_token":{}}}"#,
+                JsonValue::from(bad.as_str()).to_compact_string()
             ),
         );
-        assert!(
-            resp.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 for play-file path={bad}, got {resp:?}"
-        );
+        assert_error_envelope(&resp, "HTTP/1.1 403 Forbidden", "path_rejected");
         assert_eq!(shared.take_pending_command(), None);
     }
 
-    // Valid regular .flac file inside root succeeds.
-    let good_body = format!(
-        "path={}",
-        audiophile_player_control::browser::url_encode(&valid_flac.to_string_lossy())
-    );
-    let good_resp = http_request(
+    let good_resp = bearer_req(
         server.addr(),
+        "POST",
+        "/api/v1/play-file",
+        TEST_TOKEN,
         &format!(
-            "POST /action/play-file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-            good_body.len(),
-            good_body
+            r#"{{"path":{}}}"#,
+            JsonValue::from(valid_flac.to_string_lossy().into_owned()).to_compact_string()
         ),
     );
     assert!(
-        good_resp.starts_with("HTTP/1.1 303 See Other"),
-        "expected 303 for valid flac, got {good_resp:?}"
+        good_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {good_resp:?}"
     );
     assert!(matches!(
         shared.take_pending_command(),
@@ -530,8 +726,7 @@ fn rejects_unc_device_reserved_and_out_of_root_paths_on_get_and_post() {
 fn slow_idle_client_does_not_block_concurrent_status_or_shutdown_and_caps_8k_headers() {
     let dir = make_temp_music_dir("concurrency_caps");
     let shared = SharedControl::new(dir.clone(), "Test DAC");
-    // Use an OS-assigned ephemeral port outside 8085..=8199 so parallel tests scanning the
-    // default port range cannot grab our port during shutdown()'s 200 ms slow-worker drain.
+    shared.set_api_token(TEST_TOKEN.to_string());
     let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
     let dedicated_port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -539,17 +734,12 @@ fn slow_idle_client_does_not_block_concurrent_status_or_shutdown_and_caps_8k_hea
     let addr = server.addr();
     let port = addr.port();
 
-    // 1. Open a slowloris/idle client that sends a single byte and stalls.
     let mut slow_client = TcpStream::connect(addr).expect("slow connect");
     slow_client.write_all(b"G").unwrap();
     slow_client.flush().unwrap();
 
-    // 2. Concurrent /api/status must respond promptly (< 500 ms) without waiting on the slow client.
     let t0 = std::time::Instant::now();
-    let status = http_request(
-        addr,
-        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-    );
+    let status = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
     assert!(status.starts_with("HTTP/1.1 200 OK"), "got: {status}");
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(500),
@@ -557,7 +747,6 @@ fn slow_idle_client_does_not_block_concurrent_status_or_shutdown_and_caps_8k_hea
         t0.elapsed()
     );
 
-    // 3. Headers exceeding MAX_HEADER_BYTES (8 KiB) must be rejected with 431.
     let huge_header = "X-Pad: ".to_string() + &"a".repeat(9000);
     let resp_431 = http_request(
         addr,
@@ -568,8 +757,6 @@ fn slow_idle_client_does_not_block_concurrent_status_or_shutdown_and_caps_8k_hea
         "expected 431 for >8KiB headers, got: {resp_431:?}"
     );
 
-    // 4. Shutdown must complete quickly (< 1 s) even while the slow client stays connected,
-    //    and must immediately release the TCP port.
     let t_sd = std::time::Instant::now();
     server.shutdown();
     assert!(
@@ -591,7 +778,6 @@ fn round_trips_unpaired_utf16_surrogate_paths_losslessly_on_windows() {
 
     let root = make_temp_music_dir("surrogate_roundtrip");
 
-    // Build a real NTFS directory and .flac filename containing an unpaired UTF-16 surrogate 0xD800.
     let mut sub_units: Vec<u16> = "Album_".encode_utf16().collect();
     sub_units.push(0xD800);
     let sub_name = OsString::from_wide(&sub_units);
@@ -606,64 +792,61 @@ fn round_trips_unpaired_utf16_surrogate_paths_losslessly_on_windows() {
     fs::write(&flac_path, b"").expect("NTFS should allow unpaired UTF-16 surrogate file name");
 
     let shared = SharedControl::new(root.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let (cookie, _) = login_and_get_cookie(server.addr(), &shared);
     let port = server.addr().port();
 
-    // 1. GET / must render an exact encoded token href for the surrogate subfolder.
-    let root_page = http_request(
-        server.addr(),
-        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-    );
-    assert!(root_page.starts_with("HTTP/1.1 200 OK"));
-    let href_marker = "href=\"/?dir=";
-    let href_start = root_page
-        .find(href_marker)
-        .expect("expected dir href in root page")
-        + href_marker.len();
-    let href_end = root_page[href_start..].find('"').unwrap() + href_start;
-    let encoded_dir_param = &root_page[href_start..href_end];
-    assert!(
-        encoded_dir_param.starts_with("ap-os-u16%3A"),
-        "expected lossless UTF-16 token href, got {encoded_dir_param}"
-    );
-
-    // 2. Follow the rendered link to browse inside the surrogate subfolder.
-    let sub_page = http_request(
-        server.addr(),
-        &format!("GET /?dir={encoded_dir_param} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-    );
-    assert!(sub_page.starts_with("HTTP/1.1 200 OK"), "got: {sub_page}");
-    assert!(
-        sub_page.contains("Track_"),
-        "surrogate track missing in HTML"
-    );
-
-    // 3. Extract the rendered hidden input `name="path" value="..."` and POST to /action/play-file.
-    let path_marker = "name=\"path\" value=\"";
-    let p_start = sub_page
-        .find(path_marker)
-        .expect("expected hidden path input")
-        + path_marker.len();
-    let p_end = sub_page[p_start..].find('"').unwrap() + p_start;
-    let rendered_path_token = &sub_page[p_start..p_end];
-    assert!(rendered_path_token.starts_with("ap-os-u16:"));
-
-    let post_body = format!(
-        "path={}&dir={}",
-        audiophile_player_control::browser::url_encode(rendered_path_token),
-        encoded_dir_param
-    );
-    let play_resp = http_request(
+    let root_resp = http_request(
         server.addr(),
         &format!(
-            "POST /action/play-file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{}",
-            post_body.len(),
-            post_body
+            "GET /api/v1/browse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    let root_json = parse_json_body(&root_resp);
+    let sub_token = root_json
+        .get("subdirs")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert!(
+        sub_token.starts_with("ap-os-u16:"),
+        "expected lossless UTF-16 token, got {sub_token}"
+    );
+
+    let sub_resp = http_request(
+        server.addr(),
+        &format!(
+            "GET /api/v1/browse?dir={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n",
+            url_encode(&sub_token)
+        ),
+    );
+    let sub_json = parse_json_body(&sub_resp);
+    let file_token = sub_json
+        .get("files")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|f| f.get("token"))
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert!(file_token.starts_with("ap-os-u16:"));
+
+    let play_resp = cookie_post(
+        server.addr(),
+        &cookie,
+        "/api/v1/play-file",
+        &format!(
+            r#"{{"file_token":{}}}"#,
+            JsonValue::from(file_token).to_compact_string()
         ),
     );
     assert!(
-        play_resp.starts_with("HTTP/1.1 303 See Other"),
-        "expected 303 for surrogate play-file, got: {play_resp}"
+        play_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 for surrogate play-file, got: {play_resp}"
     );
     assert_eq!(
         shared.take_pending_command(),
@@ -733,7 +916,7 @@ fn browser_listing_uses_natural_order_and_skips_hidden_and_appledouble_entries()
 }
 
 #[test]
-fn trusted_unc_music_root_allows_own_share_and_blocks_foreign_unc_and_pause_always_works() {
+fn trusted_unc_music_root_allows_own_share_and_blocks_foreign_unc() {
     #[cfg(windows)]
     {
         use audiophile_player_control::security::{
@@ -741,26 +924,17 @@ fn trusted_unc_music_root_allows_own_share_and_blocks_foreign_unc_and_pause_alwa
         };
         use std::path::Path;
 
-        // Direct syntax checks asserting specific rejection reasons on Windows (Review #3 #23).
         let err_dos = validate_local_path_syntax(&PathBuf::from("C:\\Music").join("CON.flac"))
             .expect_err("CON.flac must be rejected as reserved DOS name");
-        assert!(
-            err_dos.contains("reserved Windows device name"),
-            "unexpected err: {err_dos}"
-        );
+        assert!(err_dos.contains("reserved Windows device name"));
         let err_unc = validate_local_path_syntax(Path::new(r"\\attacker\share\a.flac"))
             .expect_err("UNC must be rejected for local root");
-        assert!(err_unc.contains("UNC"), "unexpected err: {err_unc}");
+        assert!(err_unc.contains("UNC"));
         let err_escape =
             validate_local_path_syntax(&PathBuf::from("C:\\").join("..").join("outside"))
                 .expect_err("escaping above root must be rejected");
-        assert!(
-            err_escape.contains("escapes filesystem root"),
-            "unexpected err: {err_escape}"
-        );
+        assert!(err_escape.contains("escapes filesystem root"));
 
-        // Trusted UNC root `\\NAS\Music`: allows paths under `\\NAS\Music`, blocks foreign shares
-        // and device paths.
         let unc_root = Path::new(r"\\NAS\Music");
         let sub_ok = validate_path_within_root(Path::new(r"\\nas\music\Artist\Album"), unc_root)
             .expect("subfolder under configured UNC root must be allowed");
@@ -768,65 +942,30 @@ fn trusted_unc_music_root_allows_own_share_and_blocks_foreign_unc_and_pause_alwa
             sub_ok
                 .to_string_lossy()
                 .to_ascii_lowercase()
-                .contains("artist"),
-            "unexpected normalized UNC path: {}",
-            sub_ok.display()
+                .contains("artist")
         );
 
         let err_foreign = validate_path_within_root(Path::new(r"\\Evil\Share\Album"), unc_root)
-            .expect_err("foreign UNC share must remain blocked even with UNC music root");
-        assert!(err_foreign.contains("UNC"), "unexpected err: {err_foreign}");
+            .expect_err("foreign UNC share must remain blocked");
+        assert!(err_foreign.contains("UNC"));
 
         let err_same_srv_other_share =
             validate_path_within_root(Path::new(r"\\NAS\Private\Secrets"), unc_root)
                 .expect_err("different share on same NAS must remain blocked");
         assert!(
             err_same_srv_other_share.contains("UNC")
-                || err_same_srv_other_share.contains("outside"),
-            "unexpected err: {err_same_srv_other_share}"
+                || err_same_srv_other_share.contains("outside")
         );
 
         let err_dev =
             validate_path_syntax_for_root(Path::new(r"\\.\pipe\foo"), Some(("nas", "music")))
-                .expect_err("Win32 device namespace must stay blocked even with UNC root");
+                .expect_err("Win32 device namespace must stay blocked");
         assert!(err_dev.contains("UNC") || err_dev.contains("device"));
 
         let err_dos_unc = validate_path_within_root(Path::new(r"\\NAS\Music\CON.flac"), unc_root)
             .expect_err("reserved DOS name inside UNC root must still be blocked");
         assert!(err_dos_unc.contains("reserved Windows device name"));
     }
-
-    // HTTP Pause and Next must ALWAYS succeed even if the hidden `dir` field is stale/invalid!
-    let dir = make_temp_music_dir("pause_always_works");
-    let shared = SharedControl::new(dir.clone(), "Test DAC");
-    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
-    let port = server.addr().port();
-
-    for (endpoint, expected_cmd) in [
-        ("/action/pause", ControlCommand::Pause),
-        ("/action/next", ControlCommand::Next),
-    ] {
-        let body = format!(
-            "dir={}",
-            audiophile_player_control::browser::url_encode(r"\\stale-server\other\folder")
-        );
-        let resp = http_request(
-            server.addr(),
-            &format!(
-                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            ),
-        );
-        assert!(
-            resp.starts_with("HTTP/1.1 303 See Other"),
-            "expected {endpoint} to succeed even with invalid hidden dir, got {resp:?}"
-        );
-        assert_eq!(shared.take_pending_command(), Some(expected_cmd));
-    }
-
-    server.shutdown();
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -836,29 +975,15 @@ fn anti_clickjacking_headers_and_sec_fetch_dest_block_framing() {
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
     let port = server.addr().port();
 
-    // Normal GET / must carry X-Frame-Options, CSP frame-ancestors 'none', and nosniff.
     let resp = http_request(
         server.addr(),
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
-    assert!(
-        resp.starts_with("HTTP/1.1 200 OK"),
-        "unexpected resp: {resp}"
-    );
-    assert!(
-        resp.contains("X-Frame-Options: DENY\r\n"),
-        "missing X-Frame-Options header"
-    );
-    assert!(
-        resp.contains("Content-Security-Policy: frame-ancestors 'none'\r\n"),
-        "missing CSP frame-ancestors header"
-    );
-    assert!(
-        resp.contains("X-Content-Type-Options: nosniff\r\n"),
-        "missing X-Content-Type-Options header"
-    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains("X-Frame-Options: DENY\r\n"));
+    assert!(resp.contains(STRICT_CSP));
+    assert!(resp.contains("X-Content-Type-Options: nosniff\r\n"));
 
-    // Framed GET / with Sec-Fetch-Dest: iframe/frame/object/embed must be rejected with 403!
     for dest in ["iframe", "frame", "object", "embed"] {
         let framed = http_request(
             server.addr(),
@@ -898,13 +1023,9 @@ fn reparse_tag_detector_identifies_ntfs_junctions_and_rejects_cyclic_link_chains
     let root_meta = fs::symlink_metadata(&root).unwrap();
     let junc_meta = fs::symlink_metadata(&junction).unwrap();
     assert!(!is_symlink_or_mount_point(&root_meta));
-    assert!(
-        is_symlink_or_mount_point(&junc_meta),
-        "NTFS junction (IO_REPARSE_TAG_MOUNT_POINT) must be detected by FileType::is_symlink()"
-    );
+    assert!(is_symlink_or_mount_point(&junc_meta));
     assert!(validate_path_within_root(&junction, &root).is_ok());
 
-    // Cyclic junction chain (J1 -> J2 -> J1) must be rejected cleanly by MAX_REPARSE_CHAIN_HOPS.
     let cyc_dir = make_temp_music_dir("reparse_cycle_check");
     let j1 = cyc_dir.join("J1");
     let j2 = cyc_dir.join("J2");
@@ -942,175 +1063,19 @@ fn reparse_tag_detector_identifies_ntfs_junctions_and_rejects_cyclic_link_chains
 }
 
 #[test]
-fn pause_and_next_never_touch_filesystem_and_fs_ops_enforce_bounded_timeout() {
-    use audiophile_player_control::server::run_fs_op_bounded_for_key;
-    use std::time::{Duration, Instant};
-
-    // 1. Review #3 Finding #4: even with a blackhole UNC music root (`\\192.0.2.1\Music`, RFC 5737
-    // TEST-NET-1 where any `fs::symlink_metadata` would hang for tens of seconds), POST /action/pause
-    // and POST /action/next MUST submit commands and return 303 immediately (< 500 ms)!
-    let blackhole_root = PathBuf::from(r"\\192.0.2.1\Music");
-    let shared = SharedControl::new(blackhole_root, "Test DAC");
-    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
-    let port = server.addr().port();
-
-    for (endpoint, expected_cmd) in [
-        ("/action/pause", ControlCommand::Pause),
-        ("/action/next", ControlCommand::Next),
-    ] {
-        let body = format!(
-            "dir={}",
-            audiophile_player_control::browser::url_encode(
-                r"\\192.0.2.1\Music\StalledArtist\Album"
-            )
-        );
-        let t0 = Instant::now();
-        let resp = http_request(
-            server.addr(),
-            &format!(
-                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            ),
-        );
-        let elapsed = t0.elapsed();
-        assert!(
-            resp.starts_with("HTTP/1.1 303 See Other"),
-            "expected 303 for {endpoint}, got {resp:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "{endpoint} must NOT block on filesystem I/O (took {elapsed:?})"
-        );
-        assert_eq!(shared.take_pending_command(), Some(expected_cmd));
-    }
-
-    server.shutdown();
-
-    // 2. Bounded FS helper returns Err(()) promptly when a storage call stalls past its deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let t1 = Instant::now();
-    let timed_out = run_fs_op_bounded_for_key("test", Duration::from_millis(40), move || {
-        let _ = rx.recv_timeout(Duration::from_secs(5));
-        42_u32
-    });
-    let elapsed_fs = t1.elapsed();
-    let _ = tx.send(());
-    assert!(timed_out.is_err(), "stalled FS op must time out cleanly");
-    assert!(
-        elapsed_fs < Duration::from_millis(500),
-        "bounded FS op took too long to time out: {elapsed_fs:?}"
-    );
-}
-
-#[test]
-fn stalled_root_renders_full_control_html_with_pause_and_never_starves_other_volumes() {
-    // Review #4 Finding #3 (MEDIUM):
-    // 1. Saturating the per-root helper budget for a stalled NAS (`unc:\\stalled-nas\music`)
-    //    must NOT starve operations on a local drive (`drive:c` or another root).
-    // 2. When `GET /` hits a stalled/saturated root, it MUST render the full HTML control page
-    //    (with Pause, Next, Play buttons + error banner) instead of a bare 504 text page!
+fn pause_and_next_never_touch_filesystem_and_stalled_root_returns_busy_without_starving_local() {
     use audiophile_player_control::server::{
         MAX_FS_HELPERS_PER_ROOT, fs_volume_key, run_fs_op_bounded_for_key,
     };
     use std::sync::{Arc as StdArc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let stalled_root = PathBuf::from(r"\\192.0.2.99\StalledShare");
     let stalled_key = fs_volume_key(&stalled_root);
     let local_dir = make_temp_music_dir("local_unstarved");
-    let local_key = fs_volume_key(&local_dir);
-    assert_ne!(stalled_key, local_key);
+    assert_ne!(stalled_key, fs_volume_key(&local_dir));
 
     let release = StdArc::new((Mutex::new(false), Condvar::new()));
-
-    // Fill ALL `MAX_FS_HELPERS_PER_ROOT` slots for `stalled_key` with blocked helper threads.
-    for _ in 0..MAX_FS_HELPERS_PER_ROOT {
-        let rel = StdArc::clone(&release);
-        let res = run_fs_op_bounded_for_key(&stalled_key, Duration::from_millis(15), move || {
-            let (lock, cv) = &*rel;
-            let mut done = lock.lock().unwrap();
-            while !*done {
-                let (g, _) = cv.wait_timeout(done, Duration::from_secs(5)).unwrap();
-                done = g;
-            }
-        });
-        assert!(
-            res.is_err(),
-            "blocked helper should time out while holding its per-root slot"
-        );
-    }
-
-    // Now the stalled NAS bucket is 100% saturated:
-    // (a) A local-drive HTTP GET / MUST still succeed immediately (unstarved!).
-    let local_shared = SharedControl::new(local_dir.clone(), "Test DAC");
-    let mut local_server = ControlServer::start(Arc::clone(&local_shared), None).unwrap();
-    let local_port = local_server.addr().port();
-    let local_resp = http_request(
-        local_server.addr(),
-        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{local_port}\r\n\r\n"),
-    );
-    assert!(
-        local_resp.starts_with("HTTP/1.1 200 OK"),
-        "local drive must NOT be starved by stalled NAS helpers, got: {local_resp:?}"
-    );
-    assert!(local_resp.contains("/action/resume") || local_resp.contains("/action/pause"));
-    local_server.shutdown();
-
-    // (b) GET / on the saturated stalled NAS MUST return full HTML with Pause/Resume & Next
-    // buttons and an error banner (NOT a bare text 504 page!).
-    let stalled_shared = SharedControl::new(stalled_root, "Test DAC");
-    let mut stalled_server = ControlServer::start(Arc::clone(&stalled_shared), None).unwrap();
-    let stalled_port = stalled_server.addr().port();
-    let stalled_resp = http_request(
-        stalled_server.addr(),
-        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{stalled_port}\r\n\r\n"),
-    );
-    assert!(
-        stalled_resp.starts_with("HTTP/1.1 200 OK"),
-        "GET / on stalled root must render HTML control page, not bare 504: {stalled_resp:?}"
-    );
-    assert!(
-        stalled_resp.contains("text/html"),
-        "expected text/html content-type: {stalled_resp:?}"
-    );
-    assert!(
-        (stalled_resp.contains("/action/pause") || stalled_resp.contains("/action/resume"))
-            && stalled_resp.contains("/action/next"),
-        "fallback page must keep Pause/Resume and Next buttons reachable!"
-    );
-    assert!(
-        stalled_resp.contains("Storage timed out or is busy"),
-        "fallback page must show clear error banner: {stalled_resp:?}"
-    );
-    stalled_server.shutdown();
-
-    // Release blocked helper threads cleanly.
-    let (lock, cv) = &*release;
-    *lock.lock().unwrap() = true;
-    cv.notify_all();
-    let _ = fs::remove_dir_all(&local_dir);
-}
-
-#[cfg(windows)]
-#[test]
-fn review5_post_play_actions_render_html_control_page_on_timeout_and_volume_key_isolates_links() {
-    // Review #5 Finding #31 + follow-up to Review #4 #3:
-    // 1. When POST /action/play-random, /action/play-sequential, or /action/play-file hits a
-    //    saturated/timed-out storage bucket, it MUST render the full HTML control page (with
-    //    Pause, Next, and an error banner) rather than a bare text 504!
-    // 2. A local junction/symlink pointing to another volume (e.g. a different drive or UNC)
-    //    must be billed to the target volume's bucket, not the parent drive's bucket.
-    use audiophile_player_control::server::{
-        MAX_FS_HELPERS_PER_ROOT, fs_volume_key, run_fs_op_bounded_for_key,
-    };
-    use std::sync::{Arc as StdArc, Condvar, Mutex};
-    use std::time::Duration;
-
-    let stalled_root = PathBuf::from(r"\\192.0.2.88\PostTimeoutShare");
-    let stalled_key = fs_volume_key(&stalled_root);
-    let release = StdArc::new((Mutex::new(false), Condvar::new()));
-
     for _ in 0..MAX_FS_HELPERS_PER_ROOT {
         let rel = StdArc::clone(&release);
         let res = run_fs_op_bounded_for_key(&stalled_key, Duration::from_millis(15), move || {
@@ -1124,75 +1089,72 @@ fn review5_post_play_actions_render_html_control_page_on_timeout_and_volume_key_
         assert!(res.is_err());
     }
 
-    let shared = SharedControl::new(stalled_root.clone(), "Test DAC");
-    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
-    let port = server.addr().port();
-
-    let enc_dir = audiophile_player_control::browser::url_encode(
-        &audiophile_player_control::browser::encode_path_token(&stalled_root),
+    // Local drive remains completely unstarved.
+    let local_shared = SharedControl::new(local_dir.clone(), "Test DAC");
+    local_shared.set_api_token(TEST_TOKEN.to_string());
+    let mut local_server = ControlServer::start(Arc::clone(&local_shared), None).unwrap();
+    let local_resp = bearer_req(local_server.addr(), "GET", "/api/v1/browse", TEST_TOKEN, "");
+    assert!(
+        local_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {local_resp:?}"
     );
-    let enc_file = audiophile_player_control::browser::url_encode(
-        &audiophile_player_control::browser::encode_path_token(&stalled_root.join("track.flac")),
-    );
+    local_server.shutdown();
 
-    for (endpoint, body) in [
-        ("/action/play-random", format!("dir={enc_dir}")),
-        ("/action/play-sequential", format!("dir={enc_dir}")),
-        (
-            "/action/play-file",
-            format!("dir={enc_dir}&path={enc_file}"),
-        ),
+    // Saturated stalled root returns structured 504 busy on browse/play, while pause/next stay instant.
+    let stalled_shared = SharedControl::new(stalled_root.clone(), "Test DAC");
+    stalled_shared.set_api_token(TEST_TOKEN.to_string());
+    let mut stalled_server = ControlServer::start(Arc::clone(&stalled_shared), None).unwrap();
+
+    for (endpoint, expected_cmd) in [
+        ("/api/v1/pause", ControlCommand::Pause),
+        ("/api/v1/next", ControlCommand::Next),
     ] {
-        let resp = http_request(
-            server.addr(),
-            &format!(
-                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            ),
-        );
+        let t0 = Instant::now();
+        let resp = bearer_req(stalled_server.addr(), "POST", endpoint, TEST_TOKEN, "");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
         assert!(
-            resp.starts_with("HTTP/1.1 504 Gateway Timeout"),
-            "{endpoint}: expected 504 status with HTML body, got: {resp:?}"
+            t0.elapsed() < Duration::from_millis(500),
+            "{endpoint} must NOT block on filesystem I/O"
         );
-        assert!(
-            resp.contains("text/html"),
-            "{endpoint}: expected text/html control page on timeout, got: {resp:?}"
-        );
-        assert!(
-            (resp.contains("/action/pause") || resp.contains("/action/resume"))
-                && resp.contains("/action/next"),
-            "{endpoint}: timeout HTML page must keep Pause/Resume and Next controls clickable!"
-        );
-        assert!(
-            resp.contains("Storage timed out or is busy"),
-            "{endpoint}: timeout HTML page must show clear error banner!"
-        );
+        assert_eq!(stalled_shared.take_pending_command(), Some(expected_cmd));
     }
 
-    server.shutdown();
+    let browse_busy = bearer_req(
+        stalled_server.addr(),
+        "GET",
+        "/api/v1/browse",
+        TEST_TOKEN,
+        "",
+    );
+    assert_error_envelope(&browse_busy, "HTTP/1.1 504 Gateway Timeout", "busy");
+
+    let play_busy = bearer_req(
+        stalled_server.addr(),
+        "POST",
+        "/api/v1/play",
+        TEST_TOKEN,
+        r#"{"order":"random"}"#,
+    );
+    assert_error_envelope(&play_busy, "HTTP/1.1 504 Gateway Timeout", "busy");
+
+    stalled_server.shutdown();
 
     let (lock, cv) = &*release;
     *lock.lock().unwrap() = true;
     cv.notify_all();
+    let _ = fs::remove_dir_all(&local_dir);
 }
 
 #[test]
-fn api_v1_requires_bearer_token_and_supports_status_playback_and_deferred_shutdown() {
+fn api_v1_requires_auth_and_supports_deferred_shutdown_and_strict_body_limits() {
     let dir = make_temp_music_dir("api_v1_auth");
     fs::write(dir.join("track01.flac"), b"").unwrap();
 
     let shared = SharedControl::new(dir.clone(), "Test DAC");
-    shared.set_api_token("0123456789abcdef0123456789abcdef".to_string());
-    shared.set_effective_options(audiophile_player_core::json::JsonValue::obj(vec![
-        (
-            "ultimate",
-            audiophile_player_core::json::JsonValue::from(true),
-        ),
-        (
-            "device",
-            audiophile_player_core::json::JsonValue::from("Test DAC"),
-        ),
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.set_effective_options(JsonValue::obj(vec![
+        ("ultimate", JsonValue::from(true)),
+        ("device", JsonValue::from("Test DAC")),
     ]));
     let shutdown_fired = Arc::new(AtomicBool::new(false));
     let sf = Arc::clone(&shutdown_fired);
@@ -1203,128 +1165,69 @@ fn api_v1_requires_bearer_token_and_supports_status_playback_and_deferred_shutdo
     let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
     let addr = server.addr();
     let port = addr.port();
-    let token = "0123456789abcdef0123456789abcdef";
 
-    // 1. Missing or wrong Bearer token must be rejected with 401.
-    let no_auth = http_request(
-        addr,
-        &format!("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-    );
-    assert!(
-        no_auth.starts_with("HTTP/1.1 401 Unauthorized"),
-        "got: {no_auth}"
-    );
-
-    let bad_auth = http_request(
-        addr,
-        &format!(
-            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer wrongtoken\r\n\r\n"
-        ),
-    );
-    assert!(
-        bad_auth.starts_with("HTTP/1.1 401 Unauthorized"),
-        "got: {bad_auth}"
-    );
-
-    // 2. Valid Bearer token returns structured ap.status/1 JSON.
-    let ok_status = http_request(
-        addr,
-        &format!(
-            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
-        ),
-    );
-    assert!(ok_status.starts_with("HTTP/1.1 200 OK"), "got: {ok_status}");
-    assert!(ok_status.contains("\"schema\":\"ap.status/1\""));
-    assert!(ok_status.contains("\"dac\":\"Test DAC\""));
-    assert!(ok_status.contains("\"restart_pending\":false"));
-    assert!(ok_status.contains("\"ultimate\":true"));
-
-    // 3. Playback control routes require Bearer token and enqueue commands.
-    for (route, expected) in [
-        ("/api/v1/pause", ControlCommand::Pause),
-        ("/api/v1/resume", ControlCommand::Resume),
-        ("/api/v1/next", ControlCommand::Next),
-    ] {
-        let resp = http_request(
+    assert_error_envelope(
+        &http_request(
             addr,
-            &format!(
-                "POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
-            ),
-        );
-        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{route} got: {resp}");
-        assert_eq!(shared.take_pending_command(), Some(expected));
-    }
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
+    assert_error_envelope(
+        &bearer_req(addr, "GET", "/api/v1/status", "wrongtoken", ""),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
 
-    // 4. Deferred shutdown (`when=after_track`) while playing returns 202 with immediate=false,
-    //    marks restart_pending, and does NOT trigger immediate shutdown yet.
     shared.set_playing(
-        audiophile_player_control::state::PlayModeLabel::Random,
+        PlayModeLabel::Random,
         "track01.flac".to_string(),
         "16/44100 Hz -> 352800 Hz f64".to_string(),
     );
-    let deferred = http_request(
+    let deferred = bearer_req(
         addr,
-        &format!(
-            "POST /api/v1/shutdown?when=after_track HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
-        ),
+        "POST",
+        "/api/v1/shutdown?when=after_track",
+        TEST_TOKEN,
+        "",
     );
-    assert!(
-        deferred.starts_with("HTTP/1.1 202 Accepted"),
-        "got: {deferred}"
+    assert!(deferred.starts_with("HTTP/1.1 202 Accepted"));
+    let djson = parse_json_body(&deferred);
+    assert_eq!(
+        djson.get("schema").and_then(JsonValue::as_str),
+        Some("ap.action/1")
     );
-    assert!(deferred.contains("\"immediate\":false"), "got: {deferred}");
+    assert_eq!(
+        djson.get("immediate").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert!(shared.is_shutdown_after_track());
     assert!(!shutdown_fired.load(Ordering::SeqCst));
 
-    let status_after = http_request(
-        addr,
-        &format!(
-            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
-        ),
-    );
-    assert!(status_after.contains("\"restart_pending\":true"));
-
-    // 5. Immediate shutdown (`when=now`) returns 202 and invokes shutdown callback immediately.
-    let now_resp = http_request(
-        addr,
-        &format!(
-            "POST /api/v1/shutdown?when=now HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
-        ),
-    );
-    assert!(
-        now_resp.starts_with("HTTP/1.1 202 Accepted"),
-        "got: {now_resp}"
-    );
+    let now_resp = bearer_req(addr, "POST", "/api/v1/shutdown?when=now", TEST_TOKEN, "");
+    assert!(now_resp.starts_with("HTTP/1.1 202 Accepted"));
     assert!(shutdown_fired.load(Ordering::SeqCst));
 
-    // 6. Review #9 O3: Transfer-Encoding (chunked) MUST be rejected with 501 (never treated as
-    //    empty `{}` starting random playback!), and truncated bodies MUST be rejected with 400!
     let chunked_resp = http_request(
         addr,
         &format!(
-            "POST /api/v1/play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"
+            "POST /api/v1/play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"
         ),
     );
-    assert!(
-        chunked_resp.starts_with("HTTP/1.1 501 Not Implemented"),
-        "O3 expected 501 for chunked POST, got: {chunked_resp}"
-    );
+    assert!(chunked_resp.starts_with("HTTP/1.1 501 Not Implemented"));
     assert_eq!(shared.take_pending_command(), None);
 
-    // Truncated body: Content-Length: 50 with only 5 bytes sent and write half closed.
     {
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
         let req = format!(
-            "POST /api/v1/play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 50\r\n\r\n{{\"a\":"
+            "POST /api/v1/play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 50\r\n\r\n{{\"a\":"
         );
-        std::io::Write::write_all(&mut s, req.as_bytes()).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
         let _ = s.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
-        let _ = std::io::Read::read_to_string(&mut s, &mut resp);
-        assert!(
-            resp.starts_with("HTTP/1.1 400 Bad Request"),
-            "O3 expected 400 for truncated POST, got: {resp}"
-        );
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
         assert_eq!(shared.take_pending_command(), None);
     }
 

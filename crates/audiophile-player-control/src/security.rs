@@ -11,7 +11,7 @@
 //! - Lexical root confinement under the configured music root while permitting local NTFS
 //!   junctions and volume mount points mounted inside that root (rejecting any reparse target
 //!   that points to a UNC/network share or device namespace).
-//! - Regular-file + `.flac` validation for `/action/play-file` and engine open paths.
+//! - Regular-file + `.flac` validation for `/api/v1/play-file` and engine open paths.
 //! - Strict `Host`, `Origin`, and `Sec-Fetch-Site` checks against DNS rebinding and cross-site
 //!   requests.
 
@@ -441,7 +441,7 @@ pub fn is_valid_localhost_origin(origin: &str, bound_port: u16) -> bool {
 }
 
 /// Validate `Sec-Fetch-Site` (when present): only `same-origin` or `none` are permitted for
-/// sensitive endpoints (`POST /action/*`, `GET /api/status`, and `GET /?dir=...`).
+/// sensitive endpoints (`/api/v1/*` and `/login`).
 pub fn is_allowed_fetch_site(sec_fetch_site: &str) -> bool {
     let trimmed = sec_fetch_site.trim();
     trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none")

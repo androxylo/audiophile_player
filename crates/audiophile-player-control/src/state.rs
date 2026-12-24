@@ -19,6 +19,10 @@ use crate::security::normalize_allowed_root;
 
 /// Maximum number of queued relative commands (`Next`) before additional clicks are dropped.
 const MAX_QUEUED_COMMANDS: usize = 16;
+/// Maximum number of unconsumed single-use `/login?nonce=...` tokens retained in memory.
+const MAX_ACTIVE_LOGIN_NONCES: usize = 16;
+/// Maximum number of active `ap_session` cookies retained in memory (ephemeral per run).
+const MAX_ACTIVE_SESSIONS: usize = 16;
 
 /// Metadata accompanying a UPnP `AVTransport::Play` / `SetAVTransportURI` / `Seek` stream request.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,7 +113,7 @@ impl PlayModeLabel {
     }
 }
 
-/// Immutable status snapshot rendered by HTML and `/api/status`.
+/// Immutable status snapshot rendered by `/api/v1/status`.
 #[derive(Debug, Clone)]
 pub struct ControlSnapshot {
     pub is_playing: bool,
@@ -149,6 +153,8 @@ struct InnerState {
     shutdown_after_track: bool,
     shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     api_token: Option<String>,
+    login_nonces: VecDeque<String>,
+    session_tokens: VecDeque<String>,
     effective_options: JsonValue,
     last_playback_stats: Option<JsonValue>,
     started_unix_s: u64,
@@ -192,6 +198,8 @@ impl SharedControl {
                 shutdown_after_track: false,
                 shutdown_callback: None,
                 api_token: None,
+                login_nonces: VecDeque::new(),
+                session_tokens: VecDeque::new(),
                 effective_options: JsonValue::Object(Vec::new()),
                 last_playback_stats: None,
                 started_unix_s: audiophile_player_core::track_db::now_unix_secs(),
@@ -208,7 +216,7 @@ impl SharedControl {
         Arc::clone(&self.live_output_peak_u32)
     }
 
-    /// Configured root folder that HTTP browsing and `/action/play-*` paths are confined to.
+    /// Configured root folder that HTTP browsing and `/api/v1/play*` paths are confined to.
     pub fn allowed_root(&self) -> PathBuf {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.allowed_root.clone()
@@ -358,6 +366,63 @@ impl SharedControl {
         st.api_token = Some(token);
     }
 
+    /// Mint a fresh single-use 256-bit login nonce for `GET /login?nonce=...`.
+    /// Stored strictly in memory so restarting the player invalidates all pending nonces.
+    pub fn issue_login_nonce(&self) -> Result<String, String> {
+        let nonce = generate_random_hex_32()?;
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while st.login_nonces.len() >= MAX_ACTIVE_LOGIN_NONCES {
+            st.login_nonces.pop_front();
+        }
+        st.login_nonces.push_back(nonce.clone());
+        Ok(nonce)
+    }
+
+    /// Atomically validate and consume a single-use login nonce in constant time.
+    /// On match, mints and stores a fresh ephemeral 256-bit `ap_session` token and returns it.
+    pub fn consume_login_nonce_and_create_session(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<String>, String> {
+        let candidate = nonce.trim().as_bytes();
+        if candidate.is_empty() {
+            return Ok(None);
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched_idx: Option<usize> = None;
+        for (idx, stored) in st.login_nonces.iter().enumerate() {
+            if constant_time_eq(stored.as_bytes(), candidate) {
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(idx) = matched_idx else {
+            return Ok(None);
+        };
+        st.login_nonces.remove(idx);
+        let session = generate_random_hex_32()?;
+        while st.session_tokens.len() >= MAX_ACTIVE_SESSIONS {
+            st.session_tokens.pop_front();
+        }
+        st.session_tokens.push_back(session.clone());
+        Ok(Some(session))
+    }
+
+    /// Verify an incoming `ap_session` cookie value in constant time against ephemeral run tokens.
+    pub fn verify_session_token(&self, token: &str) -> bool {
+        let candidate = token.trim().as_bytes();
+        if candidate.is_empty() {
+            return false;
+        }
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched = false;
+        for stored in &st.session_tokens {
+            if constant_time_eq(stored.as_bytes(), candidate) {
+                matched = true;
+            }
+        }
+        matched
+    }
+
     /// Record effective startup options JSON exposed in `GET /api/v1/status`.
     pub fn set_effective_options(&self, opts: JsonValue) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -439,6 +504,7 @@ impl SharedControl {
             ("dac_claimed", JsonValue::from(snap.is_playing)),
             ("mode", JsonValue::from(snap.mode.as_str())),
             ("dac", JsonValue::from(snap.dac_name)),
+            ("output_backend", JsonValue::from(snap.output_backend)),
             (
                 "active_folder",
                 JsonValue::from(snap.active_folder.to_string_lossy().into_owned()),
@@ -605,7 +671,59 @@ impl SharedControl {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Generate a cryptographically random 256-bit (64-lowercase-hex-char) secret token.
+/// Fails closed if the OS CSPRNG is unavailable.
+pub(crate) fn generate_random_hex_32() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill_random_bytes(&mut bytes)?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+#[cfg(windows)]
+fn fill_random_bytes(dst: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            dst.as_mut_ptr(),
+            dst.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "OS CSPRNG (BCryptGenRandom) failed with NTSTATUS 0x{:08x}",
+            status as u32
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn fill_random_bytes(dst: &mut [u8]) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+    f.read_exact(dst)
+        .map_err(|e| format!("failed reading /dev/urandom: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

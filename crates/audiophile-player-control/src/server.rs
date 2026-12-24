@@ -14,13 +14,16 @@
 //! Security & robustness guarantees:
 //! - Validates `Host` strictly matches `127.0.0.1:<port>` or `localhost:<port>` (`403` otherwise)
 //!   to block DNS rebinding and cross-site GET abuse.
-//! - Validates `Origin` and `Sec-Fetch-Site` on state-changing `POST /action/*` routes (and
-//!   blocks cross-site `GET /?dir=...` / `GET /api/status`).
+//! - Retires unauthenticated `/action/*` and `/api/status` routes; all state and control live
+//!   under `/api/v1/*`, authenticated via Bearer token (CLI/MCP) or an ephemeral single-use-nonce
+//!   `HttpOnly; SameSite=Strict` session cookie (Web UI).
+//! - Requires valid `Origin` and `Sec-Fetch-Site` on cookie-authenticated `POST` requests
+//!   (missing headers are rejected with `403`).
 //! - Rejects UNC, verbatim, device-namespace, reserved DOS device, and out-of-root paths before
-//!   any filesystem syscall, and requires regular `.flac` files for `/action/play-file`.
+//!   any filesystem syscall, and requires regular `.flac` files for `/api/v1/play-file`.
 //! - Caps headers at 8 KiB, enforces an overall per-request deadline (5 s), and dispatches
 //!   connections to bounded short-lived worker threads so slow clients or drives never stall
-//!   `/api/status` or `ControlServer::shutdown`.
+//!   `/api/v1/status` or `ControlServer::shutdown`.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
@@ -39,15 +42,22 @@ use audiophile_player_core::json::JsonValue;
 
 use crate::browser::{
     FolderListing, decode_path_token, encode_path_token, list_folder_entries_in_root,
-    parse_form_param, url_encode,
+    parse_form_param,
 };
-use crate::html::{render_control_page, render_status_json};
 use crate::security::{
     extract_unc_share, is_allowed_fetch_dest, is_allowed_fetch_site, is_valid_localhost_host,
     is_valid_localhost_origin, lexically_within_root, normalize_allowed_root,
-    validate_path_syntax_for_root, validate_path_within_root, validate_playable_flac_path,
+    normalized_paths_equal, validate_path_syntax_for_root, validate_path_within_root,
+    validate_playable_flac_path,
 };
 use crate::state::{ControlCommand, SharedControl};
+
+const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
+const UI_APP_JS: &str = include_str!("../assets/app.js");
+const UI_APP_CSS: &str = include_str!("../assets/app.css");
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+const UNAUTH_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Audiophile Player</h1><p>This control interface requires a browser session started from the player launcher.</p><p>Run <code>audiophile-player open</code> or double-click the desktop shortcut to sign in.</p></main></body></html>";
+const INVALID_NONCE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Launch link expired</h1><p>This one-time launch URL is invalid or was already used.</p><p>Run <code>audiophile-player open</code> to open a fresh session.</p></main></body></html>";
 
 /// Reasonable default localhost port range (avoids 80, 443, 8080; auto-skips busy ports).
 pub const DEFAULT_PORT_START: u16 = 8085;
@@ -264,7 +274,7 @@ fn fs_volume_key_with(
 /// Run a potentially blocking filesystem validation or directory-listing closure with a strict
 /// wall-clock timeout, a per-volume concurrency cap ([`MAX_FS_HELPERS_PER_ROOT`]), and a global
 /// cap ([`MAX_CONCURRENT_WORKERS`]) so a stalled NAS/USB drive can never starve local drives or
-/// prevent `POST /action/pause` from releasing the DAC.
+/// prevent `POST /api/v1/pause` from releasing the DAC.
 pub fn run_fs_op_bounded_for_key<T, F>(key: &str, timeout: Duration, op: F) -> Result<T, ()>
 where
     T: Send + 'static,
@@ -541,6 +551,7 @@ fn text_err(stream: &mut TcpStream, status: &str, msg: &str, deadline: Instant, 
 fn json_err(
     stream: &mut TcpStream,
     status: &str,
+    code: &str,
     msg: impl Into<String>,
     deadline: Instant,
     stop: &AtomicBool,
@@ -550,11 +561,47 @@ fn json_err(
         status,
         &JsonValue::obj(vec![
             ("ok", JsonValue::from(false)),
-            ("error", JsonValue::from(msg.into())),
+            (
+                "error",
+                JsonValue::obj(vec![
+                    ("code", JsonValue::from(code)),
+                    ("message", JsonValue::from(msg.into())),
+                ]),
+            ),
         ]),
         deadline,
         stop,
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiAuth {
+    Bearer,
+    SessionCookie,
+}
+
+fn parse_session_cookie(req: &HttpRequest) -> Option<&str> {
+    if req.has_duplicate_header("cookie") {
+        return None;
+    }
+    let header = req.header("cookie")?;
+    let mut found: Option<&str> = None;
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=') {
+            if name.trim() == "ap_session" {
+                if found.is_some() {
+                    // Reject duplicate ap_session cookies (fail closed against cookie shadowing).
+                    return None;
+                }
+                let v = val.trim();
+                if !v.is_empty() {
+                    found = Some(v);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Lexical pre-validation + per-volume bounded filesystem validation shared across HTML & `/api/v1`
@@ -599,19 +646,36 @@ fn handle_connection(
         }
     };
 
+    let (path, query) = req
+        .target
+        .split_once('?')
+        .unwrap_or((req.target.as_str(), ""));
+    let is_api_v1 = path.starts_with("/api/v1/");
+
     // Strict `Host` validation blocks DNS rebinding and cross-site GET/POST abuse.
     let valid_host = !req.has_duplicate_header("host")
         && req
             .header("host")
             .is_some_and(|h| is_valid_localhost_host(h, bound_port));
     if !valid_host {
-        text_err(
-            stream,
-            "403 Forbidden",
-            "Forbidden: invalid Host header",
-            conn_deadline,
-            stop,
-        );
+        if is_api_v1 {
+            json_err(
+                stream,
+                "403 Forbidden",
+                "forbidden",
+                "invalid Host header",
+                conn_deadline,
+                stop,
+            );
+        } else {
+            text_err(
+                stream,
+                "403 Forbidden",
+                "Forbidden: invalid Host header",
+                conn_deadline,
+                stop,
+            );
+        }
         return;
     }
 
@@ -620,58 +684,35 @@ fn handle_connection(
         .header("sec-fetch-dest")
         .is_some_and(|dest| !is_allowed_fetch_dest(dest))
     {
-        text_err(
-            stream,
-            "403 Forbidden",
-            "Forbidden: embedded framing rejected",
-            conn_deadline,
-            stop,
-        );
+        if is_api_v1 {
+            json_err(
+                stream,
+                "403 Forbidden",
+                "forbidden",
+                "embedded framing rejected",
+                conn_deadline,
+                stop,
+            );
+        } else {
+            text_err(
+                stream,
+                "403 Forbidden",
+                "Forbidden: embedded framing rejected",
+                conn_deadline,
+                stop,
+            );
+        }
         return;
-    }
-
-    let (path, query) = req
-        .target
-        .split_once('?')
-        .unwrap_or((req.target.as_str(), ""));
-
-    // Enforce Origin / Sec-Fetch-Site checks on all state-changing POST routes.
-    if req.method == "POST" {
-        if req
-            .header("origin")
-            .is_some_and(|origin| !is_valid_localhost_origin(origin, bound_port))
-        {
-            text_err(
-                stream,
-                "403 Forbidden",
-                "Forbidden: cross-origin POST rejected",
-                conn_deadline,
-                stop,
-            );
-            return;
-        }
-        if req
-            .header("sec-fetch-site")
-            .is_some_and(|site| !is_allowed_fetch_site(site))
-        {
-            text_err(
-                stream,
-                "403 Forbidden",
-                "Forbidden: cross-site POST rejected",
-                conn_deadline,
-                stop,
-            );
-            return;
-        }
     }
 
     let allowed_root = shared.allowed_root();
 
-    // Token-authenticated JSON API (`/api/v1/*`) used by CLI `status`/`stop`/`restart` & MCP supervisor.
-    if path.starts_with("/api/v1/") {
+    // Authenticated JSON API (`/api/v1/*`) used by Web UI, CLI lifecycle commands, and MCP.
+    if is_api_v1 {
         handle_api_v1(
             stream,
             &req,
+            bound_port,
             path,
             query,
             shared,
@@ -682,107 +723,8 @@ fn handle_connection(
         return;
     }
 
-    let body_str = req.body_lossy();
     match (req.method.as_str(), path) {
-        ("GET", "/") => {
-            let raw_dir_param = parse_form_param(query, "dir").filter(|s| !s.trim().is_empty());
-            if raw_dir_param.is_some()
-                && req
-                    .header("sec-fetch-site")
-                    .is_some_and(|site| !is_allowed_fetch_site(site))
-            {
-                text_err(
-                    stream,
-                    "403 Forbidden",
-                    "Forbidden: cross-site directory probe rejected",
-                    conn_deadline,
-                    stop,
-                );
-                return;
-            }
-
-            let snap = shared.snapshot();
-            let root_for_fs = allowed_root.clone();
-            let fallback_dir = snap.active_folder.clone();
-            // Review #6 Finding #9: purely lexical pre-validation before any bounded worker or
-            // bucket lookup so illegal prefixes / out-of-root paths trigger ZERO syscalls.
-            let display_dir_on_timeout = if let Some(raw) = raw_dir_param.as_deref() {
-                let decoded = match decode_path_token(raw) {
-                    Ok(p) => p,
-                    Err(reason) => {
-                        text_err(
-                            stream,
-                            "403 Forbidden",
-                            &format!("Forbidden path: {reason}"),
-                            conn_deadline,
-                            stop,
-                        );
-                        return;
-                    }
-                };
-                match prevalidate_lexical_path_for_root(&decoded, &allowed_root) {
-                    Ok(norm) => norm,
-                    Err(reason) => {
-                        text_err(
-                            stream,
-                            "403 Forbidden",
-                            &format!("Forbidden path: {reason}"),
-                            conn_deadline,
-                            stop,
-                        );
-                        return;
-                    }
-                }
-            } else {
-                fallback_dir.clone()
-            };
-            let fs_key = fs_volume_key(&display_dir_on_timeout);
-            let prevalidated_for_fs = display_dir_on_timeout.clone();
-            let has_raw_dir = raw_dir_param.is_some();
-            let fs_res = run_fs_op_bounded_for_key(&fs_key, FS_OP_DEADLINE, move || {
-                let browse_dir = if has_raw_dir {
-                    match validate_path_within_root(&prevalidated_for_fs, &root_for_fs) {
-                        Ok(valid) => {
-                            populate_reparse_volume_cache_bounded(&valid);
-                            valid
-                        }
-                        Err(reason) => return Err(reason),
-                    }
-                } else {
-                    fallback_dir
-                };
-                Ok(list_folder_entries_in_root(&browse_dir, &root_for_fs))
-            });
-            let html = match fs_res {
-                Ok(Ok(listing)) => render_control_page(&snap, &listing),
-                Ok(Err(reason)) => {
-                    text_err(
-                        stream,
-                        "403 Forbidden",
-                        &format!("Forbidden path: {reason}"),
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-                Err(()) => render_timeout_control_html(
-                    &snap,
-                    display_dir_on_timeout,
-                    &allowed_root,
-                    "Storage timed out or is busy while reading this folder. Playback controls (Pause / Next / Play) and other folders remain available.",
-                ),
-            };
-            write_response(
-                stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-                None,
-                conn_deadline,
-                stop,
-            );
-        }
-        ("GET", "/api/status") => {
+        ("GET", "/login") => {
             if req
                 .header("sec-fetch-site")
                 .is_some_and(|site| !is_allowed_fetch_site(site))
@@ -790,233 +732,201 @@ fn handle_connection(
                 text_err(
                     stream,
                     "403 Forbidden",
-                    "Forbidden: cross-site status fetch rejected",
+                    "Forbidden: cross-site login rejected",
                     conn_deadline,
                     stop,
                 );
                 return;
             }
-            let json = render_status_json(&shared.snapshot());
-            write_response(
+            let nonce = parse_form_param(query, "nonce").unwrap_or_default();
+            match shared.consume_login_nonce_and_create_session(&nonce) {
+                Ok(Some(session)) => {
+                    let cookie = format!("ap_session={session}; HttpOnly; SameSite=Strict; Path=/");
+                    write_response_ext(
+                        stream,
+                        "303 See Other",
+                        "text/plain; charset=utf-8",
+                        b"OK",
+                        Some("/"),
+                        "no-store",
+                        UI_CSP,
+                        Some(&cookie),
+                        Some("no-referrer"),
+                        conn_deadline,
+                        stop,
+                    );
+                }
+                Ok(None) => {
+                    write_response_ext(
+                        stream,
+                        "403 Forbidden",
+                        "text/html; charset=utf-8",
+                        INVALID_NONCE_HTML.as_bytes(),
+                        None,
+                        "no-store",
+                        UI_CSP,
+                        None,
+                        Some("no-referrer"),
+                        conn_deadline,
+                        stop,
+                    );
+                }
+                Err(err) => text_err(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("session creation error: {err}"),
+                    conn_deadline,
+                    stop,
+                ),
+            }
+        }
+        ("GET", "/") => {
+            let has_session =
+                parse_session_cookie(&req).is_some_and(|token| shared.verify_session_token(token));
+            if has_session {
+                write_response_ext(
+                    stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    UI_INDEX_HTML.as_bytes(),
+                    None,
+                    "no-cache",
+                    UI_CSP,
+                    None,
+                    Some("no-referrer"),
+                    conn_deadline,
+                    stop,
+                );
+            } else {
+                write_response_ext(
+                    stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    UNAUTH_HTML.as_bytes(),
+                    None,
+                    "no-store",
+                    UI_CSP,
+                    None,
+                    Some("no-referrer"),
+                    conn_deadline,
+                    stop,
+                );
+            }
+        }
+        ("GET", "/app.js") => {
+            write_response_ext(
                 stream,
                 "200 OK",
-                "application/json; charset=utf-8",
-                json.as_bytes(),
+                "application/javascript; charset=utf-8",
+                UI_APP_JS.as_bytes(),
                 None,
+                "no-cache",
+                UI_CSP,
+                None,
+                Some("no-referrer"),
                 conn_deadline,
                 stop,
             );
         }
-        ("POST", action_path @ ("/action/play-random" | "/action/play-sequential")) => {
-            let dir = match extract_validated_dir_bounded(&body_str, shared, &allowed_root) {
-                Ok(d) => d,
-                Err(BoundedValidationError::Rejected(reason)) => {
-                    text_err(
-                        stream,
-                        "403 Forbidden",
-                        &format!("Forbidden folder: {reason}"),
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-                Err(BoundedValidationError::TimedOut) => {
-                    write_storage_timeout_control_page(
-                        stream,
-                        shared,
-                        &allowed_root,
-                        &body_str,
-                        "Storage timed out or is busy validating folder path. Playback controls (Pause / Next / Play) and other folders remain available.",
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-            };
-            let cmd = if action_path == "/action/play-sequential" {
-                ControlCommand::PlaySequential(dir.clone())
-            } else {
-                ControlCommand::PlayRandom(dir.clone())
-            };
-            shared.submit_command(cmd);
-            redirect_to_dir(stream, &dir, conn_deadline, stop);
-        }
-        ("POST", "/action/play-file") => {
-            let dir = match extract_validated_dir_bounded(&body_str, shared, &allowed_root) {
-                Ok(d) => d,
-                Err(BoundedValidationError::Rejected(reason)) => {
-                    text_err(
-                        stream,
-                        "403 Forbidden",
-                        &format!("Forbidden folder: {reason}"),
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-                Err(BoundedValidationError::TimedOut) => {
-                    write_storage_timeout_control_page(
-                        stream,
-                        shared,
-                        &allowed_root,
-                        &body_str,
-                        "Storage timed out or is busy validating folder path. Playback controls (Pause / Next / Play) and other folders remain available.",
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-            };
-            let Some(raw_path) =
-                parse_form_param(&body_str, "path").filter(|s| !s.trim().is_empty())
-            else {
-                text_err(
-                    stream,
-                    "400 Bad Request",
-                    "Missing file path",
-                    conn_deadline,
-                    stop,
-                );
-                return;
-            };
-            let decoded = match decode_path_token(&raw_path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    text_err(
-                        stream,
-                        "400 Bad Request",
-                        &format!("Invalid path token: {reason}"),
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-            };
-            let valid_file = match validate_path_bounded(&decoded, &allowed_root, true) {
-                Ok(p) => p,
-                Err(BoundedValidationError::Rejected(reason)) => {
-                    text_err(
-                        stream,
-                        "403 Forbidden",
-                        &format!("Rejected file path: {reason}"),
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-                Err(BoundedValidationError::TimedOut) => {
-                    write_storage_timeout_control_page(
-                        stream,
-                        shared,
-                        &allowed_root,
-                        &body_str,
-                        "Storage timed out or is busy validating file path. Playback controls (Pause / Next / Play) and other folders remain available.",
-                        conn_deadline,
-                        stop,
-                    );
-                    return;
-                }
-            };
-            shared.submit_command(ControlCommand::PlayFile(valid_file));
-            redirect_to_dir(stream, &dir, conn_deadline, stop);
-        }
-        ("POST", action_path @ ("/action/next" | "/action/pause" | "/action/resume")) => {
-            // Review #3 Finding #4: submit Next/Pause/Resume IMMEDIATELY with ZERO blocking FS I/O
-            // so a stalled NAS/USB drive can never delay skipping or releasing the exclusive DAC pin.
-            let cmd = match action_path {
-                "/action/next" => ControlCommand::Next,
-                "/action/pause" => ControlCommand::Pause,
-                _ => ControlCommand::Resume,
-            };
-            shared.submit_command(cmd);
-            let dir = extract_syntax_only_dir(&body_str, shared, &allowed_root);
-            redirect_to_dir(stream, &dir, conn_deadline, stop);
+        ("GET", "/app.css") => {
+            write_response_ext(
+                stream,
+                "200 OK",
+                "text/css; charset=utf-8",
+                UI_APP_CSS.as_bytes(),
+                None,
+                "no-cache",
+                UI_CSP,
+                None,
+                Some("no-referrer"),
+                conn_deadline,
+                stop,
+            );
         }
         _ => text_err(stream, "404 Not Found", "Not Found", conn_deadline, stop),
     }
 }
 
-fn extract_validated_dir_bounded(
-    body: &str,
-    shared: &SharedControl,
-    allowed_root: &Path,
-) -> Result<PathBuf, BoundedValidationError> {
-    match parse_form_param(body, "dir").filter(|s| !s.trim().is_empty()) {
-        Some(raw) => {
-            let decoded = decode_path_token(&raw).map_err(BoundedValidationError::Rejected)?;
-            validate_path_bounded(&decoded, allowed_root, false)
-        }
-        None => Ok(shared.snapshot().active_folder),
-    }
+fn path_display_name(path: &Path) -> String {
+    path.file_name()
+        .filter(|n| !n.is_empty())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// Pure-memory redirect folder extraction performing **zero** filesystem syscalls (Review #9 O12:
-/// delegates directly to `prevalidate_lexical_path_for_root`).
-fn extract_syntax_only_dir(body: &str, shared: &SharedControl, allowed_root: &Path) -> PathBuf {
-    parse_form_param(body, "dir")
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|raw| decode_path_token(&raw).ok())
-        .and_then(|decoded| prevalidate_lexical_path_for_root(&decoded, allowed_root).ok())
-        .unwrap_or_else(|| shared.snapshot().active_folder)
-}
-
-/// Build the full interactive HTML control page with an error banner when storage times out
-/// (shared by `GET /` and `POST /action/play-*` timeouts, Review #9 O12).
-fn render_timeout_control_html(
-    snap: &crate::state::ControlSnapshot,
-    display_dir: PathBuf,
-    allowed_root: &Path,
-    error_message: &str,
-) -> String {
+fn build_browse_json(listing: &FolderListing, allowed_root: &Path) -> JsonValue {
     let norm_root = normalize_allowed_root(allowed_root);
-    let parent_dir = display_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .filter(|p| lexically_within_root(p, &norm_root));
-    let listing = FolderListing {
-        current_dir: display_dir,
-        parent_dir,
-        subdirs: Vec::new(),
-        flac_files: Vec::new(),
-        error: Some(error_message.to_string()),
+    let mut crumbs = Vec::new();
+    let mut cur = listing.current_dir.clone();
+    loop {
+        if !lexically_within_root(&cur, &norm_root) {
+            break;
+        }
+        crumbs.push(JsonValue::obj(vec![
+            ("token", JsonValue::from(encode_path_token(&cur))),
+            ("name", JsonValue::from(path_display_name(&cur))),
+        ]));
+        if normalized_paths_equal(&cur, &norm_root) {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    crumbs.reverse();
+
+    let parent_json = match &listing.parent_dir {
+        Some(p) => JsonValue::obj(vec![
+            ("token", JsonValue::from(encode_path_token(p))),
+            ("name", JsonValue::from(path_display_name(p))),
+        ]),
+        None => JsonValue::Null,
     };
-    render_control_page(snap, &listing)
-}
 
-fn write_storage_timeout_control_page(
-    stream: &mut TcpStream,
-    shared: &SharedControl,
-    allowed_root: &Path,
-    body: &str,
-    error_message: &str,
-    deadline: Instant,
-    stop: &AtomicBool,
-) {
-    let snap = shared.snapshot();
-    let display_dir = extract_syntax_only_dir(body, shared, allowed_root);
-    let html = render_timeout_control_html(&snap, display_dir, allowed_root, error_message);
-    write_response(
-        stream,
-        "504 Gateway Timeout",
-        "text/html; charset=utf-8",
-        html.as_bytes(),
-        None,
-        deadline,
-        stop,
-    );
-}
+    let subdirs_json = listing
+        .subdirs
+        .iter()
+        .map(|p| {
+            JsonValue::obj(vec![
+                ("token", JsonValue::from(encode_path_token(p))),
+                ("name", JsonValue::from(path_display_name(p))),
+            ])
+        })
+        .collect();
 
-fn redirect_to_dir(stream: &mut TcpStream, dir: &Path, deadline: Instant, stop: &AtomicBool) {
-    let loc = format!("/?dir={}", url_encode(&encode_path_token(dir)));
-    write_response(
-        stream,
-        "303 See Other",
-        "text/plain; charset=utf-8",
-        b"OK",
-        Some(&loc),
-        deadline,
-        stop,
-    );
+    let files_json = listing
+        .flac_files
+        .iter()
+        .map(|p| {
+            JsonValue::obj(vec![
+                ("token", JsonValue::from(encode_path_token(p))),
+                ("name", JsonValue::from(path_display_name(p))),
+            ])
+        })
+        .collect();
+
+    JsonValue::obj(vec![
+        ("schema", JsonValue::from("ap.browse/1")),
+        (
+            "dir",
+            JsonValue::obj(vec![
+                (
+                    "token",
+                    JsonValue::from(encode_path_token(&listing.current_dir)),
+                ),
+                (
+                    "display",
+                    JsonValue::from(listing.current_dir.to_string_lossy().into_owned()),
+                ),
+            ]),
+        ),
+        ("parent", parent_json),
+        ("breadcrumbs", JsonValue::Array(crumbs)),
+        ("subdirs", JsonValue::Array(subdirs_json)),
+        ("files", JsonValue::Array(files_json)),
+        ("error", JsonValue::opt_str(listing.error.as_deref())),
+    ])
 }
 
 fn write_json_response(
@@ -1027,12 +937,16 @@ fn write_json_response(
     stop: &AtomicBool,
 ) {
     let body = payload.to_compact_string();
-    write_response(
+    write_response_ext(
         stream,
         status,
         "application/json; charset=utf-8",
         body.as_bytes(),
         None,
+        "no-store",
+        "frame-ancestors 'none'",
+        None,
+        Some("no-referrer"),
         deadline,
         stop,
     );
@@ -1042,6 +956,7 @@ fn write_json_response(
 fn handle_api_v1(
     stream: &mut TcpStream,
     req: &HttpRequest,
+    bound_port: u16,
     path: &str,
     query: &str,
     shared: &SharedControl,
@@ -1049,11 +964,95 @@ fn handle_api_v1(
     deadline: Instant,
     stop: &AtomicBool,
 ) {
-    if !shared.verify_bearer_token(req.header("authorization")) {
+    let auth = if shared.verify_bearer_token(req.header("authorization")) {
+        ApiAuth::Bearer
+    } else if parse_session_cookie(req).is_some_and(|tok| shared.verify_session_token(tok)) {
+        ApiAuth::SessionCookie
+    } else {
         json_err(
             stream,
             "401 Unauthorized",
-            "unauthorized: missing or invalid Bearer token",
+            "unauthorized",
+            "unauthorized: missing or invalid Bearer token or session cookie",
+            deadline,
+            stop,
+        );
+        return;
+    };
+
+    if req.method == "POST" {
+        match auth {
+            ApiAuth::SessionCookie => {
+                // Cookie-authenticated POST requires BOTH Origin and Sec-Fetch-Site (CSRF defense).
+                let valid_origin = req
+                    .header("origin")
+                    .is_some_and(|origin| is_valid_localhost_origin(origin, bound_port));
+                if !valid_origin {
+                    json_err(
+                        stream,
+                        "403 Forbidden",
+                        "forbidden",
+                        "missing or invalid Origin header for cookie-authenticated POST",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+                let valid_site = req
+                    .header("sec-fetch-site")
+                    .is_some_and(is_allowed_fetch_site);
+                if !valid_site {
+                    json_err(
+                        stream,
+                        "403 Forbidden",
+                        "forbidden",
+                        "missing or invalid Sec-Fetch-Site header for cookie-authenticated POST",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            }
+            ApiAuth::Bearer => {
+                if req
+                    .header("origin")
+                    .is_some_and(|origin| !is_valid_localhost_origin(origin, bound_port))
+                {
+                    json_err(
+                        stream,
+                        "403 Forbidden",
+                        "forbidden",
+                        "cross-origin POST rejected",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+                if req
+                    .header("sec-fetch-site")
+                    .is_some_and(|site| !is_allowed_fetch_site(site))
+                {
+                    json_err(
+                        stream,
+                        "403 Forbidden",
+                        "forbidden",
+                        "cross-site POST rejected",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            }
+        }
+    } else if req
+        .header("sec-fetch-site")
+        .is_some_and(|site| !is_allowed_fetch_site(site))
+    {
+        json_err(
+            stream,
+            "403 Forbidden",
+            "forbidden",
+            "cross-site API request rejected",
             deadline,
             stop,
         );
@@ -1071,6 +1070,82 @@ fn handle_api_v1(
                 stop,
             );
         }
+        ("GET", "/api/v1/browse") => {
+            let raw_dir_param = parse_form_param(query, "dir").filter(|s| !s.trim().is_empty());
+            let fallback_dir = shared.snapshot().active_folder;
+            let prevalidated_dir = if let Some(raw) = raw_dir_param.as_deref() {
+                let decoded = match decode_path_token(raw) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid dir token: {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                };
+                match prevalidate_lexical_path_for_root(&decoded, allowed_root) {
+                    Ok(norm) => norm,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "403 Forbidden",
+                            "path_rejected",
+                            format!("forbidden path: {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                fallback_dir.clone()
+            };
+
+            let root_for_fs = allowed_root.to_path_buf();
+            let fs_key = fs_volume_key(&prevalidated_dir);
+            let has_raw_dir = raw_dir_param.is_some();
+            let fs_res = run_fs_op_bounded_for_key(&fs_key, FS_OP_DEADLINE, move || {
+                let browse_dir = if has_raw_dir {
+                    match validate_path_within_root(&prevalidated_dir, &root_for_fs) {
+                        Ok(valid) => {
+                            populate_reparse_volume_cache_bounded(&valid);
+                            valid
+                        }
+                        Err(reason) => return Err(reason),
+                    }
+                } else {
+                    fallback_dir
+                };
+                Ok(list_folder_entries_in_root(&browse_dir, &root_for_fs))
+            });
+            match fs_res {
+                Ok(Ok(listing)) => {
+                    let payload = build_browse_json(&listing, allowed_root);
+                    write_json_response(stream, "200 OK", &payload, deadline, stop);
+                }
+                Ok(Err(reason)) => json_err(
+                    stream,
+                    "403 Forbidden",
+                    "path_rejected",
+                    format!("forbidden path: {reason}"),
+                    deadline,
+                    stop,
+                ),
+                Err(()) => json_err(
+                    stream,
+                    "504 Gateway Timeout",
+                    "busy",
+                    "storage timed out or is busy while reading folder",
+                    deadline,
+                    stop,
+                ),
+            }
+        }
         ("POST", route @ ("/api/v1/pause" | "/api/v1/resume" | "/api/v1/next")) => {
             let (cmd, action) = match route {
                 "/api/v1/pause" => (ControlCommand::Pause, "pause"),
@@ -1082,6 +1157,7 @@ fn handle_api_v1(
                 stream,
                 "200 OK",
                 &JsonValue::obj(vec![
+                    ("schema", JsonValue::from("ap.action/1")),
                     ("ok", JsonValue::from(true)),
                     ("action", JsonValue::from(action)),
                 ]),
@@ -1101,6 +1177,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "400 Bad Request",
+                        "bad_request",
                         format!("invalid JSON body: {err}"),
                         deadline,
                         stop,
@@ -1113,11 +1190,39 @@ fn handle_api_v1(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("random")
                 .to_ascii_lowercase();
-            let folder_raw = body_json
-                .get("folder")
-                .and_then(JsonValue::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| shared.snapshot().active_folder);
+            let dir_token = body_json.get("dir_token").and_then(JsonValue::as_str);
+            let raw_folder = body_json.get("folder").and_then(JsonValue::as_str);
+            if dir_token.is_some() && raw_folder.is_some() {
+                json_err(
+                    stream,
+                    "400 Bad Request",
+                    "bad_request",
+                    "provide either 'dir_token' or 'folder', not both",
+                    deadline,
+                    stop,
+                );
+                return;
+            }
+            let folder_raw = if let Some(tok) = dir_token {
+                match decode_path_token(tok) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid 'dir_token': {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            } else if let Some(f) = raw_folder {
+                PathBuf::from(f)
+            } else {
+                shared.snapshot().active_folder
+            };
 
             let valid_dir = match validate_path_bounded(&folder_raw, allowed_root, false) {
                 Ok(d) => d,
@@ -1125,6 +1230,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "403 Forbidden",
+                        "path_rejected",
                         format!("forbidden folder: {reason}"),
                         deadline,
                         stop,
@@ -1135,6 +1241,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "504 Gateway Timeout",
+                        "busy",
                         "storage timed out validating folder",
                         deadline,
                         stop,
@@ -1151,6 +1258,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "400 Bad Request",
+                        "bad_request",
                         format!("invalid order '{other}'; expected random or sequential"),
                         deadline,
                         stop,
@@ -1162,6 +1270,7 @@ fn handle_api_v1(
                 stream,
                 "200 OK",
                 &JsonValue::obj(vec![
+                    ("schema", JsonValue::from("ap.action/1")),
                     ("ok", JsonValue::from(true)),
                     ("action", JsonValue::from("play")),
                     ("order", JsonValue::from(order)),
@@ -1181,6 +1290,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "400 Bad Request",
+                        "bad_request",
                         format!("invalid JSON body: {err}"),
                         deadline,
                         stop,
@@ -1188,22 +1298,54 @@ fn handle_api_v1(
                     return;
                 }
             };
-            let Some(path_str) = body_json.get("path").and_then(JsonValue::as_str) else {
-                json_err(
-                    stream,
-                    "400 Bad Request",
-                    "missing 'path' field",
-                    deadline,
-                    stop,
-                );
-                return;
+            let file_token = body_json.get("file_token").and_then(JsonValue::as_str);
+            let raw_path = body_json.get("path").and_then(JsonValue::as_str);
+            let target_path = match (file_token, raw_path) {
+                (Some(_), Some(_)) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        "provide either 'file_token' or 'path', not both",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+                (Some(tok), None) => match decode_path_token(tok) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid 'file_token': {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                },
+                (None, Some(p)) => PathBuf::from(p),
+                (None, None) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        "missing 'file_token' or 'path' field",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
             };
-            let valid_file = match validate_path_bounded(Path::new(path_str), allowed_root, true) {
+            let valid_file = match validate_path_bounded(&target_path, allowed_root, true) {
                 Ok(p) => p,
                 Err(BoundedValidationError::Rejected(reason)) => {
                     json_err(
                         stream,
                         "403 Forbidden",
+                        "path_rejected",
                         format!("rejected file path: {reason}"),
                         deadline,
                         stop,
@@ -1214,6 +1356,7 @@ fn handle_api_v1(
                     json_err(
                         stream,
                         "504 Gateway Timeout",
+                        "busy",
                         "storage timed out validating file",
                         deadline,
                         stop,
@@ -1226,6 +1369,7 @@ fn handle_api_v1(
                 stream,
                 "200 OK",
                 &JsonValue::obj(vec![
+                    ("schema", JsonValue::from("ap.action/1")),
                     ("ok", JsonValue::from(true)),
                     ("action", JsonValue::from("play_file")),
                     (
@@ -1237,7 +1381,55 @@ fn handle_api_v1(
                 stop,
             );
         }
+        ("POST", "/api/v1/login-nonce") => {
+            if auth != ApiAuth::Bearer {
+                json_err(
+                    stream,
+                    "403 Forbidden",
+                    "forbidden",
+                    "login-nonce requires Bearer authentication",
+                    deadline,
+                    stop,
+                );
+                return;
+            }
+            match shared.issue_login_nonce() {
+                Ok(nonce) => {
+                    let ui_url = format!("http://127.0.0.1:{bound_port}/login?nonce={nonce}");
+                    write_json_response(
+                        stream,
+                        "200 OK",
+                        &JsonValue::obj(vec![
+                            ("schema", JsonValue::from("ap.login_nonce/1")),
+                            ("ok", JsonValue::from(true)),
+                            ("ui_url", JsonValue::from(ui_url)),
+                        ]),
+                        deadline,
+                        stop,
+                    );
+                }
+                Err(err) => json_err(
+                    stream,
+                    "500 Internal Server Error",
+                    "internal_error",
+                    format!("failed issuing login nonce: {err}"),
+                    deadline,
+                    stop,
+                ),
+            }
+        }
         ("POST", "/api/v1/shutdown") => {
+            if auth != ApiAuth::Bearer {
+                json_err(
+                    stream,
+                    "403 Forbidden",
+                    "forbidden",
+                    "shutdown requires Bearer authentication",
+                    deadline,
+                    stop,
+                );
+                return;
+            }
             let mut when = parse_form_param(query, "when").unwrap_or_default();
             if when.is_empty() && !body_str.trim().is_empty() {
                 if let Ok(v) = JsonValue::parse(&body_str) {
@@ -1252,6 +1444,7 @@ fn handle_api_v1(
                 json_err(
                     stream,
                     "400 Bad Request",
+                    "bad_request",
                     format!("invalid 'when' value '{when}'; expected 'now' or 'after_track'"),
                     deadline,
                     stop,
@@ -1268,6 +1461,7 @@ fn handle_api_v1(
                 stream,
                 "202 Accepted",
                 &JsonValue::obj(vec![
+                    ("schema", JsonValue::from("ap.action/1")),
                     ("ok", JsonValue::from(true)),
                     ("accepted", JsonValue::from(true)),
                     (
@@ -1283,6 +1477,7 @@ fn handle_api_v1(
         _ => json_err(
             stream,
             "404 Not Found",
+            "not_found",
             format!("unknown API route {} {path}", req.method),
             deadline,
             stop,
@@ -1299,21 +1494,55 @@ fn write_response(
     deadline: Instant,
     stop: &AtomicBool,
 ) {
+    write_response_ext(
+        stream,
+        status,
+        content_type,
+        body,
+        location,
+        "no-store",
+        "frame-ancestors 'none'",
+        None,
+        None,
+        deadline,
+        stop,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_response_ext(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    location: Option<&str>,
+    cache_control: &str,
+    csp: &str,
+    set_cookie: Option<&str>,
+    referrer_policy: Option<&str>,
+    deadline: Instant,
+    stop: &AtomicBool,
+) {
     let mut head = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
+         Cache-Control: {cache_control}\r\n\
          X-Frame-Options: DENY\r\n\
-         Content-Security-Policy: frame-ancestors 'none'\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n",
+         Content-Security-Policy: {csp}\r\n\
+         X-Content-Type-Options: nosniff\r\n",
         body.len()
     );
+    if let Some(rp) = referrer_policy {
+        head.push_str(&format!("Referrer-Policy: {rp}\r\n"));
+    }
+    if let Some(cookie) = set_cookie {
+        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+    }
     if let Some(loc) = location {
         head.push_str(&format!("Location: {loc}\r\n"));
     }
-    head.push_str("\r\n");
+    head.push_str("Connection: close\r\n\r\n");
     if write_all_bounded(
         stream,
         head.as_bytes(),

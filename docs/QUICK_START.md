@@ -331,10 +331,11 @@ Music starts in random order from your music folder. To stop: close the console 
 ### 7. The web page
 
 ```powershell
+audiophile-player open       # opens the authenticated Web UI in your default browser
 audiophile-player status     # shows "Web UI: http://127.0.0.1:<port>"
 ```
 
-It's a deliberately tiny page, reachable **only from the same PC**: folder browser, Play Random / Play Sequential / Next, Pause (which releases the DAC), the current track and format, the [Ultimate decision report](ULTIMATE_MODE.md#reading-the-decision-report), and the last actions. More in [Getting Started](GETTING_STARTED.md#the-web-page).
+It's a small offline single-page UI, reachable **only from the same PC** via a single-use launch nonce that sets an ephemeral `HttpOnly; SameSite=Strict` session cookie (invalidated on player restart): folder browser with breadcrumbs, Play Random / Play in Order / Next, Pause (which releases the DAC), the current track and format, the [Ultimate decision report](ULTIMATE_MODE.md#reading-the-decision-report), and the last 50 actions. Opening `http://127.0.0.1:<port>/` directly without signing in shows only a prompt to run `audiophile-player open`. More in [Getting Started](GETTING_STARTED.md#the-web-page).
 
 ### 8. Shortcuts later
 

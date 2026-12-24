@@ -192,6 +192,8 @@ pub enum RunMode {
     Config(ConfigCommand),
     /// Query the running player instance (`audiophile-player status [--json]`).
     Status { as_json: bool },
+    /// Open the authenticated Web UI in the default browser (`audiophile-player open [--json]`).
+    Open { as_json: bool },
     /// Gracefully stop the running player (`audiophile-player stop [--when now|after-track] [--json]`).
     Stop { after_track: bool, as_json: bool },
     /// Gracefully restart the running player with updated options (`audiophile-player restart ...`).
@@ -348,6 +350,10 @@ where
         Some("status") => {
             iter.next();
             return parse_status_args(iter);
+        }
+        Some("open") => {
+            iter.next();
+            return parse_open_args(iter);
         }
         Some("stop") => {
             iter.next();
@@ -928,6 +934,22 @@ where
     Ok(RunMode::Status { as_json })
 }
 
+fn parse_open_args<I>(mut iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut as_json = false;
+    while let Some(raw) = iter.next() {
+        let arg = require_utf8_arg("open", raw)?;
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("open".to_string()))),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown open option '{other}'")),
+        }
+    }
+    Ok(RunMode::Open { as_json })
+}
+
 /// Single shared `--when` parser for CLI `stop`/`restart` and MCP `player_stop`/`player_restart`
 /// (Review #9 Q6). Returns `Ok(true)` for `after-track`, `Ok(false)` for `now`.
 pub fn parse_when(raw: &str) -> Result<bool, String> {
@@ -969,6 +991,7 @@ pub fn validate_play_argv(flags: &[String]) -> Result<(), String> {
                 RunMode::Devices { .. } => "devices",
                 RunMode::Config(_) => "config",
                 RunMode::Status { .. } => "status",
+                RunMode::Open { .. } => "open",
                 RunMode::Stop { .. } => "stop",
                 RunMode::Restart { .. } => "restart",
                 RunMode::Mcp => "mcp",

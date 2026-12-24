@@ -35,14 +35,14 @@ The console window shows the DAC it picked, the output rate and format, and one 
 
 ### The web page
 
-A deliberately tiny page, reachable **only from the same PC**:
-- **Folder browser.** Pick a folder or a single file.
-- **Play Random**, **Play Sequential**, **Next**.
+A small offline single-page UI backed by the authenticated `/api/v1` API, reachable **only from the same PC**:
+- **Folder browser.** Breadcrumbs, subfolders, and FLAC files; click a file to play it or **Play this folder**.
+- **Play Random**, **Play in Order**, **Next**.
 - **Pause**, which also *releases the DAC* so other apps can use it.
-- The current track, its format, and the [Ultimate decision report](ULTIMATE_MODE.md#reading-the-decision-report).
+- The current track, its format, DAC, peak, and the [Ultimate decision report](ULTIMATE_MODE.md#reading-the-decision-report).
 - A log of the last 50 actions.
 
-The page uses the first free port from 8085 to 8199. `audiophile-player status` always shows the real address, and the desktop icon opens it for you (if the player is already running, the icon only reopens the page; it never starts a second player).
+The page uses the first free port from 8085 to 8199. Run `audiophile-player open` (or double-click the desktop icon) to open it with a fresh single-use launch nonce that sets an ephemeral `HttpOnly; SameSite=Strict` session cookie (invalidated whenever the player restarts). The legacy unauthenticated `/action/*` and `/api/status` endpoints have been removed. `audiophile-player status` shows the base address.
 
 ---
 

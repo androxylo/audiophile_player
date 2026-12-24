@@ -85,6 +85,7 @@ pub fn run_cli_main() -> ExitCode {
         } => finish_cli(diag::run_devices_cli(output_transport, as_json)),
         RunMode::Config(cmd) => finish_cli(diag::run_config_cli(cmd)),
         RunMode::Status { as_json } => finish_cli(lifecycle::run_status_cli(as_json)),
+        RunMode::Open { as_json } => finish_cli(lifecycle::run_open_cli(as_json)),
         RunMode::Stop {
             after_track,
             as_json,

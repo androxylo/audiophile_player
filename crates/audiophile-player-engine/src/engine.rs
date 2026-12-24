@@ -1266,10 +1266,13 @@ pub fn run_random_music_player(
 
     let http_server = ControlServer::start(shared.clone(), http_port)?;
     let http_url = http_server.url();
+    let login_nonce = shared.issue_login_nonce()?;
+    let ui_url = format!("{http_url}/login?nonce={login_nonce}");
 
     let run_state = RunStateFile {
         pid: std::process::id(),
         url: http_url.clone(),
+        ui_url: Some(ui_url),
         token: api_token,
         argv: startup_argv,
         effective_options: effective_options_json,

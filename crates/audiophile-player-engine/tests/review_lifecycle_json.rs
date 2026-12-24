@@ -27,6 +27,10 @@ fn review_roundtrip_run_state_file_edge_values() {
         let rs = RunStateFile {
             pid,
             url: format!("http://127.0.0.1:8085/{version}"),
+            ui_url: Some(format!(
+                "http://127.0.0.1:8085/login?nonce={}",
+                "cd".repeat(32)
+            )),
             token: "ab".repeat(32),
             argv: argv.clone(),
             effective_options: JsonValue::obj(vec![
@@ -46,6 +50,7 @@ fn review_roundtrip_run_state_file_edge_values() {
             let back = RunStateFile::from_json(&JsonValue::parse(&text).unwrap()).unwrap();
             assert_eq!(back.pid, pid);
             assert_eq!(back.url, rs.url);
+            assert_eq!(back.ui_url, rs.ui_url);
             assert_eq!(back.token, rs.token);
             assert_eq!(back.argv, argv);
             assert_eq!(back.effective_options, rs.effective_options);

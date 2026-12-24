@@ -61,6 +61,7 @@ pub fn mcp_audit_log_path() -> Option<PathBuf> {
 pub struct RunStateFile {
     pub pid: u32,
     pub url: String,
+    pub ui_url: Option<String>,
     pub token: String,
     pub argv: Vec<String>,
     pub effective_options: JsonValue,
@@ -74,6 +75,7 @@ impl RunStateFile {
             ("schema", JsonValue::from("ap.run_state/1")),
             ("pid", JsonValue::from(self.pid)),
             ("url", JsonValue::from(self.url.clone())),
+            ("ui_url", JsonValue::opt_str(self.ui_url.as_deref())),
             ("token", JsonValue::from(self.token.clone())),
             (
                 "argv",
@@ -96,6 +98,10 @@ impl RunStateFile {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "run.json missing 'url'".to_string())?
             .to_string();
+        let ui_url = val
+            .get("ui_url")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
         let token = val
             .get("token")
             .and_then(JsonValue::as_str)
@@ -126,6 +132,7 @@ impl RunStateFile {
         Ok(Self {
             pid,
             url,
+            ui_url,
             token,
             argv,
             effective_options,
@@ -578,6 +585,147 @@ pub fn query_running_status() -> Result<(RunStateFile, JsonValue), CliError> {
     }
 }
 
+/// Validate that a launch URL returned by `/api/v1/login-nonce` targets localhost `/login?nonce=<hex>`.
+pub fn is_valid_login_ui_url(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| raw.strip_prefix("http://localhost:"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((port_str, path_and_query)) = rest.split_once('/') else {
+        return false;
+    };
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+    {
+        return false;
+    }
+    let Some(nonce) = path_and_query.strip_prefix("login?nonce=") else {
+        return false;
+    };
+    nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+fn open_url_in_browser(url: &str) -> Result<(), CliError> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        return Err(CliError::general(format!(
+            "failed opening default browser for Web UI (ShellExecuteW returned {rc})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_url_in_browser(url: &str) -> Result<(), CliError> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let status = Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| CliError::general(format!("failed launching '{opener}': {e}")))?;
+    if !status.success() {
+        return Err(CliError::general(format!(
+            "'{opener}' exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Request a fresh single-use login URL from the running player and open it in the default browser.
+pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
+    let Some(rs) = RunStateFile::read_default() else {
+        return Err(CliError::instance(
+            "Audiophile Player is not running (run.json not found)",
+            "start it with `audiophile-player` or `scripts\\launch-audiophile-player.ps1`",
+        ));
+    };
+    if !is_pid_alive(rs.pid) {
+        return Err(CliError::instance(
+            format!(
+                "Audiophile Player is not running (stale run.json for PID {})",
+                rs.pid
+            ),
+            "start it with `audiophile-player`",
+        ));
+    }
+    let ui_url = match api_v1_request(&rs.url, &rs.token, "POST", "/api/v1/login-nonce", None) {
+        Ok((200, val)) => val
+            .get("ui_url")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                CliError::general("login-nonce endpoint did not return a 'ui_url' field")
+            })?,
+        Ok((code, val)) => {
+            return Err(CliError::general(format!(
+                "login-nonce endpoint returned HTTP {code}: {}",
+                val.to_compact_string()
+            )));
+        }
+        Err(err) => {
+            return Err(CliError::instance(
+                format!(
+                    "could not reach running player (PID {} at {}): {err}",
+                    rs.pid, rs.url
+                ),
+                "check if the player is still starting up or stopped",
+            ));
+        }
+    };
+    if !is_valid_login_ui_url(&ui_url) {
+        return Err(CliError::general(format!(
+            "refusing to open unexpected Web UI login URL '{ui_url}'"
+        )));
+    }
+    open_url_in_browser(&ui_url)?;
+    if as_json {
+        let out = JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.open/1")),
+            ("ok", JsonValue::from(true)),
+            ("pid", JsonValue::from(rs.pid)),
+            ("url", JsonValue::from(rs.url)),
+            ("ui_url", JsonValue::from(ui_url)),
+        ]);
+        println!("{}", out.to_pretty_string());
+    } else {
+        println!("Opened Audiophile Player Web UI in browser ({}).", rs.url);
+    }
+    Ok(())
+}
+
 pub fn run_status_cli(as_json: bool) -> Result<(), CliError> {
     match query_running_status() {
         Ok((_rs, val)) => {
@@ -1027,6 +1175,7 @@ mod tests {
         let rs = RunStateFile {
             pid: 12345,
             url: "http://127.0.0.1:8085".to_string(),
+            ui_url: Some(format!("http://127.0.0.1:8085/login?nonce={tok}")),
             token: tok.clone(),
             argv: vec!["--ultimate".to_string()],
             effective_options: JsonValue::obj(vec![("ultimate", JsonValue::from(true))]),
@@ -1036,7 +1185,13 @@ mod tests {
         let reparsed = RunStateFile::from_json(&rs.to_json()).unwrap();
         assert_eq!(reparsed.pid, 12345);
         assert_eq!(reparsed.token, tok);
+        assert_eq!(reparsed.ui_url, rs.ui_url);
         assert_eq!(reparsed.argv, vec!["--ultimate"]);
+        assert!(is_valid_login_ui_url(rs.ui_url.as_deref().unwrap()));
+        assert!(!is_valid_login_ui_url("https://evil.example/login?nonce=0"));
+        assert!(!is_valid_login_ui_url(&format!(
+            "http://127.0.0.1:8085/other?nonce={tok}"
+        )));
     }
 
     #[test]

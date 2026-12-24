@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Audiophile Player</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="title-group">
+      <h1>Audiophile Player</h1>
+      <span id="backend-label" class="subtitle">Zero Mixer</span>
+    </div>
+    <a class="manual-link" href="https://github.com/androxylo/audiophile_player" target="_blank" rel="noopener noreferrer">Manual (GitHub)</a>
+  </header>
+
+  <main class="layout">
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <span id="error-message"></span>
+      <button id="error-dismiss" type="button" class="btn-ghost" aria-label="Dismiss error">Dismiss</button>
+    </div>
+
+    <section class="card now-playing-card" aria-labelledby="now-playing-heading">
+      <div class="section-head">
+        <h2 id="now-playing-heading">Now Playing</h2>
+        <span id="status-badge" class="badge paused">Paused (DAC released)</span>
+      </div>
+      <div class="now-playing-body" aria-live="polite" aria-atomic="true">
+        <p id="track-title" class="track-title">Idle — DAC released</p>
+        <p id="track-format" class="meta-line">DAC available to other exclusive players.</p>
+        <div class="meta-grid">
+          <div class="meta-item">
+            <span class="meta-label">DAC</span>
+            <span id="dac-name" class="meta-value">—</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Mode</span>
+            <span id="mode-name" class="meta-value">Paused (DAC released)</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Peak</span>
+            <span id="track-peak" class="meta-value mono">—</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Peak Source</span>
+            <span id="peak-source" class="meta-value mono">—</span>
+          </div>
+        </div>
+        <p id="decision-report" class="decision mono" hidden></p>
+      </div>
+      <div class="transport" role="group" aria-label="Playback transport">
+        <button id="btn-play-random" type="button" class="btn primary">Play Random</button>
+        <button id="btn-play-sequential" type="button" class="btn primary">Play in Order</button>
+        <button id="btn-pause-resume" type="button" class="btn resume">Resume</button>
+        <button id="btn-next" type="button" class="btn">Next</button>
+      </div>
+      <p id="status-line" class="status-line">Connecting…</p>
+    </section>
+
+    <section class="card browser-card" aria-labelledby="browser-heading">
+      <div class="section-head">
+        <h2 id="browser-heading">Library Folders</h2>
+        <button id="btn-play-folder" type="button" class="btn btn-sm primary">Play this folder</button>
+      </div>
+      <nav id="breadcrumbs" class="breadcrumbs" aria-label="Folder breadcrumb"></nav>
+      <p id="current-dir-display" class="dir-display mono"></p>
+      <div id="browser-error" class="inline-error" role="status" hidden></div>
+      <ul id="browser-list" class="browser-list" aria-label="Folders and FLAC files"></ul>
+    </section>
+
+    <section class="card log-card" aria-labelledby="log-heading">
+      <div class="section-head">
+        <h2 id="log-heading">Recent Actions</h2>
+        <span class="subtitle">Latest 50</span>
+      </div>
+      <pre id="action-log" class="action-log"></pre>
+    </section>
+  </main>
+</body>
+</html>

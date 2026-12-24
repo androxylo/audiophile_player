@@ -19,6 +19,7 @@
 | `devices` | `audiophile-player devices [--output wasapi\|wasapi-push\|wdm-ks \| --kernel] [--json]` | List Windows WASAPI Exclusive (default) or WDM-KS audio render devices and probe 8fS support |
 | `config` | `audiophile-player config <show\|set\|unset> [ARGS]` | Inspect effective configuration or edit config.toml safely with .bak backup |
 | `status` | `audiophile-player status [--json]` | Query the running player instance via run.json and /api/v1/status |
+| `open` | `audiophile-player open [--json]` | Open the authenticated Web UI in the default browser using a single-use launch nonce |
 | `stop` | `audiophile-player stop [--when now\|after-track] [--json]` | Gracefully stop the running player instance and release the DAC |
 | `restart` | `audiophile-player restart [OPTIONS...] [--when after-track\|now] [--json]` | Gracefully restart the running player with updated options (default: after-track) |
 | `mcp` | `audiophile-player mcp` | Run the thin stdio MCP supervisor server for AI agents (never touches audio hardware) |
@@ -96,13 +97,13 @@
 |---|---|---|---|---|---|
 | `--config PATH` | — | `auto-discover` | play, scan, filters, doctor, config, restart | restart | Explicit TOML config file path (default: auto-discover) |
 | `--when MODE` | — | `after-track (restart) / now (stop)` | stop, restart | n/a | Shutdown timing for `stop` / `restart`: after-track \| now |
-| `--json` | — | `false` | help, doctor, devices, config, status, stop, restart, play | n/a | Emit one machine-readable JSON document to stdout |
+| `--json` | — | `false` | help, doctor, devices, config, status, open, stop, restart, play | n/a | Emit one machine-readable JSON document to stdout |
 | `--markdown` | — | `false` | help | n/a | Generate docs/CLI.md Markdown reference from cli_spec.rs |
 | `--effective` | — | `false` | config | n/a | Include default values in `config show` (not just file overrides) |
 | `--yes` | — | `false` | config, filters, restart, stop | n/a | Confirm non-interactively without prompting on stdin |
 | `--idle` | — | `false` | play | restart | Start idle without opening audio hardware (signal test mode) |
 | `-V, --version` | — | `false` | play | n/a | Show version, copyright, and GPL-3.0-or-later notice (supports --json) |
-| `-h, --help` | — | `false` | play, scan, filters, help, doctor, devices, config, status, stop, restart, mcp | n/a | Show summary help (or command-specific help) |
+| `-h, --help` | — | `false` | play, scan, filters, help, doctor, devices, config, status, open, stop, restart, mcp | n/a | Show summary help (or command-specific help) |
 
 ## Config-Only Keys (`config.toml`)
 

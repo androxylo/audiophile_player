@@ -15,7 +15,7 @@ readme = "README.md"
 keywords = ["audio", "http", "remote-control", "music-player"]
 categories = ["multimedia::audio", "web-programming::http-server"]
 rust-version.workspace = true
-include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/assets/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
 # --- end crates.io metadata ---
 
 [dependencies]

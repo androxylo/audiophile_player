@@ -66,7 +66,7 @@ if (-not (Test-Path -LiteralPath $exePath)) {
 # 1. If already running, NEVER launch a second instance (which would fail to lock the DAC).
 $existingUrl = Get-PlayerUiUrl $exePath
 if ($existingUrl) {
-    Start-Process $existingUrl
+    & $exePath open | Out-Null
     exit 0
 }
 $running = @(Get-Process -Name 'audiophile-player' -ErrorAction SilentlyContinue)
@@ -90,7 +90,7 @@ while ((Get-Date) -lt $deadline) {
 }
 
 if ($uiUrl) {
-    Start-Process $uiUrl
+    & $exePath open | Out-Null
 } else {
     Show-PlayerWarning "audiophile-player.exe was started, but its localhost Web Control UI did not become ready within 6 seconds.`n`nCheck the console window for DAC or configuration errors."
     exit 1
