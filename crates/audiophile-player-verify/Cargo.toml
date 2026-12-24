@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "audiophile-player-verify"
+description = "Independent f64 loopback null verification suite, harshness/NTF metrics, and audiophile-player-null CLI for Audiophile Player"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "audiophile-player-null"
+path = "src/bin/ap_null.rs"
+
+[dependencies]
+audiophile-player-core.workspace = true
+audiophile-player-source.workspace = true
+audiophile-player-dsp = { path = "../audiophile-player-dsp", features = ["verify"] }
+audiophile-player-output-win = { path = "../audiophile-player-output-win", features = ["verify"] }
+rustfft = "6.4"

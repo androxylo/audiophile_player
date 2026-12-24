@@ -212,13 +212,13 @@ FSR §1–§6 already catalogues the tags and the rule that each one feeds, and 
 ### 5.4 Stream sources
 - **HTTP FLAC (UPnP / BubbleUPnP / foobar2000):**
   - STREAMINFO and VORBIS_COMMENT arrive in the first bytes. Peak tags are already parsed (`http_stream.rs:1432`).
-  - DIDL-Lite gives `duration`, `sampleFrequency` and `bitsPerSample` (`ap-upnp/src/xml.rs`, `duration_s` parsed).
+  - DIDL-Lite gives `duration`, `sampleFrequency` and `bitsPerSample` (`audiophile-player-upnp/src/xml.rs`, `duration_s` parsed).
   - When STREAMINFO MD5 is set, learn-on-play also works for repeated Tidal plays.
 - **Tidal fMP4/DASH** (if BubbleUPnP serves it unconverted): not supported by the source layer today. The FLAC-in-MP4 `dfLa` box is expected to carry STREAMINFO including the MD5 (*unverified*; check when fMP4 support is designed, TID T1-1).
 - **Stream mode (I2/I3):** no metadata at all, so the decision comes from the analyser alone. Headroom uses HR's unknown-peak rule plus `M30`.
 
 ### 5.5 Implementation notes
-- **Extend the strict tag parser** (`ap-source/src/flac.rs`, same validation style as the peak parser) into a `TrackMetadata`:
+- **Extend the strict tag parser** (`audiophile-player-source/src/flac.rs`, same validation style as the peak parser) into a `TrackMetadata`:
   - CUESHEET per-track pre-emphasis.
   - `GENRE` (multi-valued), `ORIGINALDATE` / `ORIGINALYEAR` / `DATE`, `MEDIA`, `RELEASETYPE`, `CONDUCTOR`, `WORK`.
   - `ORIGINALSAMPLERATE`, `MQAENCODER`, `ENCODER`.
@@ -247,8 +247,8 @@ precision = "f64"              # "f64" | "dd" (U9; refused if throughput check f
 learn_on_play = true           # U5b YAML write-back
 ```
 - **The 30 s window is a constant** (`ULTIMATE_LOOKAHEAD_SECONDS = 30`, mandates M1/M2), not a setting.
-- **Parser:** `ap-core/src/config.rs` is a hand-written strict parser. Add `Section::Ultimate`, a duplicate check, key parsing, and add `[ultimate]` to the "supported:" error strings. Template: `audiophile-player.example.toml`.
-- **CLI:** `--ultimate`. Add a field to `RunMode::PlayRandom` (`ap-cli/src/cli_args.rs`), pass it through `main.rs`, and add help text.
+- **Parser:** `audiophile-player-core/src/config.rs` is a hand-written strict parser. Add `Section::Ultimate`, a duplicate check, key parsing, and add `[ultimate]` to the "supported:" error strings. Template: `audiophile-player.example.toml`.
+- **CLI:** `--ultimate`. Add a field to `RunMode::PlayRandom` (`audiophile-player/src/cli_args.rs`), pass it through `main.rs`, and add help text.
 - **Overrides:** an explicit `--filter`, `--shaper` or `--dac-bits` (or YAML `user.*`) still wins. Ultimate changes defaults and analysis depth, never the user's explicit choices.
 - **Engine hooks:**
   - `UltimateSelector: FilterSelector` via `UpsamplerPicker::with_selector` (`selector.rs:~600`).

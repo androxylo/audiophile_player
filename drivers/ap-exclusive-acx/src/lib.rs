@@ -28,7 +28,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ap_stream_protocol::{
+use audiophile_player_stream_protocol::{
     ApDriverConfig, ApDriverStatus, ApPcmChunkHeader, IOCTL_AP_GET_STATUS, IOCTL_AP_READ_PCM,
     IOCTL_AP_RESET_RING, IOCTL_AP_SET_CONFIG,
 };

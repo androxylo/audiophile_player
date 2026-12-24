@@ -6,17 +6,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ap-core",
-    "crates/ap-stream-protocol",
-    "crates/ap-source",
-    "crates/ap-dsp",
-    "crates/ap-output-win",
-    "crates/ap-capture",
-    "crates/ap-control",
-    "crates/ap-upnp",
-    "crates/ap-player",
-    "crates/ap-cli",
-    "crates/ap-verify",
+    "crates/audiophile-player-core",
+    "crates/audiophile-player-stream-protocol",
+    "crates/audiophile-player-source",
+    "crates/audiophile-player-dsp",
+    "crates/audiophile-player-output-win",
+    "crates/audiophile-player-capture",
+    "crates/audiophile-player-control",
+    "crates/audiophile-player-upnp",
+    "crates/audiophile-player-engine",
+    "crates/audiophile-player",
+    "crates/audiophile-player-verify",
 ]
 
 [workspace.package]
@@ -27,24 +27,24 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/androxylo/audiophile_player"
 
 [workspace.dependencies]
-ap-core = { path = "crates/ap-core" }
-ap-stream-protocol = { path = "crates/ap-stream-protocol" }
-ap-source = { path = "crates/ap-source" }
-ap-dsp = { path = "crates/ap-dsp" }
-ap-output-win = { path = "crates/ap-output-win" }
-ap-control = { path = "crates/ap-control" }
-ap-upnp = { path = "crates/ap-upnp" }
-ap-player = { path = "crates/ap-player" }
+audiophile-player-core = { path = "crates/audiophile-player-core" }
+audiophile-player-stream-protocol = { path = "crates/audiophile-player-stream-protocol" }
+audiophile-player-source = { path = "crates/audiophile-player-source" }
+audiophile-player-dsp = { path = "crates/audiophile-player-dsp" }
+audiophile-player-output-win = { path = "crates/audiophile-player-output-win" }
+audiophile-player-control = { path = "crates/audiophile-player-control" }
+audiophile-player-upnp = { path = "crates/audiophile-player-upnp" }
+audiophile-player-engine = { path = "crates/audiophile-player-engine" }
 
 # Optimize third-party codec/DSP dependencies even in dev/test builds so
 # decoding large 32-bit/384 kHz HiRes FLACs stays fast during `cargo test`.
 [profile.dev.package."*"]
 opt-level = 3
 
-# Keep ap-dsp fast in dev/test builds (debug assertions remain enabled) so
+# Keep audiophile-player-dsp fast in dev/test builds (debug assertions remain enabled) so
 # 384 kHz pipeline and loopback null tests run at >10x real time.
-[profile.dev.package.ap-dsp]
+[profile.dev.package.audiophile-player-dsp]
 opt-level = 2
 
-[profile.dev.package.ap-verify]
+[profile.dev.package.audiophile-player-verify]
 opt-level = 2

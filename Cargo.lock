@@ -3,106 +3,106 @@
 version = 4
 
 [[package]]
-name = "ap-capture"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "ap-output-win",
- "ap-verify",
- "windows-sys",
-]
-
-[[package]]
-name = "ap-cli"
-version = "0.4.1"
-dependencies = [
- "ap-player",
-]
-
-[[package]]
-name = "ap-control"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "ap-source",
-]
-
-[[package]]
-name = "ap-core"
-version = "0.4.1"
-
-[[package]]
-name = "ap-dsp"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "realfft",
-]
-
-[[package]]
-name = "ap-output-win"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "ap-source",
- "windows-sys",
-]
-
-[[package]]
-name = "ap-player"
-version = "0.4.1"
-dependencies = [
- "ap-control",
- "ap-core",
- "ap-dsp",
- "ap-output-win",
- "ap-source",
- "ap-stream-protocol",
- "ap-upnp",
- "ap-verify",
- "flac-codec",
-]
-
-[[package]]
-name = "ap-source"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "ap-stream-protocol",
- "flac-codec",
- "windows-sys",
-]
-
-[[package]]
-name = "ap-stream-protocol"
-version = "0.4.1"
-
-[[package]]
-name = "ap-upnp"
-version = "0.4.1"
-dependencies = [
- "ap-control",
- "ap-core",
- "ap-source",
- "windows-sys",
-]
-
-[[package]]
-name = "ap-verify"
-version = "0.4.1"
-dependencies = [
- "ap-core",
- "ap-dsp",
- "ap-output-win",
- "ap-source",
- "rustfft",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
+name = "audiophile-player"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-engine",
+]
+
+[[package]]
+name = "audiophile-player-capture"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "audiophile-player-output-win",
+ "audiophile-player-verify",
+ "windows-sys",
+]
+
+[[package]]
+name = "audiophile-player-control"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "audiophile-player-source",
+]
+
+[[package]]
+name = "audiophile-player-core"
+version = "0.4.1"
+
+[[package]]
+name = "audiophile-player-dsp"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "realfft",
+]
+
+[[package]]
+name = "audiophile-player-engine"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-control",
+ "audiophile-player-core",
+ "audiophile-player-dsp",
+ "audiophile-player-output-win",
+ "audiophile-player-source",
+ "audiophile-player-stream-protocol",
+ "audiophile-player-upnp",
+ "audiophile-player-verify",
+ "flac-codec",
+]
+
+[[package]]
+name = "audiophile-player-output-win"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "audiophile-player-source",
+ "windows-sys",
+]
+
+[[package]]
+name = "audiophile-player-source"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "audiophile-player-stream-protocol",
+ "flac-codec",
+ "windows-sys",
+]
+
+[[package]]
+name = "audiophile-player-stream-protocol"
+version = "0.4.1"
+
+[[package]]
+name = "audiophile-player-upnp"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-control",
+ "audiophile-player-core",
+ "audiophile-player-source",
+ "windows-sys",
+]
+
+[[package]]
+name = "audiophile-player-verify"
+version = "0.4.1"
+dependencies = [
+ "audiophile-player-core",
+ "audiophile-player-dsp",
+ "audiophile-player-output-win",
+ "audiophile-player-source",
+ "rustfft",
+]
 
 [[package]]
 name = "autocfg"

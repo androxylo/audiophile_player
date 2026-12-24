@@ -17,7 +17,7 @@ name = "ap_exclusive_audio"
 crate-type = ["cdylib"]
 
 [dependencies]
-ap-stream-protocol = { path = "../../crates/ap-stream-protocol" }
+audiophile-player-stream-protocol = { path = "../../crates/audiophile-player-stream-protocol" }
 
 [build-dependencies]
 bindgen = "0.72.1"

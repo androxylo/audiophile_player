@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 androxylo
+
+[package]
+name = "audiophile-player"
+description = "Thin audiophile-player CLI binary delegating to audiophile-player-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+verify = ["audiophile-player-engine/verify"]
+
+[[bin]]
+name = "audiophile-player"
+path = "src/main.rs"
+
+[dependencies]
+audiophile-player-engine.workspace = true

@@ -313,14 +313,14 @@ Installation and setup problems (installer exit codes, `doctor` items, DAC busy,
 
 ```text
 crates/
-  ap-core/            config, headroom, FLAC metadata, track DB, filter DB
-  ap-stream-protocol/ shared no_std kernel/user IOCTL ABI for exclusive capture
-  ap-source/          FLAC decoding, HTTP streams, exclusive kernel stream capture
-  ap-dsp/             upsampling, analysis, REW convolution, last-stage downsampler, quantizer
-  ap-output-win/      WDM-KS kernel streaming (Windows)
-  ap-upnp/            UPnP / DLNA renderer
-  ap-control/         local web page and /api/v1 control API
-  ap-cli/             the audiophile-player binary (CLI spec, diagnostics, lifecycle, MCP)
+  audiophile-player-core/            config, headroom, FLAC metadata, track DB, filter DB
+  audiophile-player-stream-protocol/ shared no_std kernel/user IOCTL ABI for exclusive capture
+  audiophile-player-source/          FLAC decoding, HTTP streams, exclusive kernel stream capture
+  audiophile-player-dsp/             upsampling, analysis, REW convolution, last-stage downsampler, quantizer
+  audiophile-player-output-win/      WDM-KS kernel streaming (Windows)
+  audiophile-player-upnp/            UPnP / DLNA renderer
+  audiophile-player-control/         local web page and /api/v1 control API
+  audiophile-player/             the audiophile-player binary (CLI spec, diagnostics, lifecycle, MCP)
 drivers/
   ap-exclusive-acx/   opt-in pure-Rust KMDF 1.31 + ACX 1.1 virtual render driver
 scripts/              bootstrap installer, shortcut launcher, release packager
@@ -329,7 +329,7 @@ poc/                  prototypes
 tests/                synthetic CC0 test fixtures
 ```
 
-Build: `cargo build --release --locked`; tests: `cargo test --workspace`. The CLI reference is generated: after changing an option in `crates/ap-cli/src/cli_spec.rs`, run `cargo run --bin audiophile-player -- help --markdown > docs/CLI.md`. AI coding agents: see [`AGENTS.md`](../AGENTS.md). Design background: [REQUIREMENTS.md](../REQUIREMENTS.md) and [docs/research/](research/).
+Build: `cargo build --release --locked`; tests: `cargo test --workspace`. The CLI reference is generated: after changing an option in `crates/audiophile-player/src/cli_spec.rs`, run `cargo run --bin audiophile-player -- help --markdown > docs/CLI.md`. AI coding agents: see [`AGENTS.md`](../AGENTS.md). Design background: [REQUIREMENTS.md](../REQUIREMENTS.md) and [docs/research/](research/).
 
 </details>
 

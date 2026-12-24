@@ -7,7 +7,7 @@
 use core::mem::size_of;
 use core::ptr;
 
-use ap_stream_protocol::{
+use audiophile_player_stream_protocol::{
     AP_STREAM_ABI_VERSION, ApDriverConfig, ApDriverStatus, ApPcmChunkHeader, ApStreamFormat,
     ApTraceEvent, CHUNK_FLAG_EOS, CHUNK_FLAG_SILENT_PACKET, CHUNK_FLAG_STREAM_RUNNING,
     MAX_READ_PCM_BYTES, STAGE_ALLOC_RT_PACKETS, STAGE_CREATE_STREAM, STAGE_DESTROY, STAGE_PAUSE,

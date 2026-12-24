@@ -15,12 +15,12 @@ dependencies = [
 name = "ap-exclusive-acx"
 version = "0.4.1"
 dependencies = [
- "ap-stream-protocol",
+ "audiophile-player-stream-protocol",
  "bindgen",
 ]
 
 [[package]]
-name = "ap-stream-protocol"
+name = "audiophile-player-stream-protocol"
 version = "0.4.1"
 
 [[package]]

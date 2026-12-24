@@ -1,7 +1,7 @@
 # INV-04: Final Quantization, Dither & 8fS Noise Shapers
 
-**Status:** Research complete for the noise-shaper / dither half of INV-04 (headroom half is resolved in `ap-core::headroom`, GitHub Issue #7). Hardware confirmation on Gungnir 2 is pending; see §7.
-**Scope:** The single `f64 → int` quantizer at `352.8 / 384 kHz` feeding a **Schiit Gungnir 2** (four TI `DAC8812CRUZ`, NOS mode). Covers dither, error-feedback noise-shaper design, output bit depth ("DAC bits"), stability, ultrasonic noise budget, and a Rust implementation spec for `ap-dsp::quantize`.
+**Status:** Research complete for the noise-shaper / dither half of INV-04 (headroom half is resolved in `audiophile-player-core::headroom`, GitHub Issue #7). Hardware confirmation on Gungnir 2 is pending; see §7.
+**Scope:** The single `f64 → int` quantizer at `352.8 / 384 kHz` feeding a **Schiit Gungnir 2** (four TI `DAC8812CRUZ`, NOS mode). Covers dither, error-feedback noise-shaper design, output bit depth ("DAC bits"), stability, ultrasonic noise budget, and a Rust implementation spec for `audiophile-player-dsp::quantize`.
 **Companion documents:** [02-audiophile-filter-survey.md](02-audiophile-filter-survey.md) §2, [03-filter-knowledge-base.md](03-filter-knowledge-base.md) §5 (shaper rate matrix and DAC Bits technique from `[HQP-M5]` / `[PGGB-V9]`), [05-rew-convolution-and-delay.md](05-rew-convolution-and-delay.md) §1 (why the shaper is the last stage).
 **Reproducible prototype:** [`poc/python/audiophile_poc/ns_design.py`](../../poc/python/audiophile_poc/ns_design.py) (numpy only; `python audiophile_poc/ns_design.py` from `poc/python`). All numbers in §3–§5 come from this script.
 
@@ -33,7 +33,7 @@ y[n] = clamp(q[n], -2^(B-1), 2^(B-1) - 1)       (clip AFTER computing e)
 
 - **TPDF inside the loop** makes the total error's first and second moments independent of the signal (Lipshitz / Wannamaker / Vanderkooy non-subtractive dither theory). The error is then white with variance `LSB²/4`, so the output noise spectrum is exactly `|NTF|² · LSB²/4`. Without dither, shaping only moves distortion around; it does not remove it.
 - The dither is shaped along with the rounding error ("shaped dither"). That is intended.
-- `N = 0` (`NTF = 1`) is exactly today's `TpdfDither` path in `ap-dsp::quantize`.
+- `N = 0` (`NTF = 1`) is exactly today's `TpdfDither` path in `audiophile-player-dsp::quantize`.
 
 ### 2.2 Gerzon–Craven Noise-Power Theorem
 For a monic, minimum-phase `NTF`: `(1/π)∫₀^π ln|NTF(e^{jω})| dω = 0` (it is `> 0` for non-minimum-phase NTFs). The log-magnitude dB area removed from one band must be added back somewhere else. At 8fS the protected 0–20 kHz band is only `20/192 = 10.4 %` of `[0, π]`. A `-40 dB` in-band dip therefore needs only about `+4.6 dB` (log-average) across the ultrasonic region. All our designs meet the bound with equality: the prototype measures `mean ln|NTF| ≈ -6·10⁻⁵`, which is the grid integration error.
@@ -112,7 +112,7 @@ At `352.8 kHz` every in-band figure is 1–5 dB smaller, because the audio band 
 
 ---
 
-## 6. Rust Implementation Spec (`ap-dsp::quantize`)
+## 6. Rust Implementation Spec (`audiophile-player-dsp::quantize`)
 
 1. **Structure:** Add per-channel `ShaperState { hist: [f64; 15], idx }` to `StreamingQuantizer`. Feedback is `Σ c_k·hist`. Update the history with `e = q - v`, computed **before** clamping. Clip error must never enter the loop: it is unbounded and would cause instability or limit cycles after an over.
 2. **Coefficients:** Embed frozen `const` tables per `(profile, rate ∈ {352800, 384000})`. Add a unit test that recomputes them with the Rust port of §2.3 (Levinson plus `ε` bisection) and checks agreement to `1e-9`, so the design is auditable rather than magic numbers. Other rates (lower-rate DACs): fall back to `TpdfDither` with a `[shaper warn]`, or design at startup. Never reuse 8fS tables at other rates.

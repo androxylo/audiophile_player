@@ -15,7 +15,7 @@ Across reference audiophile DSP engines (**HQPlayer**, **PGGB**, **Roon DSP**, *
    - Executing all linear time-invariant (LTI) stages in IEEE 754 `f64` before the single final quantizer keeps internal rounding noise at `~-319 dB`—orders of magnitude below both 24-bit PCM (`-144 dB`) and any physical DAC.
    - Per the decided headroom design (`HEADROOM_DESIGN.md`, Issue #7), REW IRs are **never normalized at load** so positive EQ boosts fill hardware/room dips on purpose. `PreparedStereoIr` measures exact `max |H(f)|` (`max_boost_db`, uncapped) via a `>= 2x` zero-padded real FFT, computes `l1_norm_db` for diagnostics only (emitting a dispersive-filter warning when `L1 - G_c > 6 dB`), and records a deterministic content hash; per-track convolution output is scaled only by the excess of `P + A_isp + G_up + max(G_c, 0)` (or `M + G_up`) over `0 dBFS`.
 
-### Locked Pipeline Order (`ap-dsp`)
+### Locked Pipeline Order (`audiophile-player-dsp`)
 ```text
 Source f64 blocks (<= 65,536 frames)
   -> 1. Headroom scaling (-3 dB / 0 dB hardcoded, f64)

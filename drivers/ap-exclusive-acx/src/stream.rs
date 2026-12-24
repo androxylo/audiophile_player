@@ -11,7 +11,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use ap_stream_protocol::{
+use audiophile_player_stream_protocol::{
     ApStreamFormat, STAGE_ALLOC_RT_PACKETS, STAGE_CREATE_STREAM, STAGE_RUN,
     STAGE_SET_RENDER_PACKET,
     clock_math::{

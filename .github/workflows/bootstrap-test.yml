@@ -13,8 +13,8 @@ on:
       - '.config/configuration.winget'
       - '.vsconfig'
       - '.github/workflows/bootstrap-test.yml'
-      - 'crates/ap-cli/src/cli_spec.rs'
-      - 'crates/ap-player/src/cli_spec.rs'
+      - 'crates/audiophile-player/src/cli_spec.rs'
+      - 'crates/audiophile-player-engine/src/cli_spec.rs'
       - 'docs/CLI.md'
       - 'docs/GETTING_STARTED.md'
   pull_request:
@@ -24,8 +24,8 @@ on:
       - '.config/configuration.winget'
       - '.vsconfig'
       - '.github/workflows/bootstrap-test.yml'
-      - 'crates/ap-cli/src/cli_spec.rs'
-      - 'crates/ap-player/src/cli_spec.rs'
+      - 'crates/audiophile-player/src/cli_spec.rs'
+      - 'crates/audiophile-player-engine/src/cli_spec.rs'
       - 'docs/CLI.md'
       - 'docs/GETTING_STARTED.md'
 

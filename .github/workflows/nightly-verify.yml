@@ -18,16 +18,16 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run ap-null full loopback check on all bundled fixtures
+      - name: Run audiophile-player-null full loopback check on all bundled fixtures
         shell: pwsh
         run: |
-          cargo run --release --locked -p ap-verify --bin ap-null -- --library tests/fixtures --count all --full --seed 2026
+          cargo run --release --locked -p audiophile-player-verify --bin audiophile-player-null -- --library tests/fixtures --count all --full --seed 2026
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run exhaustive L10 rate/format/shaper/bits matrix
         shell: pwsh
         run: |
-          cargo test --release --locked -p ap-verify --test matrix_l10 -- --ignored --nocapture
+          cargo test --release --locked -p audiophile-player-verify --test matrix_l10 -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload nightly null-test YAML reports

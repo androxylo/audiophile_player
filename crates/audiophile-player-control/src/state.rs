@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 androxylo
+
+//! Shared control state bridging the low-priority HTTP server thread and the audio engine.
+//!
+//! Pause and Stop are intentionally a single unified action ([`ControlCommand::Pause`]):
+//! pausing stops playback cleanly and releases the WDM-KS driver pin immediately so
+//! other exclusive players (such as Audirvana) can use the DAC while paused.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use audiophile_player_core::json::JsonValue;
+
+use crate::log::ActionLog;
+use crate::security::normalize_allowed_root;
+
+/// Maximum number of queued relative commands (`Next`) before additional clicks are dropped.
+const MAX_QUEUED_COMMANDS: usize = 16;
+
+/// Metadata accompanying a UPnP `AVTransport::Play` / `SetAVTransportURI` / `Seek` stream request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpnpPlayRequest {
+    pub uri: String,
+    pub display_name: String,
+    pub protocol_info: Option<String>,
+    pub sample_rate_hz: Option<u32>,
+    pub channels: Option<u16>,
+    pub bits_per_sample: Option<u16>,
+    pub duration_s: Option<f64>,
+    /// Optional start offset in seconds (used for `AVTransport::Seek` and Pause/Resume).
+    pub seek_offset_s: Option<f64>,
+    /// Monotonic generation token set ONLY when this request originated from a gapless
+    /// `SetNextAVTransportURI` prefetch (`None` for explicit `Play`/`Seek`/`SetAVTransportURI`
+    /// restarts of `CurrentURI`, Review #6 Findings #8 & #17).
+    pub prefetched_next_gen: Option<u64>,
+    /// Monotonic UPnP transport session generation stamped by `UpnpRendererState` so stale
+    /// engine callbacks (`TrackStart`, `EndOfQueue`, `FatalError`) from a stopped/superseded
+    /// stream can never clobber a newer `SetAVTransportURI` / `Play` / `Stop` transition.
+    pub transport_gen: Option<u64>,
+}
+
+impl Eq for UpnpPlayRequest {}
+
+/// Metadata accompanying a live exclusive-mode kernel capture stream (e.g. Tidal Desktop
+/// playing into Audiophile Player's ACX 1.1 virtual render driver, zero Windows mixer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCaptureRequest {
+    pub generation: u32,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub valid_bits_per_sample: u16,
+    pub caller_name: String,
+    pub caller_pid: u32,
+}
+
+/// Unified control commands issued by the HTTP UI, UPnP MediaRenderer, or Exclusive Stream Capture
+/// (no volume control).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCommand {
+    /// Play random FLAC files from the selected folder tree (`O(depth)` walk).
+    PlayRandom(PathBuf),
+    /// Play FLAC files sequentially from the selected folder tree (sorted lazy walk).
+    PlaySequential(PathBuf),
+    /// Play a specific selected FLAC file.
+    PlayFile(PathBuf),
+    /// Play a network lossless audio stream pushed by a UPnP control point (e.g. foobar2000).
+    PlayUpnp(UpnpPlayRequest),
+    /// Play a verified zero-mixer exclusive stream captured from the local ACX virtual endpoint
+    /// (e.g. vanilla Tidal Desktop app in Exclusive Mode).
+    PlayStreamCapture(StreamCaptureRequest),
+    /// Skip immediately (with smooth fade-out) to the next track in the active playback mode.
+    Next,
+    /// Unified Pause/Stop from local Web UI / CLI: fade out cleanly, preempt any active UPnP
+    /// playback, and release the WDM-KS DAC pin immediately.
+    Pause,
+    /// UPnP-initiated Pause/Stop (`AVTransport::Stop`, `Pause`, or empty `SetAVTransportURI`):
+    /// stops playback and releases the DAC pin WITHOUT calling `engine_mark_preempted()`, so a
+    /// pipelined `Stop -> SetAVTransportURI -> Play` sequence can never clobber the new track's
+    /// `Transitioning` state back to `Stopped`.
+    PauseUpnp,
+    /// Resume playback after Pause / EndOfQueue in the last active mode (no-op if already playing).
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayModeLabel {
+    Random,
+    Sequential,
+    SingleFile,
+    UpnpRenderer,
+    StreamCapture,
+    Paused,
+}
+
+impl PlayModeLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Random => "Play Random",
+            Self::Sequential => "Play Sequential",
+            Self::SingleFile => "Play File",
+            Self::UpnpRenderer => "UPnP Renderer",
+            Self::StreamCapture => "Exclusive Stream (Tidal / Live)",
+            Self::Paused => "Paused (DAC released)",
+        }
+    }
+}
+
+/// Immutable status snapshot rendered by HTML and `/api/status`.
+#[derive(Debug, Clone)]
+pub struct ControlSnapshot {
+    pub is_playing: bool,
+    pub mode: PlayModeLabel,
+    pub dac_name: String,
+    pub output_backend: String,
+    pub active_folder: PathBuf,
+    pub current_track: Option<String>,
+    pub current_format: Option<String>,
+    /// Optional Ultimate Mode showcase decision report summary (`U13`).
+    pub current_decision: Option<String>,
+    /// Current track maximum peak summary when known (metadata/cached whole-track peak and/or
+    /// dynamically updated live DAC output max peak). `None` when paused or silent/unknown.
+    pub current_peak: Option<String>,
+    /// Provenance of the peak evidence governing Ultimate Mode headroom (`exact-M`, `scan-tp`,
+    /// `cached-tp`, `tag-tp`, `tag-sp`, `unknown`). `None` outside Ultimate Mode or when paused.
+    pub peak_source: Option<String>,
+    pub recent_actions: Vec<String>,
+}
+
+struct InnerState {
+    is_playing: bool,
+    mode: PlayModeLabel,
+    dac_name: String,
+    output_backend: String,
+    allowed_root: PathBuf,
+    active_folder: PathBuf,
+    current_track: Option<String>,
+    current_format: Option<String>,
+    current_decision: Option<String>,
+    known_peak: Option<String>,
+    peak_source: Option<String>,
+    pending_commands: VecDeque<ControlCommand>,
+    log: ActionLog,
+    sink_stop_flag: Option<Arc<AtomicBool>>,
+    shutdown: bool,
+    shutdown_after_track: bool,
+    shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    api_token: Option<String>,
+    effective_options: JsonValue,
+    last_playback_stats: Option<JsonValue>,
+    started_unix_s: u64,
+    version: String,
+}
+
+/// Thread-safe control hub decoupled from real-time audio pumping.
+pub struct SharedControl {
+    inner: Mutex<InnerState>,
+    cv: Condvar,
+    /// Lock-free running maximum absolute 32-bit DAC sample observed for the currently audible
+    /// track/stream (`0` = no non-zero audio observed yet; `2^31` = `0.00 dBFS`).
+    live_output_peak_u32: Arc<AtomicU32>,
+}
+
+impl SharedControl {
+    pub fn new(initial_folder: PathBuf, dac_name: impl Into<String>) -> Arc<Self> {
+        let allowed_root = normalize_allowed_root(&initial_folder);
+        let mut log = ActionLog::default();
+        log.push(format!(
+            "Initialized control interface (folder: {})",
+            allowed_root.display()
+        ));
+        Arc::new(Self {
+            inner: Mutex::new(InnerState {
+                is_playing: false,
+                mode: PlayModeLabel::Paused,
+                dac_name: dac_name.into(),
+                output_backend: "WASAPI Exclusive".to_string(),
+                allowed_root: allowed_root.clone(),
+                active_folder: allowed_root,
+                current_track: None,
+                current_format: None,
+                current_decision: None,
+                known_peak: None,
+                peak_source: None,
+                pending_commands: VecDeque::new(),
+                log,
+                sink_stop_flag: None,
+                shutdown: false,
+                shutdown_after_track: false,
+                shutdown_callback: None,
+                api_token: None,
+                effective_options: JsonValue::Object(Vec::new()),
+                last_playback_stats: None,
+                started_unix_s: audiophile_player_core::track_db::now_unix_secs(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }),
+            cv: Condvar::new(),
+            live_output_peak_u32: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    /// Return a lock-free `Arc<AtomicU32>` handle for updating the active track's running maximum
+    /// output sample amplitude (`fetch_max`) directly from the real-time WaveRT thread.
+    pub fn live_output_peak_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.live_output_peak_u32)
+    }
+
+    /// Configured root folder that HTTP browsing and `/action/play-*` paths are confined to.
+    pub fn allowed_root(&self) -> PathBuf {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.allowed_root.clone()
+    }
+
+    /// Attach the active audio sink's `stop_handle()` so Pause / mode switch interrupts immediately.
+    pub fn attach_sink_stop_flag(&self, flag: Arc<AtomicBool>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.sink_stop_flag = Some(flag);
+    }
+
+    /// Submit a command from the HTTP server. Interrupts any currently playing track cleanly
+    /// (with fade-out & DAC release on Pause or mode change) and wakes a paused engine loop.
+    pub fn submit_command(&self, cmd: ControlCommand) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &cmd {
+            ControlCommand::PlayRandom(dir) => {
+                st.active_folder = dir.clone();
+                st.log
+                    .push(format!("Command: Play Random -> {}", dir.display()));
+            }
+            ControlCommand::PlaySequential(dir) => {
+                st.active_folder = dir.clone();
+                st.log
+                    .push(format!("Command: Play Sequential -> {}", dir.display()));
+            }
+            ControlCommand::PlayFile(file) => {
+                if let Some(parent) = file.parent() {
+                    st.active_folder = parent.to_path_buf();
+                }
+                st.log
+                    .push(format!("Command: Play File -> {}", file.display()));
+            }
+            ControlCommand::PlayUpnp(req) => {
+                st.log.push(format!(
+                    "Command: UPnP Play -> {} ({})",
+                    req.display_name, req.uri
+                ));
+            }
+            ControlCommand::PlayStreamCapture(req) => {
+                st.log.push(format!(
+                    "Command: Exclusive Stream -> {} (PID {}) {} Hz {}-in-{} bit PCM",
+                    req.caller_name,
+                    req.caller_pid,
+                    req.sample_rate_hz,
+                    req.valid_bits_per_sample,
+                    req.bits_per_sample
+                ));
+            }
+            ControlCommand::Next => {
+                st.log.push("Command: Next track");
+            }
+            ControlCommand::Pause => {
+                st.log
+                    .push("Command: Pause (stopping playback & releasing DAC driver)");
+            }
+            ControlCommand::PauseUpnp => {
+                st.log
+                    .push("Command: UPnP Pause/Stop (stopping playback & releasing DAC driver)");
+            }
+            ControlCommand::Resume => {
+                st.log.push("Command: Resume");
+            }
+        }
+        let trip_sink_stop = !matches!(cmd, ControlCommand::Resume);
+        match cmd {
+            // `Next` is a relative command: append it behind any pending `Play*` or earlier
+            // `Next` so rapid clicks advance multiple tracks and never drop a just-clicked
+            // `PlayFile` / `PlaySequential` / `PlayRandom`. If `Pause` is already queued,
+            // keep `Next` after `Pause` so pausing then skipping behaves consistently.
+            ControlCommand::Next => {
+                if st.pending_commands.len() < MAX_QUEUED_COMMANDS {
+                    st.pending_commands.push_back(ControlCommand::Next);
+                }
+            }
+            // Absolute commands (`Play*`, `Pause`, `Resume`) supersede earlier unconsumed commands.
+            other => {
+                st.pending_commands.clear();
+                st.pending_commands.push_back(other);
+            }
+        }
+        if trip_sink_stop {
+            if let Some(flag) = st.sink_stop_flag.as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// Take the next queued command in FIFO order without blocking.
+    pub fn take_pending_command(&self) -> Option<ControlCommand> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_commands.pop_front()
+    }
+
+    /// Returns `true` if any control command is currently queued for the engine consumer.
+    pub fn has_pending_command(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !st.pending_commands.is_empty()
+    }
+
+    /// Block cleanly at 0% CPU while paused until either a new command or process shutdown arrives.
+    pub fn wait_for_command_or_shutdown(&self) -> Option<ControlCommand> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.shutdown {
+                return None;
+            }
+            if let Some(cmd) = st.pending_commands.pop_front() {
+                return Some(cmd);
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Notify waiting engine threads that process shutdown was requested.
+    pub fn request_shutdown(&self) {
+        let cb = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let first = !st.shutdown;
+            st.shutdown = true;
+            if let Some(flag) = st.sink_stop_flag.as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            self.cv.notify_all();
+            if first {
+                st.shutdown_callback.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Attach a callback invoked when `/api/v1/shutdown` requests immediate or post-track teardown
+    /// (wired to `ShutdownController::trigger_api_shutdown` in `audiophile-player`).
+    pub fn attach_shutdown_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown_callback = Some(cb);
+    }
+
+    /// Configure the random 256-bit Bearer token required by `/api/v1/*` JSON endpoints.
+    pub fn set_api_token(&self, token: String) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.api_token = Some(token);
+    }
+
+    /// Record effective startup options JSON exposed in `GET /api/v1/status`.
+    pub fn set_effective_options(&self, opts: JsonValue) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.effective_options = opts;
+    }
+
+    /// Record the most recent completed playback sink timing/observability stats JSON
+    /// exposed in `GET /api/v1/status` (`last_playback_stats`).
+    pub fn set_last_playback_stats(&self, stats: JsonValue) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_playback_stats = Some(stats);
+    }
+
+    /// Verify an incoming `Authorization: Bearer <token>` header in constant time.
+    pub fn verify_bearer_token(&self, auth_header: Option<&str>) -> bool {
+        let expected = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.api_token.clone()
+        };
+        let Some(expected) = expected else {
+            return false;
+        };
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let Some(provided) = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+        else {
+            return false;
+        };
+        constant_time_eq(expected.as_bytes(), provided.trim().as_bytes())
+    }
+
+    /// Arm graceful shutdown after the current track finishes (or immediately if currently paused).
+    /// Returns `true` if shutdown was triggered immediately, `false` if deferred until track end.
+    pub fn request_shutdown_after_track(&self) -> bool {
+        let should_stop_now = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown_after_track = true;
+            st.log
+                .push("Command: Graceful shutdown armed (after current track)");
+            !st.is_playing
+        };
+        if should_stop_now {
+            self.request_shutdown();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when `/api/v1/shutdown?when=after_track` is armed.
+    pub fn is_shutdown_after_track(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown_after_track
+    }
+
+    /// Build the structured `/api/v1/status` JSON payload (`schema: "ap.status/1"`).
+    pub fn api_v1_status_json(&self) -> JsonValue {
+        let snap = self.snapshot();
+        let (effective_options, last_playback_stats, restart_pending, started_unix_s, version) = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                st.effective_options.clone(),
+                st.last_playback_stats.clone(),
+                st.shutdown_after_track,
+                st.started_unix_s,
+                st.version.clone(),
+            )
+        };
+        JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.status/1")),
+            ("running", JsonValue::from(true)),
+            ("pid", JsonValue::from(std::process::id())),
+            ("version", JsonValue::from(version)),
+            ("started_unix_s", JsonValue::from(started_unix_s)),
+            ("is_playing", JsonValue::from(snap.is_playing)),
+            ("dac_claimed", JsonValue::from(snap.is_playing)),
+            ("mode", JsonValue::from(snap.mode.as_str())),
+            ("dac", JsonValue::from(snap.dac_name)),
+            (
+                "active_folder",
+                JsonValue::from(snap.active_folder.to_string_lossy().into_owned()),
+            ),
+            (
+                "current_track",
+                JsonValue::opt_str(snap.current_track.as_deref()),
+            ),
+            (
+                "current_format",
+                JsonValue::opt_str(snap.current_format.as_deref()),
+            ),
+            (
+                "current_decision",
+                JsonValue::opt_str(snap.current_decision.as_deref()),
+            ),
+            (
+                "current_peak",
+                JsonValue::opt_str(snap.current_peak.as_deref()),
+            ),
+            (
+                "peak_source",
+                JsonValue::opt_str(snap.peak_source.as_deref()),
+            ),
+            ("restart_pending", JsonValue::from(restart_pending)),
+            ("effective_options", effective_options),
+            (
+                "last_playback_stats",
+                last_playback_stats.unwrap_or(JsonValue::Null),
+            ),
+            (
+                "recent_actions",
+                JsonValue::Array(
+                    snap.recent_actions
+                        .into_iter()
+                        .map(JsonValue::from)
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn set_playing(&self, mode: PlayModeLabel, track: String, format: String) {
+        self.set_playing_with_decision_and_peak(mode, track, format, None, None);
+    }
+
+    pub fn set_playing_with_decision(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        format: String,
+        decision: Option<String>,
+    ) {
+        self.set_playing_with_decision_and_peak(mode, track, format, decision, None);
+    }
+
+    pub fn set_playing_with_decision_and_peak(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        format: String,
+        decision: Option<String>,
+        known_peak: Option<String>,
+    ) {
+        self.set_playing_with_decision_peak_and_source(
+            mode, track, format, decision, known_peak, None,
+        );
+    }
+
+    pub fn set_playing_with_decision_peak_and_source(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        format: String,
+        decision: Option<String>,
+        known_peak: Option<String>,
+        peak_source: Option<String>,
+    ) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.live_output_peak_u32.store(0, Ordering::Relaxed);
+        st.is_playing = true;
+        st.mode = mode;
+        st.log.push(format!("Playing: {track} ({format})"));
+        st.current_track = Some(track);
+        st.current_format = Some(format);
+        st.current_decision = decision;
+        st.known_peak = known_peak;
+        st.peak_source = peak_source;
+    }
+
+    /// Lock-free, wait-free update of the current audible track's running maximum output sample
+    /// amplitude (`0..=2_147_483_648`). Safe to call from the real-time WaveRT audio thread.
+    pub fn observe_output_peak_u32(&self, block_max_abs: u32) {
+        if block_max_abs > 0 {
+            self.live_output_peak_u32
+                .fetch_max(block_max_abs, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_paused(&self, reason: impl AsRef<str>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.live_output_peak_u32.store(0, Ordering::Relaxed);
+        st.is_playing = false;
+        st.mode = PlayModeLabel::Paused;
+        st.current_track = None;
+        st.current_format = None;
+        st.current_decision = None;
+        st.known_peak = None;
+        st.peak_source = None;
+        st.log.push(reason.as_ref());
+    }
+
+    pub fn record_action(&self, msg: impl AsRef<str>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.log.push(msg.as_ref());
+    }
+
+    /// Record the active zero-mixer output backend label (`WASAPI Exclusive`, `WASAPI Exclusive (Push)`,
+    /// or `WDM-KS WaveRT`) for the web UI header and status messages.
+    pub fn set_output_backend(&self, label: impl Into<String>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.output_backend = label.into();
+    }
+
+    pub fn output_backend(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output_backend
+            .clone()
+    }
+
+    pub fn snapshot(&self) -> ControlSnapshot {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let live_peak_dbfs = if st.is_playing {
+            let raw = self.live_output_peak_u32.load(Ordering::Relaxed);
+            if raw > 0 {
+                Some(20.0 * ((raw as f64) / 2_147_483_648.0).log10())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let current_peak = match (st.known_peak.as_deref(), live_peak_dbfs) {
+            (Some(known), Some(live)) => Some(format!("{known} · Live DAC: {live:+.2} dBFS")),
+            (Some(known), None) => Some(known.to_string()),
+            (None, Some(live)) => Some(format!("{live:+.2} dBFS (live DAC)")),
+            (None, None) => None,
+        };
+        ControlSnapshot {
+            is_playing: st.is_playing,
+            mode: st.mode,
+            dac_name: st.dac_name.clone(),
+            output_backend: st.output_backend.clone(),
+            active_folder: st.active_folder.clone(),
+            current_track: st.current_track.clone(),
+            current_format: st.current_format.clone(),
+            current_decision: st.current_decision.clone(),
+            current_peak,
+            peak_source: st.peak_source.clone(),
+            recent_actions: st.log.snapshot(),
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_next_clicks_queue_without_overwriting_play_commands() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+
+        // PlayFile followed immediately by two Next clicks preserves all three in order.
+        ctrl.submit_command(ControlCommand::PlayFile(PathBuf::from(r"C:\Music\01.flac")));
+        ctrl.submit_command(ControlCommand::Next);
+        ctrl.submit_command(ControlCommand::Next);
+
+        assert_eq!(
+            ctrl.take_pending_command(),
+            Some(ControlCommand::PlayFile(PathBuf::from(r"C:\Music\01.flac")))
+        );
+        assert_eq!(ctrl.take_pending_command(), Some(ControlCommand::Next));
+        assert_eq!(ctrl.take_pending_command(), Some(ControlCommand::Next));
+        assert_eq!(ctrl.take_pending_command(), None);
+    }
+
+    #[test]
+    fn absolute_command_supersedes_pending_next_clicks() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        ctrl.submit_command(ControlCommand::Next);
+        ctrl.submit_command(ControlCommand::Next);
+        ctrl.submit_command(ControlCommand::Pause);
+
+        assert_eq!(ctrl.take_pending_command(), Some(ControlCommand::Pause));
+        assert_eq!(ctrl.take_pending_command(), None);
+    }
+
+    #[test]
+    fn next_queue_is_bounded() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        for _ in 0..(MAX_QUEUED_COMMANDS + 10) {
+            ctrl.submit_command(ControlCommand::Next);
+        }
+        let mut count = 0;
+        while ctrl.take_pending_command().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, MAX_QUEUED_COMMANDS);
+    }
+
+    #[test]
+    fn track_peak_combines_known_and_dynamic_live_peak_and_resets_cleanly() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        assert_eq!(ctrl.snapshot().current_peak, None);
+
+        // Live stream with unknown up-front peak: None until non-zero audio arrives, then monotonic max.
+        ctrl.set_playing(
+            PlayModeLabel::StreamCapture,
+            "TIDALPlayer.ex".to_string(),
+            "44.1 kHz -> 352.8 kHz".to_string(),
+        );
+        assert_eq!(ctrl.snapshot().current_peak, None);
+
+        // ~-6.02 dBFS (0.5 FS)
+        ctrl.observe_output_peak_u32(1 << 30);
+        assert_eq!(
+            ctrl.snapshot().current_peak.as_deref(),
+            Some("-6.02 dBFS (live DAC)")
+        );
+        // Quieter block does not lower the track maximum peak
+        ctrl.observe_output_peak_u32(1 << 28);
+        assert_eq!(
+            ctrl.snapshot().current_peak.as_deref(),
+            Some("-6.02 dBFS (live DAC)")
+        );
+        // Louder block (-0.00 dBFS = 2^31) raises it dynamically
+        ctrl.observe_output_peak_u32(1 << 31);
+        assert_eq!(
+            ctrl.snapshot().current_peak.as_deref(),
+            Some("+0.00 dBFS (live DAC)")
+        );
+
+        // New track resets live peak and shows known peak immediately
+        ctrl.set_playing_with_decision_and_peak(
+            PlayModeLabel::Random,
+            "song.flac".to_string(),
+            "24/96 -> 384".to_string(),
+            None,
+            Some("-0.85 dBFS (whole-track)".to_string()),
+        );
+        assert_eq!(
+            ctrl.snapshot().current_peak.as_deref(),
+            Some("-0.85 dBFS (whole-track)")
+        );
+        ctrl.observe_output_peak_u32(1 << 30);
+        assert_eq!(
+            ctrl.snapshot().current_peak.as_deref(),
+            Some("-0.85 dBFS (whole-track) · Live DAC: -6.02 dBFS")
+        );
+
+        ctrl.set_paused("Paused");
+        assert_eq!(ctrl.snapshot().current_peak, None);
+    }
+}

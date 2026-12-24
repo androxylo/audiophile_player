@@ -149,7 +149,7 @@ Because `audiophile_player` runs **100% in `f64`** and quantizes **exactly once*
 ### 5.1 Verified PCM Dither & Noise-Shaper Rate Matrix (`[HQP-M5]` p. 18, `[PGGB-V9]`)
 | Algorithm | Order / Type | Optimal Output Rate | Guidance & Warnings |
 | --- | --- | --- | --- |
-| **`TPDF`** | 0th-order triangular dither | Any rate (general-purpose default, especially 44.1/48 kHz; safe baseline at 8fS) | Zero ultrasonic noise bump; completely benign to NOS DACs, tweeters, and amplifiers. Current active baseline in `ap-dsp`. |
+| **`TPDF`** | 0th-order triangular dither | Any rate (general-purpose default, especially 44.1/48 kHz; safe baseline at 8fS) | Zero ultrasonic noise bump; completely benign to NOS DACs, tweeters, and amplifiers. Current active baseline in `audiophile-player-dsp`. |
 | **`Gauss1`** | 0th-order Gaussian dither | `<= 96 kHz` (or flat-noise purist baseline) | Flat frequency distribution; PGGB explicitly notes *Dither only* is **not recommended at `>= 8fS` (`352.8/384 kHz`)** where noise shaping outperforms flat dither. |
 | **`RPDF`** | 0th-order rectangular dither | `>= 24-bit` output only | Lightweight, but `TPDF` eliminates noise-floor modulation cleanly at trivial CPU cost (`[HQP-M5]` p. 18). |
 | **`shaped` / `NS4`** | Shaped dither / 4th-order NTF | `>= 88.2 / 96 kHz` | Gentle psychoacoustic shaping suitable from 2x upward. |
@@ -176,7 +176,7 @@ Because `audiophile_player` runs **100% in `f64`** and quantizes **exactly once*
 ### 6.2 Convolution EQ Best Practices (`[HQP-M5]` pp. 39–42, `[PGGB-V9]`)
 - **Use native target-rate IRs (352.8 / 384 kHz):** Both HQPlayer (*"use extended frequency response convolution filters with 352.8 kHz sampling rate"*) and PGGB (*"import rate-matched .wav filters without modification when phase/timing must be retained"*) warn against naive IR resampling. Our `DirectoryRewConvolverFactory` enforces exact rate-matched WAV loading with `4,194,304`-tap support.
 - **Linear-phase vs. minimum-phase EQ pre-ringing (`[HQP-M5]` p. 42):** HQPlayer warns that converting high-Q / high-dB parametric EQ to linear-phase introduces audible in-band pre-ringing — minimum-phase EQ is safer for steep room/headphone boosts, while linear-phase EQ works best for gentle corrections.
-- **Overlap-add vs. overlap-save:** HQPlayer notes overlap-add consumes less CPU than naive overlap-save; our **Uniform Partitioned Overlap-Save (UPOLS)** in `ap-dsp` keeps `B = 65,536` (`fft_len = 131,072`) with sparse zero-partition skipping so a 4M-tap stereo IR + `gauss-long-lp` runs at **~5.9x real-time** on Ryzen 9 7900 in pure `f64` with bounded RAM.
+- **Overlap-add vs. overlap-save:** HQPlayer notes overlap-add consumes less CPU than naive overlap-save; our **Uniform Partitioned Overlap-Save (UPOLS)** in `audiophile-player-dsp` keeps `B = 65,536` (`fft_len = 131,072`) with sparse zero-partition skipping so a 4M-tap stereo IR + `gauss-long-lp` runs at **~5.9x real-time** on Ryzen 9 7900 in pure `f64` with bounded RAM.
 
 ### 6.3 Tandem Player + DSP Engine Architecture (`[ASR-AI]`, `[ROON]`, `[HEADFI]`)
 - Across Roon, Head-Fi, and ASR, a consistent practical conclusion emerges: **library/UI players (foobar2000, Roon, JRiver) and extreme DSP engines (HQPlayer, PGGB, `audiophile_player`) solve different jobs**, and pairing a responsive front-end (`foobar2000` via UPnP) with a headless, bit-perfect DSP renderer delivers the best of both worlds without bloating the DSP engine with a GUI.
@@ -208,9 +208,9 @@ Key technical references collected for implementing the remaining filter and sha
 
 | Knowledge-Base Insight | Current Repo Status | Planned Next Step |
 | --- | --- | --- |
-| **1x `gauss-long-lp` + Nx `gauss-hires-lp` + 8fS `null` defaults** | **Implemented** (`ap-dsp::upsampler::PolyphaseFirUpsampler`, `DefaultFilterSelector`) | Keep as permanent rate defaults |
-| **Zero-normalization REW IR + binary `{-3, 0} dB` headroom + over-counter** | **Implemented** (`ap-core::headroom`, `ap-dsp::convolution`, `ap-dsp::quantize`) | Complete Issue #7 Steps 2–3 (Schema-1 YAML `post_chain_peaks` + runtime backstop write-back + unity-gain scanner) |
-| **Tandem `foobar2000` front-end via UPnP AV MediaRenderer** | **Implemented** (`ap-upnp`, `ap-source::http_stream`) | Polish gapless/companion flows in future UPnP/Tidal phases |
+| **1x `gauss-long-lp` + Nx `gauss-hires-lp` + 8fS `null` defaults** | **Implemented** (`audiophile-player-dsp::upsampler::PolyphaseFirUpsampler`, `DefaultFilterSelector`) | Keep as permanent rate defaults |
+| **Zero-normalization REW IR + binary `{-3, 0} dB` headroom + over-counter** | **Implemented** (`audiophile-player-core::headroom`, `audiophile-player-dsp::convolution`, `audiophile-player-dsp::quantize`) | Complete Issue #7 Steps 2–3 (Schema-1 YAML `post_chain_peaks` + runtime backstop write-back + unity-gain scanner) |
+| **Tandem `foobar2000` front-end via UPnP AV MediaRenderer** | **Implemented** (`audiophile-player-upnp`, `audiophile-player-source::http_stream`) | Polish gapless/companion flows in future UPnP/Tidal phases |
 | **Mega-tap apodizing Gaussian (`gauss-apod-4m`) & steep contrast (`sinc-steep-4m`) + `ext-sharp-lp` + `short-lp/mp`** | Planned (`FilterArchetype` variants defined; UPOLS engine proven in `convolution.rs`) | Upsampling Phases 2–3 (FFT/UPOLS upsampler executor + remaining archetypes) |
 | **Minimum-phase (`-mp`) & intermediate-phase (`-ip`) conversion** | Planned (`FilterPhase` enum defined) | Upsampling Phase 4 (FFT real-cepstrum minimum/intermediate phase) |
 | **50/15 µs CUESHEET de-emphasis + `Objective` / `GenreAware` smart selector + 30 s pre-scan** | Planned (`FilterSelector` trait + `TrackSourceInfo::apodizing_needed` hook ready) | Upsampling Phases 5–7 (`[FSR]` implementation) |

@@ -45,7 +45,7 @@ jobs:
       - name: Check default (non-verify) workspace build
         shell: pwsh
         run: |
-          cargo check --workspace --locked --exclude ap-verify
+          cargo check --workspace --locked --exclude audiophile-player-verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload null-test YAML reports
