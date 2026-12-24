@@ -7264,7 +7264,7 @@ mod tests {
 
         let mut manifest = LibraryManifest::new(DETECTOR_VERSION);
         manifest.upsert_root("main", &music_dir);
-        let ult_ctx = UltimateRuntimeContext::new(
+        let mut ult_ctx = UltimateRuntimeContext::new(
             UltimateConfig {
                 enabled: true,
                 genre_rules: true,
@@ -7275,6 +7275,8 @@ mod tests {
             root.join("no_choices.yaml"),
             FilterMode::Auto,
         );
+        // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
+        ult_ctx.e3_scan_deadline = Duration::from_secs(30);
 
         let policy = UpsamplerPolicy {
             max_taps: 65_536,

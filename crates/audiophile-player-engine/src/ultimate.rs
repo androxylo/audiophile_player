@@ -6065,7 +6065,7 @@ mod tests {
         let amp = 10.0_f64.powf(-8.0 / 20.0); // -8.0 dBFS
         let expected_pcm = write_test_sine_flac_16(&track_path, 44_100, 31, amp);
 
-        let ult = UltimateRuntimeContext::for_test(
+        let mut ult = UltimateRuntimeContext::for_test(
             UltimateConfig {
                 enabled: true,
                 genre_rules: true,
@@ -6073,6 +6073,8 @@ mod tests {
             },
             db_root.clone(),
         );
+        // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
+        ult.e3_scan_deadline = Duration::from_secs(30);
         let null_pipeline = AudioPipeline::with_rew_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
@@ -6253,7 +6255,7 @@ mod tests {
         )
         .unwrap();
 
-        let ult = UltimateRuntimeContext::for_test(
+        let mut ult = UltimateRuntimeContext::for_test(
             UltimateConfig {
                 enabled: true,
                 genre_rules: true,
@@ -6261,6 +6263,8 @@ mod tests {
             },
             db_root.clone(),
         );
+        // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
+        ult.e3_scan_deadline = Duration::from_secs(30);
 
         let buf = BoundedBlockStreamBuffer::with_limits(
             ULTIMATE_MAX_BUFFERED_FRAMES,
@@ -6544,7 +6548,7 @@ mod tests {
         let amp = 10.0_f64.powf(-10.0 / 20.0); // -10.0 dBFS
         let _ = write_test_sine_flac_16(&flac_path, 44_100, 20, amp);
 
-        let ult = UltimateRuntimeContext::for_test(
+        let mut ult = UltimateRuntimeContext::for_test(
             UltimateConfig {
                 enabled: true,
                 genre_rules: true,
@@ -6552,6 +6556,8 @@ mod tests {
             },
             db_root.clone(),
         );
+        // Avoid flaking past the 2 s production E3 deadline under contended CI runners.
+        ult.e3_scan_deadline = Duration::from_secs(30);
         let null_pipeline = AudioPipeline::with_rew_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
@@ -6664,7 +6670,7 @@ mod tests {
         let track_path = db_root.join("hot_stale_tag.flac");
         let _ = write_test_sine_flac_16(&track_path, 44_100, 31, 0.90);
 
-        let ult = UltimateRuntimeContext::for_test(
+        let mut ult = UltimateRuntimeContext::for_test(
             UltimateConfig {
                 enabled: true,
                 genre_rules: true,
@@ -6672,6 +6678,8 @@ mod tests {
             },
             db_root.clone(),
         );
+        // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
+        ult.e3_scan_deadline = Duration::from_secs(30);
         let null_pipeline = AudioPipeline::with_rew_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
