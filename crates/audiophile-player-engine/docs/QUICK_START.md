@@ -226,6 +226,18 @@ powershell -ExecutionPolicy Bypass -File scripts\install-shortcuts.ps1
 
 `--locked` makes Cargo use the committed `Cargo.lock` as-is, so you build exactly the dependency versions that are in the repository. The launcher finds `target\release\audiophile-player.exe` by itself.
 
+### A5. From crates.io (Rust developers)
+
+If you already have Rust (MSVC toolchain) and the Build Tools from A4 step 1, no Git checkout is needed:
+
+```powershell
+cargo install audiophile-player --locked          # installs audiophile-player.exe into %USERPROFILE%\.cargo\bin
+audiophile-player doctor
+cargo install audiophile-player-verify --locked   # optional: the audiophile-player-null loopback verifier
+```
+
+`--locked` uses the `Cargo.lock` published with the crate. Desktop/Start Menu shortcuts and the opt-in Tidal ACX driver are not part of the crates; use A1-A4 for those.
+
 ---
 
 ## First run
