@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Windows WASAPI microphone capture (e.g. UMIK-1 measurement mics) built on audiophile-player-output-win"
 readme = "README.md"

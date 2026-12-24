@@ -26,6 +26,7 @@ rust-version = "1.88"
 authors = ["androxylo"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/androxylo/audiophile_player"
+homepage = "https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/"
 
 [workspace.dependencies]
 # Every intra-workspace dependency carries `version` (required by crates.io) AND `path`

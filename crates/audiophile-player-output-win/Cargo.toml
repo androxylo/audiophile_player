@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Windows bit-perfect zero-mixer audio output: event-driven WASAPI Exclusive and direct WDM-KS (kernel streaming) WaveRT backends"
 readme = "README.md"

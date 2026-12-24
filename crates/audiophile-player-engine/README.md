@@ -6,6 +6,10 @@ Audiophile Player engine library: playback pipeline, Ultimate Mode, offline scan
 
 Engine behind the `audiophile-player` binary. Most users want `cargo install audiophile-player`.
 
+## Community
+
+Official forum thread: [Super Best Audio Friends — Open-Source Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

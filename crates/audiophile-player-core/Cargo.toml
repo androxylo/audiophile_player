@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Core audio domain types for Audiophile Player: pure f64 buffers, 352.8/384 kHz (8fS) rate families, headroom policy and TOML configuration"
 readme = "README.md"

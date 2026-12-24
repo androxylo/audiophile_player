@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Pure-Rust UPnP AV MediaRenderer (SSDP, AVTransport, ConnectionManager, RenderingControl, GENA eventing) used by Audiophile Player"
 readme = "README.md"

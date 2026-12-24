@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Headless Windows audiophile music player: pure 64-bit float 8fS (352.8/384 kHz) upsampling, REW room correction, WASAPI Exclusive / WDM-KS output, UPnP renderer and MCP control"
 readme = "README.md"

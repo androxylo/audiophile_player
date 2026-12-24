@@ -6,6 +6,10 @@ Pure f64 DSP engine locked to 352.8/384 kHz: multi-million-tap upsampling, parti
 
 Part of [audiophile_player](https://github.com/androxylo/audiophile_player); published so that the end-user binaries can be installed from crates.io. Its API follows the application's needs and is not yet stable.
 
+## Community
+
+Official forum thread: [Super Best Audio Friends — Open-Source Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

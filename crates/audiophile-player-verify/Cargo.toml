@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Independent f64 loopback null-test suite, harshness/noise-transfer metrics and the audiophile-player-null CLI for verifying Audiophile Player output"
 readme = "README.md"

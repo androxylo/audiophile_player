@@ -13,6 +13,10 @@ audiophile-player-null --help
 
 A synthetic CC0 24/96 FLAC fixture is embedded, so no source checkout is needed.
 
+## Community
+
+Official forum thread: [Super Best Audio Friends — Open-Source Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

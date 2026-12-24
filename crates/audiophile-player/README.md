@@ -13,6 +13,10 @@ audiophile-player --help
 
 Windows 10/11 x64 only. Full documentation: https://github.com/androxylo/audiophile_player#readme
 
+## Community
+
+Official forum thread: [Super Best Audio Friends — Open-Source Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

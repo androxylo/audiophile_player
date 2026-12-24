@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Minimal localhost HTTP control server for Audiophile Player (pick file/folder, play/stop)"
 readme = "README.md"

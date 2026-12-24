@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Shared no_std kernel/user-mode ABI and ring/timing math for Audiophile Player's exclusive-mode virtual ACX render driver"
 readme = "README.md"

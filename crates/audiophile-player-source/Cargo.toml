@@ -8,6 +8,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Audio sources for Audiophile Player: local FLAC library (recursive shuffle, RAM decode, ReplayGain) and HTTP/UPnP lossless streams"
 readme = "README.md"
