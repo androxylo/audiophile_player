@@ -9,7 +9,7 @@
 //!   - **Streams:** buffer and look-ahead are strictly capped at `ULTIMATE_MAX_BUFFERED_SECONDS = 30`
 //!     (hard cap). Streams never run the E3 whole-file scan and always keep `-3 dB` safety (`OQ-33`).
 //!   - **Local files:** `W0` reads `<= 30 s` for detector analysis while a separate E3 scan reader may
-//!     read the full file quickly to compute an exact `tp8x-32` source true peak (2 s post-W2
+//!     read the full file quickly to compute an exact `tp8x-64` source true peak (2 s post-W2
 //!     deadline, finishing in the background if missed). Playback buffers only what the active
 //!     filter requires (which can exceed 30 s for 4M-tap filters), not the full decoded file.
 //! - **M3 (`< 30 s` short tracks):** If header duration `< 30 s` OR EOF occurs inside `W0`, play
@@ -79,12 +79,12 @@ pub const E2_MIN_SPEED_X_RT: f64 = 3.0;
 type E3TestOpener =
     Arc<dyn Fn(&Path) -> Result<Box<dyn AudioBlockSource + Send>, String> + Send + Sync>;
 
-/// Runtime configuration & Schema-2 Filter Database handle active when `[ultimate] enabled = true`
+/// Runtime configuration & Schema-3 Filter Database handle active when `[ultimate] enabled = true`
 /// or `--ultimate`.
 #[derive(Clone)]
 pub struct UltimateRuntimeContext {
     pub config: UltimateConfig,
-    /// Schema-2 album-folder mirror store (`%APPDATA%\audiophile-player\filterdb`).
+    /// Schema-3 album-folder mirror store (`%APPDATA%\audiophile-player\filterdb`).
     pub filter_db: FilterDbStore,
     /// Shared library manifest mapping named roots (`main`, `classical`, ...) to disk paths.
     pub manifest: Arc<Mutex<LibraryManifest>>,
@@ -118,7 +118,7 @@ impl std::fmt::Debug for UltimateRuntimeContext {
 }
 
 impl UltimateRuntimeContext {
-    /// Production constructor wiring Schema-2 `FilterDbStore`, `LibraryManifest`, and `UserFiltersCache`.
+    /// Production constructor wiring Schema-3 `FilterDbStore`, `LibraryManifest`, and `UserFiltersCache`.
     pub fn new(
         config: UltimateConfig,
         filter_db: FilterDbStore,
@@ -140,7 +140,7 @@ impl UltimateRuntimeContext {
         }
     }
 
-    /// Test helper creating an isolated Schema-2 context rooted at `base`.
+    /// Test helper creating an isolated Schema-3 context rooted at `base`.
     #[cfg(test)]
     pub fn for_test(config: UltimateConfig, base: std::path::PathBuf) -> Self {
         let mut manifest = LibraryManifest::new(DETECTOR_VERSION);
@@ -2328,13 +2328,13 @@ where
 /// Outcome of a single Ultimate Mode E2 next-track post-chain pre-scan (`Issue #23 §3.6`, P5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreScanOutcome {
-    /// Post-chain peak `M` (and `tp8x-32` source true peak) were computed and atomically persisted
-    /// to Schema-2 YAML + `album_cache`.
+    /// Post-chain peak `M` (and `tp8x-64` source true peak) were computed and atomically persisted
+    /// to Schema-3 YAML + `album_cache`.
     Completed {
         post_key: audiophile_player_core::track_db::PostChainKey,
         peak_dbfs: f64,
     },
-    /// Schema-2 already held a current entry with exact `M` for this track's active `PostChainKey`.
+    /// Schema-3 already held a current entry with exact `M` for this track's active `PostChainKey`.
     AlreadyCached {
         post_key: audiophile_player_core::track_db::PostChainKey,
     },
@@ -2510,7 +2510,7 @@ pub fn prescan_local_track_post_chain(
         }
     }
 
-    // --- Pass 1: Cancellable whole-file TrackAnalyzer + GatedPeakScanner (`tp8x-32`) + MD5 ---
+    // --- Pass 1: Cancellable whole-file TrackAnalyzer + GatedPeakScanner (`tp8x-64`) + MD5 ---
     let mut analyzer = TrackAnalyzer::new(spec.sample_rate_hz, spec.bits_per_sample);
     let mut gated_peak = GatedPeakScanner::new();
     loop {
@@ -2596,7 +2596,7 @@ pub fn prescan_local_track_post_chain(
     )
     .unwrap_or_else(|_| sug_selection.clone());
 
-    // Build Schema-2 entry (pure machine `suggested`/`rule`/`why`/`deemphasis` + `tp8x-32` peak).
+    // Build Schema-3 entry (pure machine `suggested`/`rule`/`why`/`deemphasis` + `tp8x-64` peak).
     let s1_entry = build_track_db_entry(
         local_path.to_string_lossy().into_owned(),
         file_size,
@@ -6057,7 +6057,7 @@ mod tests {
 
     /// Issue #23 T1 (P2b / K1): Untagged, uncached local FLAC >= 31 s peaking at -8 dBFS with
     /// Null filter at native rate MUST resolve via E3 (`scan-tp`) to `G = 0.0 dB`, keep shaper
-    /// `Bypass`, produce **bit-identical** PCM to the source FLAC, and persist `tp8x-32` peak!
+    /// `Bypass`, produce **bit-identical** PCM to the source FLAC, and persist `tp8x-64` peak!
     #[test]
     fn t1_untagged_uncached_quiet_local_flac_uses_e3_scan_tp_zero_db_and_stays_bit_identical() {
         let db_root = temp_dir("t1_e3_quiet");
@@ -6164,7 +6164,7 @@ mod tests {
             "T1: output PCM must be bit-identical to source 16-bit FLAC!"
         );
 
-        // E3 MUST have written the peak-only tp8x-32 entry to Schema-2 YAML even with learn_on_play=false.
+        // E3 MUST have written the peak-only tp8x-64 entry to Schema-2 YAML even with learn_on_play=false.
         let album = ult
             .filter_db
             .load_album("main", "")
@@ -6376,7 +6376,7 @@ mod tests {
 
     /// Issue #23 T8 (P2b / Owner Decision #4): When the E3 scan misses its deadline (throttled
     /// NAS/mock reader), playback falls back cleanly, logs `"peak scan deadline missed"`, lets E3
-    /// finish in the background to write `tp8x-32` to Schema-2 YAML, and the next play hits E4
+    /// finish in the background to write `tp8x-64` to Schema-2 YAML, and the next play hits E4
     /// (`cached-tp`) at `0.0 dB` without re-spawning E3!
     #[test]
     fn t8_e3_deadline_miss_falls_back_finishes_in_background_and_next_play_hits_cached_tp() {
@@ -6464,7 +6464,7 @@ mod tests {
         );
         assert_eq!(rep1.headroom.mode, HeadroomMode::Minus3Db);
 
-        // Wait up to 3 s for the background E3 scan to finish and persist tp8x-32 to Schema-2 YAML.
+        // Wait up to 3 s for the background E3 scan to finish and persist tp8x-64 to Schema-2 YAML.
         let wait_start = Instant::now();
         let mut cached_ok = false;
         while wait_start.elapsed() < Duration::from_secs(30) {
@@ -6481,7 +6481,7 @@ mod tests {
         }
         assert!(
             cached_ok,
-            "T8: background E3 worker must finish and persist tp8x-32 to Schema-2 YAML"
+            "T8: background E3 worker must finish and persist tp8x-64 to Schema-2 YAML"
         );
 
         // Play 2: fresh context with panicking opener proves E3 is NOT re-spawned and E4 cached-tp
@@ -6495,7 +6495,7 @@ mod tests {
             db_root.clone(),
         );
         ult2.e3_scan_opener = Some(Arc::new(|_p: &Path| {
-            panic!("T8 Play 2 must reuse cached tp8x-32 and NOT re-spawn E3");
+            panic!("T8 Play 2 must reuse cached tp8x-64 and NOT re-spawn E3");
         }));
 
         let mut src2 = SyntheticSource::sine(44_100, 31.0, amp, false);

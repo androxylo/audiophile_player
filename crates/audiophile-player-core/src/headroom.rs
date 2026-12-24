@@ -521,7 +521,7 @@ pub enum PeakEvidence {
         source_tp_db: Option<f64>,
     },
     /// E3 / E4 / E5 (true-peak tag): Known source true peak `tp_db` (dBTP) with meter error
-    /// `meter_err_db` (`0.1` for `tp8x-32`, `0.7` for `tp4x-12` or TP tag) and provenance label
+    /// `meter_err_db` (`0.1` for `tp8x-64`, `0.7` for `tp4x-12` or TP tag) and provenance label
     /// (`"scan-tp"`, `"cached-tp"`, `"tag-tp"`).
     SourceTruePeak {
         tp_db: f64,

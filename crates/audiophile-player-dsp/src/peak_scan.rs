@@ -3,8 +3,8 @@
 
 //! High-accuracy whole-file peak scanner for Ultimate Mode E3 (`Issue #23 §3.1`, P2a).
 //!
-//! Computes exact sample peak and high-accuracy true peak (`tp8x-32`: 8x oversampling,
-//! 32-tap-per-phase Kaiser-windowed sinc with 3-point parabolic inter-sample peak refinement)
+//! Computes exact sample peak and high-accuracy true peak (`tp8x-64`: 8x oversampling,
+//! 64-tap-per-phase Kaiser-windowed sinc with 3-point parabolic inter-sample peak refinement)
 //! guaranteeing `<= 0.1 dB` under-read across `0..0.45 * fs` at 44.1/48/96/192 kHz.
 //!
 //! ## Two-Pass Gated Architecture (Cheap & Bounded RAM)
@@ -93,7 +93,7 @@ fn linear_to_db(v: f64) -> f64 {
     }
 }
 
-/// Precomputed 8x oversampling, 32-tap-per-phase Kaiser-windowed sinc true-peak meter (`tp8x-32`).
+/// Precomputed 8x oversampling, 64-tap-per-phase Kaiser-windowed sinc true-peak meter (`tp8x-64`).
 ///
 /// Phase `0` is exact sample identity (`x[i]`); phases `1..8` evaluate fractional offsets
 /// `p / 8` between `x[i]` and `x[i + 1]`. Consecutive 8x output samples `(y_prev, y_curr, y_next)`
@@ -101,30 +101,30 @@ fn linear_to_db(v: f64) -> f64 {
 /// the 8x sampling-grid phase miss (`-0.136 dB` at `0.45 * fs`) down to `< 0.03 dB`.
 pub struct TruePeakMeter8x {
     /// Polyphase coefficient bank for fractional phases `1..8` (`bank[p - 1]`).
-    /// Index `k = 0..32` multiplies `samples[i - 15 + k]`, evaluating `x(i + p / 8)`.
+    /// Index `k = 0..64` multiplies `samples[i - 31 + k]`, evaluating `x(i + p / 8)`.
     frac_bank: [[f64; PEAK_SCAN_TAPS_PER_PHASE]; PEAK_SCAN_OVERSAMPLE - 1],
 }
 
 static SHARED_METER_8X: OnceLock<TruePeakMeter8x> = OnceLock::new();
 
 impl TruePeakMeter8x {
-    /// Return a process-wide shared immutable instance of the precomputed `tp8x-32` meter.
+    /// Return a process-wide shared immutable instance of the precomputed `tp8x-64` meter.
     pub fn shared() -> &'static Self {
         SHARED_METER_8X.get_or_init(Self::new)
     }
 
-    /// Design the 8x / 32-tap-per-phase Kaiser-windowed sinc polyphase bank.
+    /// Design the 8x / 64-tap-per-phase Kaiser-windowed sinc polyphase bank.
     pub fn new() -> Self {
         let mut frac_bank = [[0.0_f64; PEAK_SCAN_TAPS_PER_PHASE]; PEAK_SCAN_OVERSAMPLE - 1];
         let inv_i0 = 1.0 / bessel_i0_f64(KAISER_BETA);
-        let radius = HALF_TAPS as f64; // 16.0
+        let radius = HALF_TAPS as f64; // 32.0
 
         for p in 1..PEAK_SCAN_OVERSAMPLE {
             let frac = (p as f64) / (PEAK_SCAN_OVERSAMPLE as f64);
             let coeffs = &mut frac_bank[p - 1];
             let mut sum = 0.0_f64;
             for (k, slot) in coeffs.iter_mut().enumerate() {
-                // Relative sample offset `m = k - 15` in `[-15..=16]`.
+                // Relative sample offset `m = k - 31` in `[-31..=32]`.
                 // Evaluating continuous sinc at `t = i + frac` sums `x[i + m] * sinc(frac - m)`.
                 let m = (k as isize) - ((HALF_TAPS as isize) - 1);
                 let tau = frac - (m as f64);
@@ -296,7 +296,7 @@ impl CandidateBlock {
     }
 
     /// Evaluate the 8x true peak over this candidate block plus up to `EDGE_CTX` neighbor samples
-    /// on both sides (so any sample whose 32-tap kernel touches this hot block is covered).
+    /// on both sides (so any sample whose 64-tap kernel touches this hot block is covered).
     fn eval_true_peak(&self, meter: &TruePeakMeter8x, at_track_end: bool) -> f64 {
         let eval_one = |left_ctx: &[f64], body: &[f64], right_ctx: &[f64]| -> f64 {
             let total = left_ctx.len() + body.len() + right_ctx.len();

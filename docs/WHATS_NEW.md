@@ -4,6 +4,16 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.5.0 — Published on crates.io
+
+| | |
+|---|---|
+| 📦 **Install with `cargo install`** | All 11 crates are on crates.io. `cargo install audiophile-player --locked` builds the player (Windows 10/11 x64; Rust 1.88+, MSVC toolchain). `cargo install audiophile-player-verify --locked` installs the loopback verification tools (`audiophile-player-null`). |
+| 🏷️ **Crates renamed** | The internal `ap-*` crates are now `audiophile-player-*` (`-core`, `-dsp`, `-source`, `-output-win`, `-capture`, `-control`, `-upnp`, `-engine`, `-verify`, `-stream-protocol`, plus the `audiophile-player` binary crate), so the names are unique on crates.io. The `audiophile-player` binary and CLI are unchanged. |
+| 📄 **Crate READMEs** | Each crate has its own README with install, requirements and links for crates.io and docs.rs. |
+
+This is a packaging release: audio processing, CLI flags and config keys are unchanged.
+
 ## v0.4.1 — UPnP Race & Resume Fixes, Virtual Capture Exclusion & Hardening
 
 | | |

@@ -1,7 +1,7 @@
 # Audiophile Player — Project Requirements
 
 **Repository:** `git@github.com:androxylo/audiophile_player.git`  
-**Status:** Phase 0 — Requirements & Preparation Research (no implementation code until research is complete)
+**Status:** Original design-phase requirements document (Phase 0, written before any implementation), kept for history. It does not describe the current state; for that, see [README.md](README.md) and [docs/](docs/).
 
 ---
 

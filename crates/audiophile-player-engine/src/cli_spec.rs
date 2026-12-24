@@ -251,7 +251,7 @@ pub static COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "scan",
         usage: "audiophile-player scan [FOLDER|ROOT] [OPTIONS]",
-        summary: "Offline parallel, incremental FLAC library scanner (Schema-2 filterdb)",
+        summary: "Offline parallel, incremental FLAC library scanner (Schema-3 filterdb)",
         details: "Strictly read-only on your music files. Analyses each FLAC track in parallel (sharded one album folder per worker), verifies STREAMINFO.md5, detects metadata-only retags and file moves, writes human-readable album YAML under %APPDATA%\\audiophile-player\\filterdb\\, and records any moved my-filters.yaml entries in relink-report.yaml. Omit FOLDER to scan all roots in [filters.roots] / library.yaml.",
         examples: &[
             "audiophile-player scan D:\\Music --post-chain --report",
@@ -262,7 +262,7 @@ pub static COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "filters",
         usage: "audiophile-player filters <show|diff|set|check|relink|migrate> [ARGS]",
-        summary: "Inspect, edit, validate, relink, or migrate Schema-2 filter choices",
+        summary: "Inspect, edit, validate, relink, or migrate filter choices (my-filters.yaml Schema 2, filterdb Schema 3)",
         details: "Manages your user-owned my-filters.yaml and inspects machine suggestions from filterdb/.\nSubcommands:\n  show <PATH>               Show active (mine) vs suggested filter, rule, and why\n  diff                      List all scanned tracks where mine differs from suggested\n  set <PATH> <FILTER>       Set a track or folder choice (preserves comments + .bak)\n  check                     Lint my-filters.yaml against library.yaml\n  relink [--apply]          Preview or apply moved-file rewrites from relink-report.yaml\n  migrate                   Non-destructively import legacy Schema-1 trackdb/ entries",
         examples: &[
             "audiophile-player filters show D:\\Music\\Jazz",
@@ -604,7 +604,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::Ultimate,
         restart: Restart::Always,
         summary: "Enable Ultimate Mode (30 s look-ahead, per-track analysis, exact-M)",
-        details: "Enables 30-second bounded look-ahead analysis (detectors H/A/L/B + true peak), full-tail REW convolution, exact post-chain whole-track fixed gain G, VirtualLock RAM pinning, mega-tap local filters, and learn-on-play Schema-2 YAML caching.",
+        details: "Enables 30-second bounded look-ahead analysis (detectors H/A/L/B + true peak), full-tail REW convolution, exact post-chain whole-track fixed gain G, VirtualLock RAM pinning, mega-tap local filters, and learn-on-play Schema-3 YAML caching.",
         examples: &["audiophile-player --ultimate"],
         since: "0.1.0",
     },
@@ -645,7 +645,7 @@ pub static OPTIONS: &[OptSpec] = &[
         scope: &[Cmd::Play, Cmd::Restart],
         group: Group::Ultimate,
         restart: Restart::Always,
-        summary: "Disable Schema-2 YAML learn-on-play caching at clean track EOF",
+        summary: "Disable Schema-3 YAML learn-on-play caching at clean track EOF",
         details: "Prevents Ultimate Mode from writing verified whole-track analysis and post-chain peaks into filterdb/ at track completion.",
         examples: &["audiophile-player --ultimate --no-learn-on-play"],
         since: "0.1.0",
@@ -679,7 +679,7 @@ pub static OPTIONS: &[OptSpec] = &[
         scope: &[Cmd::Play, Cmd::Scan, Cmd::Filters, Cmd::Restart],
         group: Group::Ultimate,
         restart: Restart::Always,
-        summary: "Override Schema-2 machine-managed filterdb directory",
+        summary: "Override Schema-3 machine-managed filterdb directory",
         details: "Directory holding library.yaml, per-album analysis YAML files under analysis/, and relink-report.yaml.",
         examples: &["audiophile-player --filterdb-dir D:\\AudioCache\\filterdb"],
         since: "0.1.0",
@@ -827,7 +827,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::Library,
         restart: Restart::NotApplicable,
         summary: "Also import legacy *.ap.yaml sidecars under DIR during `filters migrate`",
-        details: "Walks DIR recursively to import any legacy `<track.flac>.ap.yaml` sidecar files into Schema-2 filterdb/ and my-filters.yaml without deleting the sidecars.",
+        details: "Walks DIR recursively to import any legacy `<track.flac>.ap.yaml` sidecar files into Schema-3 filterdb/ and Schema-2 my-filters.yaml without deleting the sidecars.",
         examples: &["audiophile-player filters migrate --sidecar-root D:\\Music"],
         since: "0.1.0",
     },
@@ -1454,7 +1454,7 @@ pub fn render_help_markdown() -> String {
     out.push_str("     cargo run --bin audiophile-player -- help --markdown > docs/CLI.md -->\n\n");
     out.push_str("# CLI & Configuration Reference\n\n");
     out.push_str("[🏠 Home](../README.md) · [🚀 Quick Start](QUICK_START.md) · [🧭 Getting Started](GETTING_STARTED.md) · [💎 Ultimate Mode](ULTIMATE_MODE.md) · [🎛️ Sound Engine](SOUND_ENGINE.md) · **⌨️ CLI**\n\n");
-    out.push_str("> Generated directly from `crates/audiophile-player/src/cli_spec.rs`. Machine-readable form: `audiophile-player help --json`.\n\n");
+    out.push_str("> Generated directly from `crates/audiophile-player-engine/src/cli_spec.rs`. Machine-readable form: `audiophile-player help --json`.\n\n");
 
     out.push_str("## Commands\n\n");
     out.push_str("| Command | Usage | Summary |\n");
@@ -1502,6 +1502,12 @@ pub fn render_help_markdown() -> String {
     for k in CONFIG_ONLY_KEYS {
         out.push_str(&format!("- `{k}`\n"));
     }
+    out.push_str(
+        "\nOther `config.toml` entries that are tables or legacy settings:\n\n\
+         - `[filters.roots]`: named music roots, one `name = 'D:\\Music'` line each; referenced as `name:Artist/Album` in `my-filters.yaml` and scanned by `scan` when no folder is given\n\
+         - `[trackdb] dir`: legacy Schema-1 `trackdb` folder, read only by `filters migrate` (CLI flag `--trackdb-dir`)\n\
+         - `[filters] dir`, `[filters] choices_file`, `[filters] mode`: filter database folder, `my-filters.yaml` path and `auto|mine|suggested` mode (CLI flags `--filterdb-dir`, `--choices-file`, `--filters`; see the option tables above)\n",
+    );
 
     out.push_str("\n## Exit Codes\n\n");
     out.push_str("| Code | Meaning |\n");

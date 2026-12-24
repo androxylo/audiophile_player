@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Milestone 2 placeholder: strictly Windows-mixer-free Tidal lossless stream source.
+//! Tidal source kind and related types.
 //!
-//! Architecture finalized in `docs/research/07-tidal-and-companions.md` (INV-07).
-//! Standard mixer-involving virtual audio cables are strictly disqualified.
+//! Tidal Desktop audio is not fetched or decoded here. In Exclusive Mode it is captured as PCM
+//! from the opt-in ACX virtual render driver (`drivers/ap-exclusive-acx`) by
+//! [`stream_capture`](crate::stream_capture), which keeps the Windows mixer out of the path.
+//! Standard mixer-involving virtual audio cables are not supported.
 
 /// Source kind distinguishing local FLAC files from network UPnP/Tidal and live capture streams
 /// (used for on-the-fly DSP selection and `-3 dB` unknown-peak headroom).

@@ -320,14 +320,14 @@ pub struct TrackDbConfig {
     pub dir: Option<PathBuf>,
 }
 
-/// Schema-2 Filter Database & User Choices configuration loaded from `[filters]` and
+/// Schema-3 Filter Database & Schema-2 User Choices configuration loaded from `[filters]` and
 /// `[filters.roots]` in `config.toml` (`FILTER_DATABASE_RESEARCH.md` §§4–5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FiltersConfig {
     /// Filter resolution mode: `Auto` (default: `mine` when `my-filters.yaml` exists, else
     /// `suggested`), `Suggested` (analyser suggestions only), or `Mine` (user choices + fallback).
     pub mode: FilterMode,
-    /// Machine-managed Schema-2 database directory (`None` -> `%APPDATA%\audiophile-player\filterdb`).
+    /// Machine-managed Schema-3 database directory (`None` -> `%APPDATA%\audiophile-player\filterdb`).
     pub dir: Option<PathBuf>,
     /// User-owned filter choices file (`None` -> `%APPDATA%\audiophile-player\my-filters.yaml`).
     pub choices_file: Option<PathBuf>,

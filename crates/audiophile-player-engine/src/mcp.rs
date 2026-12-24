@@ -867,7 +867,7 @@ fn tool_definitions() -> Vec<JsonValue> {
         ),
         tool_def(
             "scan_start",
-            "Start a read-only background library scan job writing Schema-2 filterdb album YAMLs.",
+            "Start a read-only background library scan job writing Schema-3 filterdb album YAMLs.",
             obj_schema(
                 vec![
                     ("folder", prop("string")),
@@ -1015,7 +1015,7 @@ fn prompt_definitions() -> Vec<JsonValue> {
             (
                 "description",
                 JsonValue::from(
-                    "Run a read-only background library scan for Schema-2 filterdb caching.",
+                    "Run a read-only background library scan for Schema-3 filterdb caching.",
                 ),
             ),
         ]),

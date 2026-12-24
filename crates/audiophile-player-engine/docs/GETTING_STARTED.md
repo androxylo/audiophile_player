@@ -2,7 +2,7 @@
 
 [🏠 Home](../README.md) · [🚀 Quick Start](QUICK_START.md) · **🧭 Getting Started** · [💎 Ultimate Mode](ULTIMATE_MODE.md) · [🎛️ Sound Engine](SOUND_ENGINE.md) · [⌨️ CLI](CLI.md)
 
-> **Not installed yet?** Start with the **[Quick Start](QUICK_START.md)**: one-line installer, free AI agent, or verified prebuilt binary, plus first run (`doctor`, `devices`, choosing your DAC and music folder). This page picks up from there.
+> **Not installed yet?** Start with the **[Quick Start](QUICK_START.md)**: one-line installer, free AI agent, verified prebuilt binary, or `cargo install audiophile-player --locked` from [crates.io](https://crates.io/crates/audiophile-player) (needs Rust 1.88+ and the MSVC toolchain), plus first run (`doctor`, `devices`, choosing your DAC and music folder). This page picks up from there.
 
 ```mermaid
 flowchart LR
@@ -317,10 +317,13 @@ crates/
   audiophile-player-stream-protocol/ shared no_std kernel/user IOCTL ABI for exclusive capture
   audiophile-player-source/          FLAC decoding, HTTP streams, exclusive kernel stream capture
   audiophile-player-dsp/             upsampling, analysis, REW convolution, last-stage downsampler, quantizer
-  audiophile-player-output-win/      WDM-KS kernel streaming (Windows)
+  audiophile-player-output-win/      WASAPI Exclusive / push and WDM-KS WaveRT output (Windows)
+  audiophile-player-capture/         calibrated WASAPI microphone capture (room measurement)
   audiophile-player-upnp/            UPnP / DLNA renderer
   audiophile-player-control/         local web page and /api/v1 control API
-  audiophile-player/             the audiophile-player binary (CLI spec, diagnostics, lifecycle, MCP)
+  audiophile-player-engine/          engine, CLI spec, diagnostics, lifecycle, MCP server, embedded docs
+  audiophile-player-verify/          loopback null-test and timing verification tools
+  audiophile-player/                 the audiophile-player binary (thin wrapper over the engine)
 drivers/
   ap-exclusive-acx/   opt-in pure-Rust KMDF 1.31 + ACX 1.1 virtual render driver
 scripts/              bootstrap installer, shortcut launcher, release packager
@@ -329,7 +332,7 @@ poc/                  prototypes
 tests/                synthetic CC0 test fixtures
 ```
 
-Build: `cargo build --release --locked`; tests: `cargo test --workspace`. The CLI reference is generated: after changing an option in `crates/audiophile-player/src/cli_spec.rs`, run `cargo run --bin audiophile-player -- help --markdown > docs/CLI.md`. AI coding agents: see [`AGENTS.md`](../AGENTS.md). Design background: [REQUIREMENTS.md](../REQUIREMENTS.md) and [docs/research/](research/).
+Build: `cargo build --release --locked` (the optional `verify` feature of the `audiophile-player` crate adds the engine's verification hooks, used by `audiophile-player-verify`); tests: `cargo test --workspace`. The CLI reference is generated: after changing an option in `crates/audiophile-player-engine/src/cli_spec.rs`, run `cargo run --bin audiophile-player -- help --markdown > docs/CLI.md`. AI coding agents: see [`AGENTS.md`](../AGENTS.md). Design background: [REQUIREMENTS.md](../REQUIREMENTS.md) and [docs/research/](research/).
 
 </details>
 

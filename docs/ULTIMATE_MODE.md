@@ -54,7 +54,7 @@ sequenceDiagram
 
 **Scanning is not buffering (streams vs. local files):**
 - **Streams (UPnP and live exclusive capture):** buffer and look-ahead are strictly capped at **30 seconds** — a hard ceiling. Streams never run a whole-file peak scan and always keep the −3 dB fail-safe.
-- **Local files:** detector look-ahead still runs on the first 30 seconds, while a separate parallel scan reader reads the full file quickly to compute an exact 8× true peak (`tp8x-32`, with a 2-second deadline after W2 finishes; if a slow NAS misses the deadline, playback falls back cleanly and the scan finishes in the background for the next play). Playback buffers only what the active filter needs (which can exceed 30 s for 4M-tap filters), never the full decoded file.
+- **Local files:** detector look-ahead still runs on the first 30 seconds, while a separate parallel scan reader reads the full file quickly to compute an exact 8× true peak (`tp8x-64`, with a 2-second deadline after W2 finishes; if a slow NAS misses the deadline, playback falls back cleanly and the scan finishes in the background for the next play). Playback buffers only what the active filter needs (which can exceed 30 s for 4M-tap filters), never the full decoded file.
 
 > ⏱️ **Start-up delay:** the first 30 seconds are fully rendered before the first sample plays. With the 4M-class filters on a modest PC, this takes noticeably longer than in normal mode. That cost buys the quality.
 
@@ -161,8 +161,8 @@ For local files in Ultimate mode, the maximum peak is **always known** (except i
 |---|---|---|---|
 | **E1** | `exact-M` | Cached exact unity-gain post-chain peak `M` for this audio MD5 and DSP chain (`PostChainKey`). Survives `DETECTOR_VERSION` upgrades | `0.00 dB` (exact) |
 | **E2** | `exact-M` (pre-scanned) | Low-priority background post-chain pre-scan of the queued next local track while track N plays (runs only when track N has ≥ 2× RT spare throughput, i.e. ≥ 3× RT; cancels immediately on skip/pause/queue change) | `0.00 dB` (turns next track into E1) |
-| **E3** | `scan-tp` | Parallel whole-file 8× / 32-tap Kaiser true-peak scan (`tp8x-32`, ≤ 0.1 dB error across 0–0.45·fs, 2 s post-W2 deadline) | `0.10 dB` |
-| **E4** | `cached-tp` | Cached whole-track true peak (`true_peak_dbtp`) for this audio MD5 when the DSP chain changed (`PostChainKey` miss) | `0.10 dB` (`tp8x-32`) / `0.70 dB` (`tp4x-12`) |
+| **E3** | `scan-tp` | Parallel whole-file 8× / 64-tap Kaiser true-peak scan (`tp8x-64`, ≤ 0.1 dB error across 0–0.45·fs, 2 s post-W2 deadline) | `0.10 dB` |
+| **E4** | `cached-tp` | Cached whole-track true peak (`true_peak_dbtp`) for this audio MD5 when the DSP chain changed (`PostChainKey` miss) | `0.10 dB` (`tp8x-64`) / `0.70 dB` (`tp4x-12`) |
 | **E5** | `tag-tp` / `tag-sp` | Validated FLAC true-peak or ReplayGain sample-peak tag | `0.70 dB` (`tag-tp`) / `3.00 dB` (`tag-sp`) |
 | — | `unknown` | Fail-safe (streams, decode error, or missed 2 s deadline without fallback) | `3.00 dB` |
 
@@ -204,7 +204,7 @@ A "sounds bright, 1982–1989" guess is only logged as a suggestion. It is never
 
 ## Your overrides (my-filters.yaml)
 
-Ultimate mode cleanly separates **machine-managed analysis** from **your personal filter choices** (Schema 2):
+Ultimate mode cleanly separates **machine-managed analysis** (filter database, Schema 3) from **your personal filter choices** (`my-filters.yaml`, Schema 2):
 
 - **Machine-managed analysis (`%APPDATA%\audiophile-player\filterdb\`):** one human-readable YAML file per album folder mirroring your library tree (e.g. `filterdb\analysis\main\Jazz\Kind of Blue.yaml`). Every track records `suggested`, a plain-English `why`, detector readings, and exact `post_chain_peaks`. Your music library stays 100% read-only.
 - **Your choices (`%APPDATA%\audiophile-player\my-filters.yaml`):** a single file owned exclusively by you — never silently overwritten by the player or scanner, hot-reloaded on track change, with support for defaults, folder/artist rules, and per-track overrides:
@@ -249,7 +249,7 @@ audiophile-player filters check                              # catch typos and d
 
 Changes apply from the **next track**, with no restart. With an AI agent, *"use apodizing for this album"* does the same through the `filters_set` tool. The full command list is in [Getting Started → Filter database](GETTING_STARTED.md#filter-database).
 
-Upgrading from an older version? `audiophile-player filters migrate` imports your Schema-1 `trackdb\` entries and `user:` overrides into Schema 2 without deleting anything.
+Upgrading from an older version? `audiophile-player filters migrate` imports your Schema-1 `trackdb\` entries and `user:` overrides into `my-filters.yaml` (Schema 2) and the filter database (Schema 3) without deleting anything.
 
 ---
 

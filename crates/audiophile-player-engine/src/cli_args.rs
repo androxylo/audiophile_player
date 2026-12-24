@@ -132,7 +132,7 @@ pub enum FiltersAction {
     Check,
     /// Preview (or `--apply`) moved-file relinks from `filterdb/relink-report.yaml` onto `my-filters.yaml`.
     Relink { apply: bool },
-    /// Non-destructively migrate legacy Schema-1 `trackdb/` entries (and optional sidecars) to Schema 2.
+    /// Non-destructively migrate legacy Schema-1 `trackdb/` entries (and optional sidecars) to the current schemas.
     Migrate { sidecar_root: Option<PathBuf> },
 }
 
@@ -176,7 +176,7 @@ pub enum RunMode {
         rew_override: Option<ConvolutionConfig>,
         upsampler_policy: UpsamplerPolicy,
     },
-    /// Inspect, validate, edit, relink, or migrate the Schema-2 Filter Database (`audiophile-player filters ...`).
+    /// Inspect, validate, edit, relink, or migrate the filter database (`audiophile-player filters ...`).
     Filters(FiltersCommand),
     /// Run system/DAC/config health diagnostics (`audiophile-player doctor [--json]`).
     Doctor {

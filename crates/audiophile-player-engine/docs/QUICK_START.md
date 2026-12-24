@@ -10,6 +10,8 @@ flowchart TB
     START --> A1["1️⃣ Path A · paste one line<br/>(builds from source)"]:::a
     START --> B["2️⃣ Path B · ask a free AI agent"]:::b
     START --> A3["3️⃣ Path A3 · prebuilt binary<br/>(SHA-256 + attestation)"]:::w
+    START --> A5["📦 Path A5 · cargo install<br/>(crates.io, needs Rust)"]:::a
+    A5 --> DOC
     B -->|"the agent runs the<br/>same installer"| BS
     A1 --> BS["scripts/bootstrap.ps1"]:::s
     A3 -->|"bootstrap -Binary<br/>or manual zip"| BS
@@ -23,6 +25,9 @@ flowchart TB
     classDef w fill:#f1f3f5,stroke:#868e96,color:#000,stroke-dasharray: 4 3
     classDef ok fill:#d3f9d8,stroke:#2f9e44,color:#000
 ```
+
+> [!TIP]
+> **Already have Rust?** Skip the installer: `cargo install audiophile-player --locked` (details in [A5](#a5-from-cratesio-rust-developers); Windows 10/11 x64, MSVC toolchain, Rust 1.88+).
 
 **Contents:** [Before you start](#before-you-start) · [Path A: do it yourself](#path-a-do-it-yourself) · [First run](#first-run) · [Path B: let a free AI do it](#path-b-let-a-free-ai-do-it) · [Controlling the player through MCP](#controlling-the-player-through-mcp) · [Everyday commands without AI](#everyday-commands-without-ai) · [Updating](#updating) · [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
 
@@ -135,7 +140,7 @@ powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1                  # buil
 | `-Binary` | Install the verified prebuilt zip instead of building | off |
 | `-WhatIf` | Print the plan and exit without changing anything | off |
 | `-SkipShortcuts` | Don't create Desktop / Start Menu shortcuts | off |
-| `-RegisterMcp` | Also write `mcp-config.json` into the install folder, ready to paste into an AI agent's global MCP config ([details](#using-mcp-from-any-folder-global-config)) | off |
+| `-RegisterMcp` | Also write `mcp-config.json` into the install folder, ready to paste into an AI agent's global MCP config ([details](#fast-track-register-the-server-with-your-agent)) | off |
 | `-NonInteractive` | Never prompt (used by AI agents) | off |
 | `-Uninstall` | Remove the program and shortcuts ([details](#uninstalling)) | — |
 | `-Prune` | Delete old versions under `bin\`, keeping the newest 2 | — |
@@ -228,7 +233,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-shortcuts.ps1
 
 ### A5. From crates.io (Rust developers)
 
-If you already have Rust (MSVC toolchain) and the Build Tools from A4 step 1, no Git checkout is needed:
+The quickest route if you already have Rust 1.88+ (MSVC toolchain) and the Visual Studio Build Tools with "Desktop development with C++" (A4 step 1). No Git checkout is needed:
 
 ```powershell
 cargo install audiophile-player --locked          # installs audiophile-player.exe into %USERPROFILE%\.cargo\bin
@@ -408,6 +413,8 @@ Then type one of these prompts (edit the parts in *italics* for your setup):
 
 > **Room correction:** "Set up REW room correction for Audiophile Player. My exported 352.8 and 384 kHz stereo WAV files are in *D:\REW*."
 
+Using Claude Code or another MCP client instead? Register the server as shown in the [MCP fast track](#fast-track-register-the-server-with-your-agent).
+
 ### B3. What the agent will do, step by step
 
 ```mermaid
@@ -467,6 +474,36 @@ If the installer returns a non-zero [exit code](#a2-read-it-first-for-the-cautio
 ## Controlling the player through MCP
 
 Once installed, an AI agent can **operate** the player for you through MCP (Model Context Protocol). The player ships its own MCP server: `audiophile-player mcp`.
+
+### Fast track: register the server with your agent
+
+Three calls an agent should make first, in this order: `audiophile-player help --json` (CLI spec, `ap.cli_spec/1`), `audiophile-player doctor --json` (`ap.doctor/1`), `audiophile-player devices --json` (`ap.devices/1`). Over MCP the same data comes from `option_describe` / `ap://cli/spec`, `doctor` and `devices_list`. The `ap-setup` prompt walks a first-time setup.
+
+Pick the line for your client. The server is always `audiophile-player mcp` (stdio).
+
+| Client | Registration |
+|---|---|
+| Claude Code | `claude mcp add audiophile-player -- audiophile-player mcp` |
+| Any MCP client, binary on `PATH` (for example after `cargo install`, which puts it in `~/.cargo/bin`) | JSON below, `mcpServers` form |
+| VS Code (`.vscode/mcp.json`, or **MCP: Open User Configuration**) | JSON below, `servers` form |
+| Antigravity CLI, installer-built binary | JSON below with the full `%LOCALAPPDATA%` path, or the file written by `-RegisterMcp` |
+
+```json
+{ "mcpServers": { "audiophile-player": { "command": "audiophile-player", "args": ["mcp"] } } }
+```
+
+```json
+{ "servers": { "audiophile-player": { "type": "stdio", "command": "audiophile-player", "args": ["mcp"] } } }
+```
+
+For an installer-built binary that is not on `PATH` (including prebuilt installs, which have no `src` folder), use the stable copy at `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe`, written out in full with your Windows user name:
+
+```json
+{ "mcpServers": { "audiophile-player": {
+    "command": "C:\\Users\\<you>\\AppData\\Local\\AudiophilePlayer\\audiophile-player.exe", "args": ["mcp"] } } }
+```
+
+The same `command` value works in the VS Code `servers` form. Running the installer with **`-RegisterMcp`** writes a ready-made `mcp-config.json` (Antigravity format) with that path into `%LOCALAPPDATA%\AudiophilePlayer\`, so it keeps working across updates. Any other stdio MCP client needs only the command and the single argument `mcp`.
 
 ### How it works
 
@@ -598,41 +635,6 @@ These are the files the repository ships:
     "type": "stdio", "command": "${workspaceFolder}/target/release/audiophile-player.exe", "args": ["mcp"] } } }
 ```
 
-### Using MCP from any folder (global config)
-
-To control the player from any folder, or after a **prebuilt** install (which has no `src` folder), register the server in your agent's **user-level** (global) MCP config. Point it at the stable copy of the program, `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe`, written out in full (replace `<you>` with your Windows user name):
-
-**Antigravity CLI:** add this to your user-level `mcp_config.json` (see Antigravity's MCP documentation for its location on your PC):
-
-```json
-{
-  "mcpServers": {
-    "audiophile-player": {
-      "command": "C:\\Users\\<you>\\AppData\\Local\\AudiophilePlayer\\audiophile-player.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-**VS Code:** Command Palette (Ctrl+Shift+P) → **MCP: Open User Configuration**, and add:
-
-```json
-{
-  "servers": {
-    "audiophile-player": {
-      "type": "stdio",
-      "command": "C:\\Users\\<you>\\AppData\\Local\\AudiophilePlayer\\audiophile-player.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-Shortcut: running the installer with **`-RegisterMcp`** writes a ready-made `mcp-config.json` (Antigravity format) into `%LOCALAPPDATA%\AudiophilePlayer\` pointing at the stable `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe` path, so it keeps working across updates.
-
-Any other MCP client works the same way: a stdio server with command `audiophile-player.exe` and the single argument `mcp`.
-
 ---
 
 ## Everyday commands without AI
@@ -665,6 +667,7 @@ Any other MCP client works the same way: a stdio server with command `audiophile
 | A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
 | A3 (manual zip) | Verify and unpack the new zip as before, over the old folder or into a new one |
+| A5 (crates.io) | `cargo install audiophile-player --locked --force` |
 | A4 (manual) | `git pull`, then `cargo build --release --locked --bin audiophile-player` |
 | An AI agent | Ask: "Update Audiophile Player following AGENTS.md." |
 
@@ -733,12 +736,6 @@ No. Path A is one pasted line plus clicking "Yes" on a Windows prompt. Path B is
 </details>
 
 <details>
-<summary><b>Why does it compile on my PC instead of just downloading an .exe?</b></summary>
-
-So you don't have to trust a binary from a stranger. Everything comes from Microsoft (WinGet), the Rust project (rustup) and this public source code. The prebuilt option exists for people who prefer speed, and it's verified with SHA-256 and a GitHub build attestation.
-</details>
-
-<details>
 <summary><b>My DAC only does 192 kHz (or 96, or 48). Will it sound worse than on a 384 kHz DAC?</b></summary>
 
 The whole filter, de-emphasis and room-correction chain still runs at 8fS in f64. Only the very last stage converts down, with a very long linear-phase filter (aliasing ≤ −190 dB) followed by the single quantizer. 176.4 / 192 kHz outputs get proper 4fS noise shapers; 96 kHz and below get flat TPDF dither. A native 8fS DAC skips that step entirely, so it remains the reference, but a good 192 kHz DAC is a perfectly valid target. See [Sound Engine → Lower-rate DACs](SOUND_ENGINE.md#lower-rate-dacs-below-8fs).
@@ -754,24 +751,6 @@ No power plans, no Defender exclusions, no drivers, no services, and it doesn't 
 <summary><b>Can the AI damage my music library?</b></summary>
 
 The player, the scanner and the MCP tools never write into your music folder. `AGENTS.md` forbids it too. A general-purpose agent can still run shell commands you approve, so read what it asks before you click Allow.
-</details>
-
-<details>
-<summary><b>Does closing the AI stop the music?</b></summary>
-
-No. The player runs separately. The next time you open the agent it finds the running player again.
-</details>
-
-<details>
-<summary><b>Can I use another AI agent?</b></summary>
-
-Yes. Any agent that reads `AGENTS.md` can install it, and any MCP client can control it (stdio server: `audiophile-player.exe mcp`). Local models (for example through Ollama) work too if your GPU is strong enough.
-</details>
-
-<details>
-<summary><b>Where are my settings?</b></summary>
-
-`%APPDATA%\audiophile-player\config.toml`. Run `audiophile-player config show` to see each value and where it came from. A file named `audiophile-player.toml` in the folder you start the player from takes priority, and so does `--config <file>`.
 </details>
 
 <details>

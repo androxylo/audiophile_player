@@ -69,7 +69,7 @@ impl<T> Evidence<T> {
     }
 }
 
-/// Optional cached whole-track (`WT`) results loaded from Schema-2 album analysis or legacy Schema-1 YAML.
+/// Optional cached whole-track (`WT`) results loaded from Schema-3 album analysis or legacy Schema-1 YAML.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CachedWholeTrackEvidence {
     /// True only when the cached detector results match the current `DETECTOR_VERSION` and file
@@ -106,7 +106,7 @@ pub struct CachedWholeTrackEvidence {
     pub loud_and_clipped: DetectorVerdict,
     pub sample_peak: Option<f64>,
     pub true_peak_dbtp: Option<f64>,
-    /// True-peak meter identifier (`"tp4x-12"` / `"tp8x-32"`), populated when `peak_current` is true.
+    /// True-peak meter identifier (`"tp4x-12"` / `"tp8x-64"`), populated when `peak_current` is true.
     pub true_peak_meter: Option<String>,
     pub effective_bits: Option<u16>,
     pub ultrasonic_noise_detected: DetectorVerdict,
@@ -160,7 +160,7 @@ impl CachedWholeTrackEvidence {
         out
     }
 
-    /// Convert a validated Schema-2 [`AlbumTrackAnalysis`] into [`CachedWholeTrackEvidence`].
+    /// Convert a validated Schema-3 [`AlbumTrackAnalysis`] into [`CachedWholeTrackEvidence`].
     ///
     /// Note: Schema 2 separates machine-owned analysis from user choices (`my-filters.yaml`), so
     /// chain `.with_user_overrides(...)` (in `Mine` mode) or `.suggested_only()` (in `Suggested` mode).
@@ -168,7 +168,7 @@ impl CachedWholeTrackEvidence {
         Self::from_album_track_with_peak(track, results_current, results_current)
     }
 
-    /// Convert a Schema-2 [`AlbumTrackAnalysis`] with independent `results_current` (identity +
+    /// Convert a Schema-3 [`AlbumTrackAnalysis`] with independent `results_current` (identity +
     /// `DETECTOR_VERSION`) and `peak_current` (audio identity only, Issue #23 P1).
     pub fn from_album_track_with_peak(
         track: &AlbumTrackAnalysis,

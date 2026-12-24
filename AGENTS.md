@@ -20,16 +20,22 @@ This file is the authoritative runbook for AI assistants helping a user install,
    ```powershell
    $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -NonInteractive
    ```
-2. **Opt-in fast path — verified pre-built binary** (no compiler toolchain needed):
+2. **From crates.io** (user already has Rust 1.88+, the MSVC toolchain and Visual Studio Build Tools with "Desktop development with C++"; no clone needed, no admin prompt):
+   ```powershell
+   cargo install audiophile-player --locked
+   audiophile-player doctor --json
+   ```
+   The binary lands in `%USERPROFILE%\.cargo\bin` (usually already on `PATH`). This path creates no shortcuts and does not install the Tidal driver. Optional: `cargo install audiophile-player-verify --locked` (installs `audiophile-player-null`, the loopback verifier). The `verify` Cargo feature of the `audiophile-player` crate only adds hardware-free test hooks for that tool; it is not needed to play.
+3. **Opt-in fast path — verified pre-built binary** (no compiler toolchain needed):
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -Binary -NonInteractive
    ```
-3. **Verify the environment immediately** using machine-readable JSON:
+4. **Verify the environment immediately** using machine-readable JSON:
    ```powershell
    audiophile-player doctor --json
    audiophile-player devices --json
    ```
-4. **Configure DAC, music folder, and optional REW room correction**:
+5. **Configure DAC, music folder, and optional REW room correction**:
    - Inspect discovered DACs from `devices --json`; prefer a DAC where `supports_8fs` is `true` (`rate_352800` and `rate_384000` both `"supported"`). DACs limited to `< 352.8 / 384 kHz` (`supports_any_rate: true`) are also supported automatically via last-stage pure-`f64` downsampling from the locked 8fS pipeline.
    - Persist defaults via:
      ```powershell
@@ -42,7 +48,17 @@ This file is the authoritative runbook for AI assistants helping a user install,
 ## Controlling a Running Player (CLI & MCP)
 
 - **Inspect full CLI contract dynamically:** `audiophile-player help --json` (schema `ap.cli_spec/1`) or `docs/CLI.md`.
-- **Prefer the built-in MCP server** when your host supports MCP: `audiophile-player mcp` (stdio JSON-RPC 2.0, configured in `.agents/mcp_config.json` and `.vscode/mcp.json`).
+- **First three calls, always:** `audiophile-player help --json` (`ap.cli_spec/1`), `audiophile-player doctor --json` (`ap.doctor/1`), `audiophile-player devices --json` (`ap.devices/1`). Over MCP: `option_describe` / `ap://cli/spec`, `doctor`, `devices_list`. The `ap-setup` prompt guides first-time setup (others: `ap-ultimate-on`, `ap-scan-library`).
+- **Prefer the built-in MCP server** when your host supports MCP: `audiophile-player mcp` (stdio JSON-RPC 2.0, 23 tools, never opens the DAC itself). The repository ships `.agents/mcp_config.json` and `.vscode/mcp.json` for a source build. Register it elsewhere like this:
+
+  | Client | Registration |
+  |---|---|
+  | Claude Code | `claude mcp add audiophile-player -- audiophile-player mcp` |
+  | Generic (binary on `PATH`, e.g. `~/.cargo/bin`) | `{ "mcpServers": { "audiophile-player": { "command": "audiophile-player", "args": ["mcp"] } } }` |
+  | VS Code `.vscode/mcp.json` | `{ "servers": { "audiophile-player": { "type": "stdio", "command": "audiophile-player", "args": ["mcp"] } } }` |
+  | Installer-built binary, not on `PATH` | Same JSON with `"command": "C:\\Users\\<you>\\AppData\\Local\\AudiophilePlayer\\audiophile-player.exe"`, or install with `-RegisterMcp` (writes `mcp-config.json` there) |
+
+  Details: [docs/QUICK_START.md](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
 - **Lifecycle CLI commands:**
   - `audiophile-player status --json` — check if running, current track, DAC, filter decision, effective options, and whether a restart is pending.
   - `audiophile-player stop [--when now|after-track]` — cleanly stop the running engine and release the DAC.
@@ -63,9 +79,10 @@ This file is the authoritative runbook for AI assistants helping a user install,
 
 ## Key Documentation
 
-- `docs/QUICK_START.md` — installation (one-line source build, AI agent, prebuilt), first run, MCP control, troubleshooting
+- `docs/QUICK_START.md` — installation (one-line source build, AI agent, prebuilt, crates.io), first run, MCP control, troubleshooting
 - `docs/GETTING_STARTED.md` — everyday use, config file, web page, REW convolution, library scan, UPnP, opt-in Tidal driver
-- `docs/ULTIMATE_MODE.md` — 30 s look-ahead, detectors, exact headroom, Schema-2 Filter DB
+- `docs/ULTIMATE_MODE.md` — 30 s look-ahead, detectors, exact headroom, filter database (Schema 3) and `my-filters.yaml` (Schema 2)
 - `docs/SOUND_ENGINE.md` — upsampling filters, noise shapers, DAC bit depth, lower-rate DACs, WDM-KS pipeline
 - `docs/FILTER_PREFERENCES.md` — community listening notes and filter preset comparisons
 - `docs/CLI.md` — complete auto-generated CLI & config reference (single source of truth)
+- Crates: <https://crates.io/crates/audiophile-player> (docs.rs: <https://docs.rs/audiophile-player>)

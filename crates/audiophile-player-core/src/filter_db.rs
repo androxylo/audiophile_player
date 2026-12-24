@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Schema-2 Per-Album Filter Analysis Database (`FILTER_DATABASE_RESEARCH.md` / Issue #17).
+//! Schema-3 Per-Album Filter Analysis Database (`FILTER_DATABASE_RESEARCH.md` / Issue #17).
 //!
 //! Architecture:
 //! - **Machine-owned analysis** lives under `%APPDATA%\audiophile-player\filterdb\`:
@@ -502,7 +502,7 @@ pub fn split_root_key(key: &str) -> (&str, String) {
     ("main", normalize_rel_path(key))
 }
 
-/// One track's machine-written analysis inside a Schema-2 per-album YAML file.
+/// One track's machine-written analysis inside a Schema-3 per-album YAML file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlbumTrackAnalysis {
     pub suggested: String,
@@ -532,7 +532,7 @@ pub struct AlbumTrackAnalysis {
     pub lufs: Option<f64>,
     pub sample_peak: f64,
     pub true_peak_dbtp: Option<f64>,
-    /// True-peak meter identifier (`"tp4x-12"` or `"tp8x-32"`). Optional for backward
+    /// True-peak meter identifier (`"tp4x-12"` or `"tp8x-64"`). Optional for backward
     /// compatibility with older Schema-2 files (which default to `"tp4x-12"` via
     /// [`Self::effective_true_peak_meter`]).
     pub true_peak_meter: Option<String>,
@@ -675,7 +675,7 @@ impl AlbumTrackAnalysis {
     }
 }
 
-/// Complete Schema-2 per-album analysis YAML file (`analysis/<root>/.../<album>.yaml`).
+/// Complete Schema-3 per-album analysis YAML file (`analysis/<root>/.../<album>.yaml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlbumAnalysisFile {
     pub schema: u32,
@@ -747,7 +747,7 @@ impl AlbumAnalysisFile {
             .unwrap_or(fallback);
     }
 
-    /// Serialize to compact, human-readable Schema-2 YAML (flow maps keep ~15 lines/track).
+    /// Serialize to compact, human-readable Schema-3 YAML (flow maps keep ~15 lines/track).
     pub fn to_yaml_string(&self) -> String {
         let mut s = String::with_capacity(512 + self.tracks.len() * 512);
         s.push_str("# Machine-written by `audiophile-player scan`. Safe to delete: it will be regenerated.\n");
@@ -873,7 +873,7 @@ impl AlbumAnalysisFile {
         s
     }
 
-    /// Parse a strict untrusted Schema-2 album analysis YAML string.
+    /// Parse a strict untrusted Schema-3 album analysis YAML string.
     pub fn from_yaml_str(input: &str) -> Result<Self, String> {
         if input.len() > MAX_ALBUM_YAML_BYTES {
             return Err(format!(
@@ -1316,7 +1316,7 @@ impl Drop for FolderLockGuard {
     }
 }
 
-/// Single authoritative Schema-2 DB & library-root environment shared by playback, `scan`, and
+/// Single authoritative Schema-3 DB & library-root environment shared by playback, `scan`, and
 /// `filters` subcommands (Review #9 U6).
 #[derive(Debug, Clone)]
 pub struct DbEnv {
@@ -1409,7 +1409,7 @@ impl DbEnv {
     }
 }
 
-/// Persistent Schema-2 Filter Analysis Database rooted at `filterdb/`.
+/// Persistent Schema-3 Filter Analysis Database rooted at `filterdb/`.
 #[derive(Debug, Clone)]
 pub struct FilterDbStore {
     root_dir: PathBuf,
@@ -1727,12 +1727,12 @@ impl FilterDbStore {
     }
 
     /// Atomically upsert ONLY whole-file peak scan results (`sample_peak`, `true_peak_dbtp`,
-    /// `true_peak_meter`, and verified audio identity) into the Schema-2 album YAML file without
+    /// `true_peak_meter`, and verified audio identity) into the Schema-3 album YAML file without
     /// claiming that detector results are current (`Issue #23 §3.1`, P2b).
     ///
     /// - When a matching entry for the same audio already exists, preserves its `detector_version`,
     ///   detector findings, `suggested`/`why`/`rule`, and `post_chain_peaks`, upgrading only the
-    ///   source peak fields (never downgrading `tp8x-32` back to `tp4x-12`).
+    ///   source peak fields (never downgrading `tp8x-64` back to `tp4x-12`).
     /// - When no matching entry exists, inserts a partial peak-only entry with
     ///   `detector_version = 0` so future plays reuse `peak_current = true` while still computing
     ///   fresh detector results (`results_current = false`).
@@ -1861,7 +1861,7 @@ impl FilterDbStore {
         Ok(Some(updated))
     }
 
-    /// Recursively load all valid Schema-2 album YAML files under `analysis/` (used by `scan`
+    /// Recursively load all valid Schema-3 album YAML files under `analysis/` (used by `scan`
     /// move-indexing and `filters diff`).
     pub fn load_all_albums(&self) -> Vec<(PathBuf, AlbumAnalysisFile)> {
         let mut out = Vec::new();

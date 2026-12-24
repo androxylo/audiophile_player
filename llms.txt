@@ -1,6 +1,13 @@
 # Audiophile Player
 
-> Headless Windows bit-exact 64-bit float 8fS (352.8/384 kHz) upsampling audio player with REW room correction, noise-shaped quantization, WDM-KS exclusive output, UPnP renderer, and built-in stdio MCP server.
+> Headless Windows 64-bit float 8fS (352.8/384 kHz) upsampling audio player with REW room correction, noise-shaped quantization, WASAPI Exclusive (default) or WDM-KS output, UPnP renderer, and built-in stdio MCP server. Windows 10/11 x64 only.
+
+Install: `cargo install audiophile-player --locked` (Rust 1.88+, MSVC toolchain), or `scripts/bootstrap.ps1` (see AGENTS.md).
+
+## Packages
+- [audiophile-player on crates.io](https://crates.io/crates/audiophile-player) ([docs.rs](https://docs.rs/audiophile-player)): the player binary
+- [audiophile-player-verify on crates.io](https://crates.io/crates/audiophile-player-verify): loopback null-test tool (`audiophile-player-null`)
+- Library crates: `audiophile-player-core`, `-dsp`, `-source`, `-output-win`, `-capture`, `-control`, `-upnp`, `-engine`, `-stream-protocol`
 
 ## Runbook & CLI Spec
 - [AGENTS.md](AGENTS.md): Authoritative AI assistant operating guide and safety rules
@@ -8,12 +15,13 @@
 
 ## Documentation
 - [README.md](README.md): Architecture overview, quick start, and signal path
-- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): Installation (source build & verified binary), free AI agent setup, first play, UPnP, REW, opt-in Tidal Exclusive ACX driver
-- [docs/ULTIMATE_MODE.md](docs/ULTIMATE_MODE.md): 30 s look-ahead analysis, detectors, exact post-chain headroom, Schema-2 Filter DB & `my-filters.yaml`
-- [docs/SOUND_ENGINE.md](docs/SOUND_ENGINE.md): Upsampling filters (up to 4M taps), noise shapers, DAC bit depth, WDM-KS exclusive pipeline
+- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): Installation (source build, crates.io, verified binary), free AI agent setup, first play, UPnP, REW, opt-in Tidal Exclusive ACX driver
+- [docs/ULTIMATE_MODE.md](docs/ULTIMATE_MODE.md): 30 s look-ahead analysis, detectors, exact post-chain headroom, filter database (Schema 3) & `my-filters.yaml` (Schema 2)
+- [docs/SOUND_ENGINE.md](docs/SOUND_ENGINE.md): Upsampling filters (up to 4M taps), noise shapers, DAC bit depth, WASAPI Exclusive / WDM-KS pipeline
 - [docs/FILTER_PREFERENCES.md](docs/FILTER_PREFERENCES.md): Community listening notes and filter selection presets
+- [docs/PRODUCTIZATION.md](docs/PRODUCTIZATION.md): HTTP/UPnP interface review, web UI roadmap, combined-release options and open questions
 
 ## Machine Interfaces
 - CLI introspection: `audiophile-player help --json` (`ap.cli_spec/1`)
 - Diagnostics: `audiophile-player doctor --json` (`ap.doctor/1`), `audiophile-player devices --json` (`ap.devices/1`)
-- MCP server (stdio JSON-RPC 2.0): `audiophile-player mcp` (workspace configs in `.agents/mcp_config.json` and `.vscode/mcp.json`)
+- MCP server (stdio JSON-RPC 2.0, 23 tools): `audiophile-player mcp`. Claude Code: `claude mcp add audiophile-player -- audiophile-player mcp`. Generic: `{"mcpServers":{"audiophile-player":{"command":"audiophile-player","args":["mcp"]}}}`. Prompt: `ap-setup`. Workspace configs: `.agents/mcp_config.json`, `.vscode/mcp.json`

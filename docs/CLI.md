@@ -5,15 +5,15 @@
 
 [🏠 Home](../README.md) · [🚀 Quick Start](QUICK_START.md) · [🧭 Getting Started](GETTING_STARTED.md) · [💎 Ultimate Mode](ULTIMATE_MODE.md) · [🎛️ Sound Engine](SOUND_ENGINE.md) · **⌨️ CLI**
 
-> Generated directly from `crates/audiophile-player/src/cli_spec.rs`. Machine-readable form: `audiophile-player help --json`.
+> Generated directly from `crates/audiophile-player-engine/src/cli_spec.rs`. Machine-readable form: `audiophile-player help --json`.
 
 ## Commands
 
 | Command | Usage | Summary |
 |---|---|---|
 | `play` | `audiophile-player [OPTIONS]` | Start headless WASAPI Exclusive 8fS playback + localhost HTTP UI + UPnP renderer (default) |
-| `scan` | `audiophile-player scan [FOLDER\|ROOT] [OPTIONS]` | Offline parallel, incremental FLAC library scanner (Schema-2 filterdb) |
-| `filters` | `audiophile-player filters <show\|diff\|set\|check\|relink\|migrate> [ARGS]` | Inspect, edit, validate, relink, or migrate Schema-2 filter choices |
+| `scan` | `audiophile-player scan [FOLDER\|ROOT] [OPTIONS]` | Offline parallel, incremental FLAC library scanner (Schema-3 filterdb) |
+| `filters` | `audiophile-player filters <show\|diff\|set\|check\|relink\|migrate> [ARGS]` | Inspect, edit, validate, relink, or migrate filter choices (my-filters.yaml Schema 2, filterdb Schema 3) |
 | `help` | `audiophile-player help [<OPTION\|COMMAND>] [--json \| --markdown]` | Show grouped summary help, option/command detail, JSON spec, or Markdown docs |
 | `doctor` | `audiophile-player doctor [--config <PATH>] [--json]` | Check OS, toolchain, DAC 8fS support, config, music folder, ports, and driver status |
 | `devices` | `audiophile-player devices [--output wasapi\|wasapi-push\|wdm-ks \| --kernel] [--json]` | List Windows WASAPI Exclusive (default) or WDM-KS audio render devices and probe 8fS support |
@@ -55,9 +55,9 @@
 | `--ultimate` | `ultimate.enabled` | `false` | play, restart | restart | Enable Ultimate Mode (30 s look-ahead, per-track analysis, exact-M) |
 | `--no-ultimate` | — | `false` | play, restart | restart | Force-disable Ultimate Mode even if enabled in config.toml |
 | `--no-genre-rules` | `ultimate.genre_rules` | `false` | play, restart | restart | Disable Rule G genre-aware filter defaults in Ultimate Mode |
-| `--no-learn-on-play` | `ultimate.learn_on_play` | `false` | play, restart | restart | Disable Schema-2 YAML learn-on-play caching at clean track EOF |
+| `--no-learn-on-play` | `ultimate.learn_on_play` | `false` | play, restart | restart | Disable Schema-3 YAML learn-on-play caching at clean track EOF |
 | `--filters MODE` | `filters.mode` | `auto` | play, restart | restart | Filter choice mode: auto \| suggested \| mine |
-| `--filterdb-dir DIR` | `filters.dir` | `%APPDATA%\audiophile-player\filterdb` | play, scan, filters, restart | restart | Override Schema-2 machine-managed filterdb directory |
+| `--filterdb-dir DIR` | `filters.dir` | `%APPDATA%\audiophile-player\filterdb` | play, scan, filters, restart | restart | Override Schema-3 machine-managed filterdb directory |
 | `--choices-file PATH` | `filters.choices_file` | `%APPDATA%\audiophile-player\my-filters.yaml` | play, scan, filters, restart | next-track | Override user-owned my-filters.yaml path |
 | `--trackdb-dir PATH` | `trackdb.dir` | `%APPDATA%\audiophile-player\trackdb` | play, scan, filters, restart | restart | Override legacy Schema-1 YAML trackdb folder |
 
@@ -111,6 +111,12 @@ These keys exist in `config.toml` without a 1:1 standalone CLI flag:
 - `convolution.enabled`
 - `convolution.file_352800`
 - `convolution.file_384000`
+
+Other `config.toml` entries that are tables or legacy settings:
+
+- `[filters.roots]`: named music roots, one `name = 'D:\Music'` line each; referenced as `name:Artist/Album` in `my-filters.yaml` and scanned by `scan` when no folder is given
+- `[trackdb] dir`: legacy Schema-1 `trackdb` folder, read only by `filters migrate` (CLI flag `--trackdb-dir`)
+- `[filters] dir`, `[filters] choices_file`, `[filters] mode`: filter database folder, `my-filters.yaml` path and `auto|mine|suggested` mode (CLI flags `--filterdb-dir`, `--choices-file`, `--filters`; see the option tables above)
 
 ## Exit Codes
 

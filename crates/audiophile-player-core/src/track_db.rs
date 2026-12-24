@@ -3,7 +3,7 @@
 
 //! Legacy Schema-1 YAML Track Database parser (migrate-only since Review #9 U7).
 //!
-//! Runtime persistence uses Schema-2 per-album files (`filter_db.rs`) plus user-owned
+//! Runtime persistence uses Schema-3 per-album files (`filter_db.rs`) plus user-owned
 //! `my-filters.yaml` (`user_filters.rs`). This module retains strictly the data structures,
 //! hardened Schema-1 parser (`TrackDbEntry::from_yaml_str`), and default legacy directory helper
 //! (`default_legacy_trackdb_dir`) needed by `audiophile-player filters migrate`.
