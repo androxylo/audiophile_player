@@ -77,7 +77,7 @@ audiophile-player config set convolution.dir "D:\REW"
 audiophile-player restart
 ```
 
-[roomfir](https://github.com/androxylo/roomfir) can create such filters from measurements: `cargo install roomfir`.
+[roomfir](https://github.com/androxylo/roomfir) can create such filters from measurements: `cargo install roomfir --locked`.
 
 ## AI agent fast track
 

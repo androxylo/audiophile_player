@@ -4,6 +4,14 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.5.1 — Crates.io Keywords, Refreshed Crate READMEs & Doc Fixes
+
+| | |
+|---|---|
+| 🏷️ **Crates.io discoverability** | Added `signal-processing`, `dsp`, and `fft` keywords to workspace crates. |
+| 📄 **Refreshed crates.io READMEs & docs** | Updated READMEs across all 11 crates (including `--locked` on `cargo install roomfir`), fixed `Schema-3` / `tp8x-64` and `cli_spec.rs` / `tidal.rs` doc drift, added missing `[filters.roots]` / `[trackdb]` CLI reference entries, and added `docs/PRODUCTIZATION.md`. |
+| 🧪 **CI test stability** | Raised `e3_scan_deadline` in non-deadline E3 unit tests (`t1`, `t3`, `t5`, `t9`, `t13`) to avoid timeouts on contended CI runners (production 2 s deadline unchanged). |
+
 ## v0.5.0 — Published on crates.io
 
 | | |
