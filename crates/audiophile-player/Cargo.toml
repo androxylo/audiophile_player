@@ -12,7 +12,7 @@ homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Headless Windows audiophile music player: pure 64-bit float 8fS (352.8/384 kHz) upsampling, REW room correction, WASAPI Exclusive / WDM-KS output, UPnP renderer and MCP control"
 readme = "README.md"
-keywords = ["audio", "music-player", "upsampling", "wasapi", "audiophile"]
+keywords = ["audio", "audiophile", "dsp", "fft", "signal-processing"]
 categories = ["multimedia::audio", "command-line-utilities"]
 rust-version.workspace = true
 include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
