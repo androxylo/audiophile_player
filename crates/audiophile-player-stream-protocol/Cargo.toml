@@ -3,12 +3,24 @@
 
 [package]
 name = "audiophile-player-stream-protocol"
-description = "Shared no_std kernel<->user-mode ABI for Audiophile Player's exclusive-mode virtual ACX render driver"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Shared no_std kernel/user-mode ABI and ring/timing math for Audiophile Player's exclusive-mode virtual ACX render driver"
+readme = "README.md"
+keywords = ["audio", "abi", "driver", "no-std", "ring-buffer"]
+categories = ["multimedia::audio", "no-std", "os::windows-apis"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [lib]
 path = "src/lib.rs"
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

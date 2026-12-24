@@ -5446,9 +5446,9 @@ mod tests {
         let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
-            .join("tests")
+            .join("crates")
+            .join("audiophile-player-verify")
             .join("fixtures")
-            .join("audio")
             .join("original_nocturne_24_96.flac");
 
         // Decode real 24/96 fixture once via FlacBlockReader.

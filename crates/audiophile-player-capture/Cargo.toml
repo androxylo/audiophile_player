@@ -3,18 +3,26 @@
 
 [package]
 name = "audiophile-player-capture"
-description = "Windows WASAPI microphone capture (eCapture / UMIK-1) reusing audiophile-player-output-win COM scaffolding"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Windows WASAPI microphone capture (e.g. UMIK-1 measurement mics) built on audiophile-player-output-win"
+readme = "README.md"
+keywords = ["audio", "wasapi", "capture", "microphone", "measurement"]
+categories = ["multimedia::audio", "os::windows-apis"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [dependencies]
-audiophile-player-core.workspace = true
-audiophile-player-output-win.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Only the Windows capture backend uses the core types and the WASAPI COM scaffolding.
+audiophile-player-core.workspace = true
+audiophile-player-output-win.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
@@ -25,3 +33,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 audiophile-player-verify = { path = "../audiophile-player-verify" }
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

@@ -1634,9 +1634,9 @@ fn live_wdm_ks_plays_generated_nocturne_24_96_flac_on_gungnir2() {
     let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("tests")
+        .join("crates")
+        .join("audiophile-player-verify")
         .join("fixtures")
-        .join("audio")
         .join("original_nocturne_24_96.flac");
 
     let decoded = audiophile_player_source::flac::decode_flac_full_memory_int32(&fixture)

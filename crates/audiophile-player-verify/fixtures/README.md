@@ -1,4 +1,4 @@
-# Synthetic Non-Copyrighted Audio Test Fixtures (`tests/fixtures/audio/`)
+# Synthetic Non-Copyrighted Audio Test Fixtures (`crates/audiophile-player-verify/fixtures/`)
 
 All audio files in this directory are **100% original, algorithmically synthesized, non-copyrighted (CC0 / Public Domain)** fixtures generated directly from [`poc/python/audiophile_poc/compose.py`](../../../poc/python/audiophile_poc/compose.py).
 

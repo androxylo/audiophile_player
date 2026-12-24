@@ -3,12 +3,19 @@
 
 [package]
 name = "audiophile-player-output-win"
-description = "Windows-only strictly zero-mixer audio output: direct WDM-KS (Audirvana kernel mode) and event-driven WASAPI Exclusive"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Windows bit-perfect zero-mixer audio output: event-driven WASAPI Exclusive and direct WDM-KS (kernel streaming) WaveRT backends"
+readme = "README.md"
+keywords = ["audio", "wasapi", "kernel-streaming", "bit-perfect", "windows"]
+categories = ["multimedia::audio", "os::windows-apis"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [features]
 default = []
@@ -39,3 +46,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 audiophile-player-source = { path = "../audiophile-player-source" }
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_gen.add_argument(
         "--output",
-        default="tests/fixtures/audio/original_nocturne_24_96.flac",
+        default="crates/audiophile-player-verify/fixtures/original_nocturne_24_96.flac",
         help="Output FLAC file path.",
     )
     p_gen.add_argument("--rate", type=int, default=96000, help="Sample rate Hz (default: 96000).")

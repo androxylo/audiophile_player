@@ -12,7 +12,7 @@ from audiophile_poc.playback import load_flac_full_memory
 from audiophile_poc.synth import INT32_FULL_SCALE
 
 FIXTURE_PATH = (
-    Path(__file__).resolve().parents[1] / "fixtures" / "audio" / "original_nocturne_24_96.flac"
+    Path(__file__).resolve().parents[2] / "crates" / "audiophile-player-verify" / "fixtures" / "original_nocturne_24_96.flac"
 )
 
 

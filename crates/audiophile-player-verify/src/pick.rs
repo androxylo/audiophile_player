@@ -33,15 +33,42 @@ pub struct PickedTrack {
     pub origin: TrackOrigin,
 }
 
-/// Path to the bundled GPL-compatible 24/96 Nocturne FLAC fixture.
+/// File name of the bundled synthetic CC0 24/96 Nocturne FLAC fixture.
+pub const BUNDLED_FIXTURE_NAME: &str = "original_nocturne_24_96.flac";
+
+/// The bundled fixture, embedded so an installed `audiophile-player-null` binary
+/// (`cargo install audiophile-player-verify`) works without the source tree.
+pub const BUNDLED_FIXTURE_FLAC: &[u8] = include_bytes!("../fixtures/original_nocturne_24_96.flac");
+
+/// Path to the bundled synthetic CC0 24/96 Nocturne FLAC fixture.
+///
+/// Uses `<crate>/fixtures/` when the crate sources are present (repo checkout, `cargo test`);
+/// otherwise materializes the embedded copy once under the OS temp dir.
 pub fn bundled_fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("tests")
+    let in_crate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
-        .join("audio")
-        .join("original_nocturne_24_96.flac")
+        .join(BUNDLED_FIXTURE_NAME);
+    if in_crate.is_file() {
+        return in_crate;
+    }
+    let dir = std::env::temp_dir().join(concat!(
+        "audiophile-player-verify-",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let path = dir.join(BUNDLED_FIXTURE_NAME);
+    let up_to_date = std::fs::metadata(&path)
+        .map(|m| m.len() == BUNDLED_FIXTURE_FLAC.len() as u64)
+        .unwrap_or(false);
+    if !up_to_date {
+        let tmp = dir.join(format!("{BUNDLED_FIXTURE_NAME}.{}.tmp", std::process::id()));
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&tmp, BUNDLED_FIXTURE_FLAC))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    path
 }
 
 /// Generate a fresh non-zero seed from wall-clock nanoseconds (always printed to stdout/YAML).
@@ -83,7 +110,7 @@ pub fn resolve_seed(seed_override: Option<u64>) -> u64 {
 /// Priority track picker (`PIPELINE_TESTS_REVIEW.md` §2.2):
 /// 1. `AP_NULL_FILE=<path>`
 /// 2. Random FLAC from `AP_NULL_LIBRARY`, else `[player] music_dir`, else `~/Music`
-/// 3. Bundled fixture `tests/fixtures/audio/original_nocturne_24_96.flac`
+/// 3. Bundled fixture `crates/audiophile-player-verify/fixtures/original_nocturne_24_96.flac` (embedded)
 pub fn track_from_env_or_library_or_fixture(
     seed_override: Option<u64>,
 ) -> Result<PickedTrack, String> {

@@ -21,7 +21,7 @@ jobs:
       - name: Run audiophile-player-null full loopback check on all bundled fixtures
         shell: pwsh
         run: |
-          cargo run --release --locked -p audiophile-player-verify --bin audiophile-player-null -- --library tests/fixtures --count all --full --seed 2026
+          cargo run --release --locked -p audiophile-player-verify --bin audiophile-player-null -- --library crates/audiophile-player-verify/fixtures --count all --full --seed 2026
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run exhaustive L10 rate/format/shaper/bits matrix

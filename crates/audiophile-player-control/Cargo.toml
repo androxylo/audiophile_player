@@ -3,13 +3,25 @@
 
 [package]
 name = "audiophile-player-control"
-description = "Extremely rudimentary local HTTP control server (pick file/folder, Play/Stop, GitHub manual link)"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Minimal localhost HTTP control server for Audiophile Player (pick file/folder, play/stop)"
+readme = "README.md"
+keywords = ["audio", "http", "remote-control", "music-player"]
+categories = ["multimedia::audio", "web-programming::http-server"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [dependencies]
 audiophile-player-core.workspace = true
 audiophile-player-source.workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

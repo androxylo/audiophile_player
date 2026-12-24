@@ -25,5 +25,5 @@ python -m venv .venv
 .\.venv\Scripts\python -m audiophile_poc probe
 
 # 4. Play the original copyright-free 24/96 chamber-nocturne FLAC via Kernel Streaming (WDM-KS)
-.\.venv\Scripts\python -m audiophile_poc play-file --mode wdm-ks --device "Gungnir 2" tests/fixtures/audio/original_nocturne_24_96.flac
+.\.venv\Scripts\python -m audiophile_poc play-file --mode wdm-ks --device "Gungnir 2" crates/audiophile-player-verify/fixtures/original_nocturne_24_96.flac
 ```

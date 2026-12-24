@@ -18,6 +18,11 @@ on:
         type: boolean
         required: false
         default: true
+      publish_crates:
+        description: 'Publish all audiophile-player-* crates to crates.io (trusted publishing)'
+        type: boolean
+        required: false
+        default: false
 
 # Review #10 OD6 + OD8: least-privilege split — read-only build/test job with persist-credentials: false
 # separated from the privileged publish-release job; all tag/ref inputs passed via env: (zero interpolation).
@@ -209,3 +214,46 @@ jobs:
           } else {
             gh release create $tag --repo $repo --target $env:GITHUB_SHA @assets --title "Audiophile Player $tag" --notes-file $notesFile
           }
+
+  publish-crates:
+    needs: [build-and-test, publish-release]
+    # Stable tags only (vX.Y.Z without a -suffix), or an explicit manual dispatch.
+    if: ${{ !cancelled() && needs.build-and-test.result == 'success' && needs.publish-release.result != 'failure' && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || inputs.publish_crates) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # crates.io Trusted Publishing (OIDC), no long-lived token secret. Configure EVERY crate on
+    # crates.io -> Settings -> Trusted Publishing: repo androxylo/audiophile_player,
+    # workflow release.yml, environment crates-io.
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Authenticate to crates.io (trusted publishing)
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crates (dependency order, skips already-published)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: >-
+          scripts/publish-crates.sh
+          audiophile-player-core
+          audiophile-player-stream-protocol
+          audiophile-player-source
+          audiophile-player-dsp
+          audiophile-player-output-win
+          audiophile-player-capture
+          audiophile-player-control
+          audiophile-player-upnp
+          audiophile-player-engine
+          audiophile-player
+          audiophile-player-verify

@@ -3,12 +3,19 @@
 
 [package]
 name = "audiophile-player"
-description = "Thin audiophile-player CLI binary delegating to audiophile-player-engine"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Headless Windows audiophile music player: pure 64-bit float 8fS (352.8/384 kHz) upsampling, REW room correction, WASAPI Exclusive / WDM-KS output, UPnP renderer and MCP control"
+readme = "README.md"
+keywords = ["audio", "music-player", "upsampling", "wasapi", "audiophile"]
+categories = ["multimedia::audio", "command-line-utilities"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [features]
 default = []
@@ -20,3 +27,8 @@ path = "src/main.rs"
 
 [dependencies]
 audiophile-player-engine.workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

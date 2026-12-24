@@ -135,12 +135,20 @@ impl NullTestReport {
     }
 }
 
-/// Default output directory for loopback null YAML reports (`<workspace>/target/null-test`).
+/// Default output directory for loopback null YAML reports.
+///
+/// In a repo checkout this is `<workspace>/target/null-test` (unchanged). For an installed
+/// binary (crate sources under `~/.cargo/registry`, which must never be written to) it is
+/// `./null-test` relative to the current working directory.
 pub fn default_report_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
-        .join("target")
+        .join("..");
+    if workspace.join("Cargo.toml").is_file() && workspace.join("crates").is_dir() {
+        return workspace.join("target").join("null-test");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
         .join("null-test")
 }
 

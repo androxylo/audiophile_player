@@ -3,12 +3,19 @@
 
 [package]
 name = "audiophile-player-source"
-description = "Audio sources ONLY: local FLAC library (recursive shuffle, RAM decode, ReplayGain tags) and Milestone 2 Tidal interface"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Audio sources for Audiophile Player: local FLAC library (recursive shuffle, RAM decode, ReplayGain) and HTTP/UPnP lossless streams"
+readme = "README.md"
+keywords = ["audio", "flac", "replaygain", "music-library", "streaming"]
+categories = ["multimedia::audio"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [dependencies]
 audiophile-player-core.workspace = true
@@ -22,3 +29,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ] }
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

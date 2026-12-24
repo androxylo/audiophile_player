@@ -3,12 +3,19 @@
 
 [package]
 name = "audiophile-player-upnp"
-description = "Pure-Rust UPnP AV MediaRenderer (SSDP, AVTransport:1, ConnectionManager:1, RenderingControl:1, GENA eventing) for foobar2000 and BubbleUPnP"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Pure-Rust UPnP AV MediaRenderer (SSDP, AVTransport, ConnectionManager, RenderingControl, GENA eventing) used by Audiophile Player"
+readme = "README.md"
+keywords = ["upnp", "dlna", "media-renderer", "ssdp", "audio"]
+categories = ["multimedia::audio", "network-programming"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [dependencies]
 audiophile-player-core.workspace = true
@@ -19,3 +26,8 @@ audiophile-player-source.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
 ] }
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true

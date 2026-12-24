@@ -41,10 +41,10 @@ use crate::lifecycle::{
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-const DOC_QUICK_START: &str = include_str!("../../../docs/QUICK_START.md");
-const DOC_GETTING_STARTED: &str = include_str!("../../../docs/GETTING_STARTED.md");
-const DOC_ULTIMATE_MODE: &str = include_str!("../../../docs/ULTIMATE_MODE.md");
-const DOC_SOUND_ENGINE: &str = include_str!("../../../docs/SOUND_ENGINE.md");
+const DOC_QUICK_START: &str = include_str!("../docs/QUICK_START.md");
+const DOC_GETTING_STARTED: &str = include_str!("../docs/GETTING_STARTED.md");
+const DOC_ULTIMATE_MODE: &str = include_str!("../docs/ULTIMATE_MODE.md");
+const DOC_SOUND_ENGINE: &str = include_str!("../docs/SOUND_ENGINE.md");
 
 struct BackgroundScanJob {
     id: String,
@@ -1418,5 +1418,33 @@ tracks:
             audiophile_player_dsp::selector::FilterArchetype::MinphaseLong,
             "HP-09: track-level phase:min must override defaults:filter:gauss-long-lp"
         );
+    }
+}
+
+/// The MCP `docs` resources embed `crates/audiophile-player-engine/docs/*.md` so the published
+/// crate is self-contained. The canonical copies live in the repo-level `docs/`; this test fails
+/// when they drift. Fix with: `cp docs/{QUICK_START,GETTING_STARTED,ULTIMATE_MODE,SOUND_ENGINE}.md
+/// crates/audiophile-player-engine/docs/`. Skipped outside a repo checkout (published crate).
+#[cfg(test)]
+mod embedded_docs_sync_tests {
+    #[test]
+    fn embedded_mcp_docs_match_repo_docs() {
+        let repo_docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        if !repo_docs.join("QUICK_START.md").is_file() {
+            return;
+        }
+        for (name, embedded) in [
+            ("QUICK_START.md", super::DOC_QUICK_START),
+            ("GETTING_STARTED.md", super::DOC_GETTING_STARTED),
+            ("ULTIMATE_MODE.md", super::DOC_ULTIMATE_MODE),
+            ("SOUND_ENGINE.md", super::DOC_SOUND_ENGINE),
+        ] {
+            let canonical = std::fs::read_to_string(repo_docs.join(name)).expect("read repo doc");
+            assert_eq!(
+                canonical.replace("\r\n", "\n"),
+                embedded.replace("\r\n", "\n"),
+                "crates/audiophile-player-engine/docs/{name} is out of sync with docs/{name}"
+            );
+        }
     }
 }

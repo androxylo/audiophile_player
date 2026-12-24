@@ -48,6 +48,12 @@ jobs:
           cargo check --workspace --locked --exclude audiophile-player-verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Package for crates.io (dry run, no upload)
+        shell: pwsh
+        run: |
+          cargo package --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload null-test YAML reports
         if: always()
         uses: actions/upload-artifact@v4

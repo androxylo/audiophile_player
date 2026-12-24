@@ -3,12 +3,19 @@
 
 [package]
 name = "audiophile-player-engine"
-description = "Audiophile Player core engine, Ultimate Mode, offline scanner, prefetch, filters DB, MCP, and CLI library"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+# --- crates.io metadata (managed) ---
+description = "Audiophile Player engine library: playback pipeline, Ultimate Mode, offline scanner, prefetch, filter database, MCP server and CLI implementation"
+readme = "README.md"
+keywords = ["audio", "music-player", "upsampling", "mcp", "audiophile"]
+categories = ["multimedia::audio"]
+rust-version.workspace = true
+include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+# --- end crates.io metadata ---
 
 [features]
 default = []
@@ -30,3 +37,8 @@ audiophile-player-verify = { path = "../audiophile-player-verify" }
 [[test]]
 name = "engine_file_sink_tests"
 required-features = ["verify"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
