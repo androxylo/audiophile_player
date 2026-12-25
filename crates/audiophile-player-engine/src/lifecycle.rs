@@ -765,6 +765,18 @@ pub fn run_status_cli(as_json: bool) -> Result<(), CliError> {
                 );
                 println!("  Mode:     {mode}");
                 println!("  Track:    {track}");
+                if let Some(pos) = val.get("position_s").and_then(JsonValue::as_f64) {
+                    let pos_txt = format_mm_ss(pos);
+                    if let Some(dur) = val
+                        .get("duration_s")
+                        .and_then(JsonValue::as_f64)
+                        .filter(|d| *d > 0.0)
+                    {
+                        println!("  Time:     {pos_txt} / {}", format_mm_ss(dur));
+                    } else {
+                        println!("  Time:     {pos_txt}");
+                    }
+                }
                 if let Some(fmt) = val.get("current_format").and_then(JsonValue::as_str) {
                     println!("  Format:   {fmt}");
                 }
@@ -788,6 +800,22 @@ pub fn run_status_cli(as_json: bool) -> Result<(), CliError> {
             }
             Err(err)
         }
+    }
+}
+
+fn format_mm_ss(secs: f64) -> String {
+    let total = if secs.is_finite() && secs >= 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 
@@ -1382,5 +1410,14 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_mm_ss_handles_minutes_hours_and_invalid_values() {
+        assert_eq!(format_mm_ss(0.0), "00:00");
+        assert_eq!(format_mm_ss(83.9), "01:23");
+        assert_eq!(format_mm_ss(3661.2), "1:01:01");
+        assert_eq!(format_mm_ss(-5.0), "00:00");
+        assert_eq!(format_mm_ss(f64::NAN), "00:00");
     }
 }

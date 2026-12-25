@@ -55,7 +55,7 @@ design) and GENA eventing.
 |---|---|---|---|
 | 1 | `/action/*` and `/api/status` are unauthenticated. Any local process, including other users' processes, can control playback. Put them behind the token, using a session cookie for the HTML page, or retire them in favour of `/api/v1`. | M | Done in v0.6.0 |
 | 2 | `SetAVTransportURI` and stream redirects have no destination filter. Any LAN host can make the player GET any `http://` URL, including loopback, which is a blind SSRF (`audiophile-player-source/src/http_stream.rs`). Block loopback and link-local by default. | S | Done in v0.6.0 |
-| 3 | There are two status shapes (`/api/status` and `ap.status/1`) and neither has position or duration. Keep one schema. | S | Partial in v0.6.0 — single `ap.status/1` schema; position/duration remain for Step 2 |
+| 3 | There are two status shapes (`/api/status` and `ap.status/1`) and neither has position or duration. Keep one schema. | S | Done on `main` (post-v0.6.0) — single `ap.status/1` schema with `position_s` and `duration_s` |
 | 4 | Errors are bare strings. Use `{ok, error:{code, message}}`, and give every response an `ap.*/1` schema tag. | S | Done in v0.6.0 |
 | 5 | Names drift: `play_file` in MCP, `play-file` in HTTP. Publish OpenAPI for `/api/v1` and give MCP, HTTP and CLI one vocabulary. | S | Open |
 
@@ -150,7 +150,7 @@ lines). It uses form posts to the unauthenticated `/action/*` routes and polls t
 | Step | Goal | Reach | Depends on | Status |
 |---|---|---|---|---|
 | **1** | **Single-page UI on the authenticated `/api/v1`. Retire the unauthenticated routes.** | Same PC (loopback) | none | Done (v0.6.0) |
-| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 | Next |
+| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 | In progress — `position_s`/`duration_s` + progress bar done on `main`; SSE and seek/previous remain |
 | 3 | LAN remote: opt-in `--http-bind`, pairing code to cookie, a mobile layout, mDNS `_audiophile._tcp` | Phone on the LAN | 2, P0 #2 | Open |
 | 4 | Library: tag-based browse (artist, album) from the existing track DB, search, a queue | Phone on the LAN | 3 | Open |
 | 5 | Settings and room correction: Ultimate Mode options, filter choice and convolution sets, using the same calls as the MCP `options_*` and `config_*` tools | Phone on the LAN | 4 | Open |

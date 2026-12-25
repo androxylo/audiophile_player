@@ -1376,6 +1376,8 @@ mod tests {
             current_decision: None,
             current_peak: None,
             peak_source: None,
+            position_s: None,
+            duration_s: None,
             recent_actions: Vec::new(),
         }
     }

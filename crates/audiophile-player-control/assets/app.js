@@ -8,6 +8,10 @@ const el = {
   statusBadge: document.getElementById("status-badge"),
   trackTitle: document.getElementById("track-title"),
   trackFormat: document.getElementById("track-format"),
+  progressRow: document.getElementById("progress-row"),
+  progressBar: document.getElementById("progress-bar"),
+  timeElapsed: document.getElementById("time-elapsed"),
+  timeDuration: document.getElementById("time-duration"),
   dacName: document.getElementById("dac-name"),
   modeName: document.getElementById("mode-name"),
   trackPeak: document.getElementById("track-peak"),
@@ -55,6 +59,21 @@ function displayTrackName(fileName) {
     return fileName.slice(0, -5);
   }
   return fileName;
+}
+
+function formatTime(secs) {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) {
+    return "0:00";
+  }
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${ss}`;
+  }
+  return `${m}:${ss}`;
 }
 
 function showError(message) {
@@ -160,6 +179,31 @@ function renderStatus(data) {
   } else {
     el.trackTitle.textContent = "Idle — DAC released";
     el.trackFormat.textContent = "DAC available to other exclusive players.";
+  }
+
+  const pos = typeof data.position_s === "number" && Number.isFinite(data.position_s) && data.position_s >= 0
+    ? data.position_s
+    : null;
+  const dur = typeof data.duration_s === "number" && Number.isFinite(data.duration_s) && data.duration_s >= 0
+    ? data.duration_s
+    : null;
+  if (isPlaying && pos !== null) {
+    el.progressRow.hidden = false;
+    el.timeElapsed.textContent = formatTime(pos);
+    if (dur !== null && dur > 0) {
+      el.progressBar.max = dur;
+      el.progressBar.value = Math.min(pos, dur);
+      el.timeDuration.textContent = formatTime(dur);
+    } else {
+      el.progressBar.removeAttribute("value");
+      el.progressBar.max = 100;
+      el.timeDuration.textContent = "—";
+    }
+  } else {
+    el.progressRow.hidden = true;
+    el.progressBar.value = 0;
+    el.timeElapsed.textContent = "0:00";
+    el.timeDuration.textContent = "—";
   }
 
   el.trackPeak.textContent = data.current_peak || "—";

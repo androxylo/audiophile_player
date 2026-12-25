@@ -141,6 +141,45 @@ h2 {
   word-break: break-word;
 }
 
+.progress-row {
+  margin: 0 0 12px;
+}
+
+.progress-bar {
+  display: block;
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  overflow: hidden;
+  accent-color: var(--accent);
+}
+
+.progress-bar::-webkit-progress-bar {
+  background: var(--surface-alt);
+  border-radius: 999px;
+}
+
+.progress-bar::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.progress-bar::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.progress-times {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
 .meta-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -265,7 +304,8 @@ a:focus-visible {
 
 .error-banner[hidden],
 .inline-error[hidden],
-.decision[hidden] {
+.decision[hidden],
+.progress-row[hidden] {
   display: none;
 }
 

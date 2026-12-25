@@ -30,6 +30,13 @@
       <div class="now-playing-body" aria-live="polite" aria-atomic="true">
         <p id="track-title" class="track-title">Idle — DAC released</p>
         <p id="track-format" class="meta-line">DAC available to other exclusive players.</p>
+        <div id="progress-row" class="progress-row" hidden>
+          <progress id="progress-bar" class="progress-bar" max="100" value="0" aria-label="Track progress"></progress>
+          <div class="progress-times mono">
+            <span id="time-elapsed">0:00</span>
+            <span id="time-duration">—</span>
+          </div>
+        </div>
         <div class="meta-grid">
           <div class="meta-item">
             <span class="meta-label">DAC</span>

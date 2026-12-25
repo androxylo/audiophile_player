@@ -371,13 +371,21 @@ fn spa_assets_nonce_cookie_auth_legacy_404_and_restart_invalidation() {
         assert_eq!(stop_flag.load(Ordering::SeqCst), trips_stop);
     }
 
-    shared.set_playing_with_decision_peak_and_source(
+    let idle_status = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
+    assert!(idle_status.starts_with("HTTP/1.1 200 OK"));
+    let idle_json = parse_json_body(&idle_status);
+    assert_eq!(idle_json.get("position_s"), Some(&JsonValue::Null));
+    assert_eq!(idle_json.get("duration_s"), Some(&JsonValue::Null));
+
+    shared.set_playing_with_timing(
         PlayModeLabel::Random,
         "test.flac".to_string(),
         "[ultimate: cached] 16/44100 Hz -> 352800 Hz f64".to_string(),
         Some("mode=[ultimate: cached] rule=rule_R_1x_clean".to_string()),
         Some("-0.85 dBFS (exact-M)".to_string()),
         Some("exact-M".to_string()),
+        12.5,
+        Some(240.0),
     );
     shared.observe_output_peak_u32(1 << 30);
     let status = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
@@ -398,6 +406,15 @@ fn spa_assets_nonce_cookie_auth_legacy_404_and_restart_invalidation() {
     assert_eq!(
         sjson.get("current_peak").and_then(JsonValue::as_str),
         Some("-0.85 dBFS (exact-M) · Live DAC: -6.02 dBFS")
+    );
+    let pos_s = sjson
+        .get("position_s")
+        .and_then(JsonValue::as_f64)
+        .expect("playing status must include numeric position_s");
+    assert!((12.5..=240.0).contains(&pos_s), "unexpected position_s={pos_s}");
+    assert_eq!(
+        sjson.get("duration_s").and_then(JsonValue::as_f64),
+        Some(240.0)
     );
 
     // 8. Privileged endpoints (login-nonce, shutdown) reject cookie auth and accept Bearer auth.

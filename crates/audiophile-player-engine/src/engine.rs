@@ -1984,14 +1984,7 @@ fn publish_track_start_ui(
     }
     let _ = io::stdout().flush();
     shared.record_action(report.log_line());
-    shared.set_playing_with_decision_peak_and_source(
-        mode_label,
-        track_str,
-        fmt_str,
-        decision_str,
-        known_peak,
-        peak_source,
-    );
+    let mut position_offset_s = 0.0;
     if mode_label == PlayModeLabel::UpnpRenderer {
         if let Some(upnp) = upnp_state {
             if let Some(uri) = upnp_uri {
@@ -2004,8 +1997,26 @@ fn publish_track_start_ui(
             } else {
                 upnp.engine_mark_playing_current_for_session(total_duration_s, upnp_transport_gen);
             }
+            if upnp_next_gen.is_none()
+                && upnp_transport_gen.is_none_or(|exp| upnp.current_transport_gen() == exp)
+            {
+                let upnp_snap = upnp.snapshot();
+                if upnp_uri.is_none_or(|u| upnp_snap.current.as_ref().is_some_and(|c| c.uri == u)) {
+                    position_offset_s = upnp_snap.elapsed_s;
+                }
+            }
         }
     }
+    shared.set_playing_with_timing(
+        mode_label,
+        track_str,
+        fmt_str,
+        decision_str,
+        known_peak,
+        peak_source,
+        position_offset_s,
+        total_duration_s,
+    );
 }
 
 /// Execute one iteration of the playback consumer loop (command handling, TrackStart prebuffer

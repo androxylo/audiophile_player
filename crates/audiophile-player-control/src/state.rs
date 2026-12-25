@@ -134,6 +134,10 @@ pub struct ControlSnapshot {
     /// Provenance of the peak evidence governing Ultimate Mode headroom (`exact-M`, `scan-tp`,
     /// `cached-tp`, `tag-tp`, `tag-sp`, `unknown`). `None` outside Ultimate Mode or when paused.
     pub peak_source: Option<String>,
+    /// Live elapsed playback position in seconds while playing (`None` when paused/idle).
+    pub position_s: Option<f64>,
+    /// Total track duration in seconds while playing when known (`None` when paused or unknown).
+    pub duration_s: Option<f64>,
     pub recent_actions: Vec<String>,
 }
 
@@ -149,6 +153,9 @@ struct InnerState {
     current_decision: Option<String>,
     known_peak: Option<String>,
     peak_source: Option<String>,
+    track_started_at: Option<Instant>,
+    track_position_offset_s: f64,
+    track_duration_s: Option<f64>,
     pending_commands: VecDeque<ControlCommand>,
     log: ActionLog,
     sink_stop_flag: Option<Arc<AtomicBool>>,
@@ -194,6 +201,9 @@ impl SharedControl {
                 current_decision: None,
                 known_peak: None,
                 peak_source: None,
+                track_started_at: None,
+                track_position_offset_s: 0.0,
+                track_duration_s: None,
                 pending_commands: VecDeque::new(),
                 log,
                 sink_stop_flag: None,
@@ -541,6 +551,8 @@ impl SharedControl {
                 "peak_source",
                 JsonValue::opt_str(snap.peak_source.as_deref()),
             ),
+            ("position_s", opt_rounded_secs(snap.position_s)),
+            ("duration_s", opt_rounded_secs(snap.duration_s)),
             ("restart_pending", JsonValue::from(restart_pending)),
             ("effective_options", effective_options),
             (
@@ -595,6 +607,41 @@ impl SharedControl {
         known_peak: Option<String>,
         peak_source: Option<String>,
     ) {
+        self.set_playing_with_timing(
+            mode,
+            track,
+            format,
+            decision,
+            known_peak,
+            peak_source,
+            0.0,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_playing_with_timing(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        format: String,
+        decision: Option<String>,
+        known_peak: Option<String>,
+        peak_source: Option<String>,
+        position_offset_s: f64,
+        duration_s: Option<f64>,
+    ) {
+        let dur = duration_s.filter(|d| d.is_finite() && *d >= 0.0);
+        let mut offset = if position_offset_s.is_finite() && position_offset_s > 0.0 {
+            position_offset_s
+        } else {
+            0.0
+        };
+        if let Some(d) = dur {
+            if d > 0.0 && offset > d {
+                offset = d;
+            }
+        }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.live_output_peak_u32.store(0, Ordering::Relaxed);
         st.is_playing = true;
@@ -605,6 +652,9 @@ impl SharedControl {
         st.current_decision = decision;
         st.known_peak = known_peak;
         st.peak_source = peak_source;
+        st.track_started_at = Some(Instant::now());
+        st.track_position_offset_s = offset;
+        st.track_duration_s = dur;
     }
 
     /// Lock-free, wait-free update of the current audible track's running maximum output sample
@@ -626,6 +676,9 @@ impl SharedControl {
         st.current_decision = None;
         st.known_peak = None;
         st.peak_source = None;
+        st.track_started_at = None;
+        st.track_position_offset_s = 0.0;
+        st.track_duration_s = None;
         st.log.push(reason.as_ref());
     }
 
@@ -667,6 +720,24 @@ impl SharedControl {
             (None, Some(live)) => Some(format!("{live:+.2} dBFS (live DAC)")),
             (None, None) => None,
         };
+        let (position_s, duration_s) = if st.is_playing {
+            let dur = st.track_duration_s.filter(|d| d.is_finite() && *d >= 0.0);
+            let mut elapsed = st.track_position_offset_s;
+            if let Some(started) = st.track_started_at {
+                elapsed += started.elapsed().as_secs_f64();
+            }
+            if let Some(d) = dur {
+                if d > 0.0 && elapsed > d {
+                    elapsed = d;
+                }
+            }
+            if !elapsed.is_finite() || elapsed < 0.0 {
+                elapsed = 0.0;
+            }
+            (Some(elapsed), dur)
+        } else {
+            (None, None)
+        };
         ControlSnapshot {
             is_playing: st.is_playing,
             mode: st.mode,
@@ -678,8 +749,19 @@ impl SharedControl {
             current_decision: st.current_decision.clone(),
             current_peak,
             peak_source: st.peak_source.clone(),
+            position_s,
+            duration_s,
             recent_actions: st.log.snapshot(),
         }
+    }
+}
+
+fn opt_rounded_secs(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(secs) if secs.is_finite() && secs >= 0.0 => {
+            JsonValue::Float((secs * 1000.0).round() / 1000.0)
+        }
+        _ => JsonValue::Null,
     }
 }
 
@@ -890,5 +972,81 @@ mod tests {
             "oldest session must be evicted once cap of 16 is exceeded"
         );
         assert!(ctrl.verify_session_token(&sessions[MAX_ACTIVE_SESSIONS]));
+    }
+
+    #[test]
+    fn track_position_and_duration_advance_clamp_sanitize_and_reset() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        let idle = ctrl.snapshot();
+        assert_eq!(idle.position_s, None);
+        assert_eq!(idle.duration_s, None);
+        let idle_json = ctrl.api_v1_status_json();
+        assert_eq!(idle_json.get("position_s"), Some(&JsonValue::Null));
+        assert_eq!(idle_json.get("duration_s"), Some(&JsonValue::Null));
+
+        // Known duration with non-zero seek offset clamps at duration_s.
+        ctrl.set_playing_with_timing(
+            PlayModeLabel::UpnpRenderer,
+            "seeked.flac".to_string(),
+            "24/96".to_string(),
+            None,
+            None,
+            None,
+            0.02,
+            Some(0.05),
+        );
+        let snap1 = ctrl.snapshot();
+        assert_eq!(snap1.duration_s, Some(0.05));
+        let p1 = snap1.position_s.expect("position_s must be Some while playing");
+        assert!(p1 >= 0.02 && p1 <= 0.05, "unexpected initial position {p1}");
+
+        std::thread::sleep(Duration::from_millis(60));
+        let snap2 = ctrl.snapshot();
+        assert_eq!(snap2.position_s, Some(0.05), "position must clamp at duration_s");
+
+        // JSON rounds cleanly to millisecond precision.
+        let status = ctrl.api_v1_status_json();
+        assert_eq!(
+            status.get("position_s").and_then(JsonValue::as_f64),
+            Some(0.05)
+        );
+        assert_eq!(
+            status.get("duration_s").and_then(JsonValue::as_f64),
+            Some(0.05)
+        );
+
+        // Negative / NaN / infinite inputs sanitize cleanly; unknown duration stays None.
+        ctrl.set_playing_with_timing(
+            PlayModeLabel::StreamCapture,
+            "live".to_string(),
+            "16/44.1".to_string(),
+            None,
+            None,
+            None,
+            f64::NAN,
+            Some(-1.0),
+        );
+        let live = ctrl.snapshot();
+        assert_eq!(live.duration_s, None);
+        assert!(live.position_s.is_some_and(|p| p >= 0.0 && p.is_finite()));
+
+        ctrl.set_playing_with_timing(
+            PlayModeLabel::Random,
+            "inf.flac".to_string(),
+            "16/44.1".to_string(),
+            None,
+            None,
+            None,
+            f64::INFINITY,
+            Some(f64::INFINITY),
+        );
+        let inf = ctrl.snapshot();
+        assert_eq!(inf.duration_s, None);
+        assert!(inf.position_s.is_some_and(|p| p >= 0.0 && p.is_finite()));
+
+        ctrl.set_paused("Paused");
+        let paused = ctrl.snapshot();
+        assert_eq!(paused.position_s, None);
+        assert_eq!(paused.duration_s, None);
     }
 }
