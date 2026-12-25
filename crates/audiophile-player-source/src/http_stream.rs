@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -254,9 +254,139 @@ enum BodyFraming {
     UntilEof,
 }
 
+/// Policy controlling which resolved IP destinations an HTTP audio stream may connect to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamTargetPolicy {
+    /// Default (blocks blind SSRF from LAN UPnP control points): rejects loopback (`127.0.0.0/8`,
+    /// `::1`, `localhost`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`,
+    /// `fe80::/10`), multicast, broadcast, and IPv4-mapped/compatible equivalents.
+    #[default]
+    BlockLoopbackAndLinkLocal,
+    /// Permits loopback addresses (for localhost test harnesses or explicit opt-in callers).
+    /// Still rejects unspecified, link-local, multicast, and broadcast addresses.
+    AllowLoopback,
+}
+
+/// Return `true` if `ip` is disallowed as an HTTP audio stream destination under `policy`.
+pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_unspecified = oct[0] == 0;
+            let is_bad =
+                is_unspecified || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast();
+            is_bad || (v4.is_loopback() && policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_stream_ip(IpAddr::V4(v4), policy);
+            }
+            let segs = v6.segments();
+            // Also guard deprecated IPv4-compatible IPv6 addresses (`::127.0.0.1`, `::169.254.169.254`).
+            if segs[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_blocked_stream_ip(IpAddr::V4(v4), policy);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_bad = v6.is_unspecified() || is_link_local || v6.is_multicast();
+            is_bad || (v6.is_loopback() && policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+        }
+    }
+}
+
+/// Zero-I/O lexical check rejecting loopback, `localhost` / `*.localhost`, unspecified, link-local,
+/// multicast, and broadcast stream hosts (including IPv6 brackets and IPv4-mapped forms).
+pub fn validate_stream_host_lexical(host: &str) -> Result<(), String> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let no_dot = unbracketed.trim_end_matches('.');
+    if no_dot.is_empty() {
+        return Err("empty HTTP stream host".to_string());
+    }
+    let lower = no_dot.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(format!("disallowed loopback stream host '{host}'"));
+    }
+    if let Ok(ip) = no_dot.parse::<IpAddr>() {
+        if is_blocked_stream_ip(ip, StreamTargetPolicy::BlockLoopbackAndLinkLocal) {
+            return Err(format!("disallowed HTTP stream destination address '{ip}'"));
+        }
+    } else if let Some(v4) = parse_non_canonical_ipv4(no_dot) {
+        if is_blocked_stream_ip(
+            IpAddr::V4(v4),
+            StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+        ) {
+            return Err(format!("disallowed HTTP stream destination address '{v4}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Parse legacy `inet_aton`-style IPv4 literals (decimal integer `2130706433`, hex `0x7f000001`,
+/// octal `0177.0.0.1`, or 2/3-part shorthand `127.1`) so `SetAVTransportURI` blocks them lexically
+/// across all OS resolvers.
+fn parse_non_canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return None;
+            }
+            u64::from_str_radix(part, 8).ok()?
+        } else {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        vals[i] = v;
+    }
+    let n = parts.len();
+    for &v in &vals[..n - 1] {
+        if v > 255 {
+            return None;
+        }
+    }
+    let last = vals[n - 1];
+    let ip_u32 = match n {
+        1 => u32::try_from(last).ok()?,
+        2 if last <= 0x00ff_ffff => ((vals[0] as u32) << 24) | (last as u32),
+        3 if last <= 0xffff => ((vals[0] as u32) << 24) | ((vals[1] as u32) << 16) | (last as u32),
+        4 if last <= 0xff => {
+            ((vals[0] as u32) << 24)
+                | ((vals[1] as u32) << 16)
+                | ((vals[2] as u32) << 8)
+                | (last as u32)
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(ip_u32))
+}
+
 /// Streaming HTTP/1.1 response body reader implementing `std::io::Read`.
 pub struct HttpBodyReader {
     resolved_url: ParsedHttpUrl,
+    policy: StreamTargetPolicy,
     stream: TcpStream,
     buffered: VecDeque<u8>,
     framing: BodyFraming,
@@ -271,14 +401,37 @@ pub struct HttpBodyReader {
 
 impl HttpBodyReader {
     /// Open an HTTP/1.1 GET stream to `url`, following up to 5 redirects.
+    /// Blocks loopback, unspecified, link-local, multicast, and broadcast destinations by default.
     pub fn connect(url: &str, cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        Self::connect_with_range(url, None, cancel)
+        Self::connect_with_policy(
+            url,
+            None,
+            StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+            cancel,
+        )
     }
 
     /// Open an HTTP/1.1 GET stream to `url`, optionally requesting `Range: bytes=<start>-`.
+    /// Blocks loopback, unspecified, link-local, multicast, and broadcast destinations by default.
     pub fn connect_with_range(
         url: &str,
         start_byte: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::connect_with_policy(
+            url,
+            start_byte,
+            StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+            cancel,
+        )
+    }
+
+    /// Open an HTTP/1.1 GET stream with an explicit [`StreamTargetPolicy`], re-validating every
+    /// redirect hop and resolved IP address before connecting.
+    pub fn connect_with_policy(
+        url: &str,
+        start_byte: Option<u64>,
+        policy: StreamTargetPolicy,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let mut current = ParsedHttpUrl::parse(url)?;
@@ -286,13 +439,14 @@ impl HttpBodyReader {
             if cancel.load(Ordering::Acquire) {
                 return Err("HTTP stream cancelled".to_string());
             }
-            let stream = connect_with_timeout(&current.host, current.port, &cancel)?;
+            let stream = connect_with_timeout(&current.host, current.port, policy, &cancel)?;
             let mut reader =
                 send_get_and_read_headers(stream, &current, start_byte, Arc::clone(&cancel))?;
             match reader.status_code {
                 200 | 206 => {
                     return Ok(HttpBodyReader {
                         resolved_url: current,
+                        policy,
                         stream: reader.stream,
                         buffered: reader.leftover,
                         framing: reader.framing,
@@ -351,6 +505,7 @@ impl HttpBodyReader {
         let stream = match connect_with_timeout(
             &self.resolved_url.host,
             self.resolved_url.port,
+            self.policy,
             &self.cancel,
         ) {
             Ok(s) => s,
@@ -590,13 +745,31 @@ fn parse_content_range_start(val: &str) -> Option<u64> {
     start_str.trim().parse::<u64>().ok()
 }
 
-fn connect_with_timeout(host: &str, port: u16, cancel: &AtomicBool) -> Result<TcpStream, String> {
+fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    policy: StreamTargetPolicy,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, String> {
+    if policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal {
+        validate_stream_host_lexical(host)?;
+    }
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("failed resolving HTTP stream host '{host}:{port}': {e}"))?
         .collect();
     if addrs.is_empty() {
         return Err(format!("no addresses resolved for '{host}:{port}'"));
+    }
+    // Validate ALL resolved addresses before opening any socket (blocks DNS aliases,
+    // non-canonical IPv4 literals, dual-record bypasses, and redirect targets).
+    for addr in &addrs {
+        if is_blocked_stream_ip(addr.ip(), policy) {
+            return Err(format!(
+                "blocked HTTP stream destination '{host}:{port}' resolved to disallowed address '{}'",
+                addr.ip()
+            ));
+        }
     }
     let mut last_err = String::new();
     for addr in addrs {
@@ -1581,7 +1754,25 @@ impl HttpAudioSource {
         seek_offset_s: Option<f64>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let mut body = HttpBodyReader::connect(url, Arc::clone(&cancel))?;
+        Self::open_at_offset_with_policy(
+            url,
+            hints,
+            seek_offset_s,
+            StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+            cancel,
+        )
+    }
+
+    /// Open an `http://` audio stream with an explicit [`StreamTargetPolicy`] (used by localhost
+    /// integration tests; production callers use [`Self::open`] / [`Self::open_at_offset`]).
+    pub fn open_at_offset_with_policy(
+        url: &str,
+        hints: &HttpStreamHints,
+        seek_offset_s: Option<f64>,
+        policy: StreamTargetPolicy,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let mut body = HttpBodyReader::connect_with_policy(url, None, policy, Arc::clone(&cancel))?;
         let content_type = body.content_type().map(str::to_string);
         let content_length = body.content_length();
         let accept_ranges = body.accept_ranges();
@@ -1679,7 +1870,7 @@ impl HttpAudioSource {
                 let byte_offset = target_frames.saturating_mul(frame_bytes);
                 if byte_offset > 0 {
                     if let Ok(ranged_body) =
-                        HttpBodyReader::connect_with_range(url, Some(byte_offset), cancel)
+                        HttpBodyReader::connect_with_policy(url, Some(byte_offset), policy, cancel)
                     {
                         if ranged_body.is_partial_content() {
                             let rem_len = ranged_body.content_length();

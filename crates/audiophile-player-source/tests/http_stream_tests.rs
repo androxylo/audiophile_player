@@ -9,9 +9,25 @@ use std::thread;
 
 use audiophile_player_source::flac::AudioBlockSource;
 use audiophile_player_source::http_stream::{
-    HttpAudioSource, HttpStreamHints, ParsedHttpUrl, StreamContainerFormat, parse_lpcm_params,
+    HttpAudioSource, HttpBodyReader, HttpStreamHints, ParsedHttpUrl, StreamContainerFormat,
+    StreamTargetPolicy, is_blocked_stream_ip, parse_lpcm_params, validate_stream_host_lexical,
 };
 use flac_codec::encode::{FlacSampleWriter, Options};
+
+fn open_loopback(
+    url: &str,
+    hints: &HttpStreamHints,
+    seek_offset_s: Option<f64>,
+    cancel: Arc<AtomicBool>,
+) -> Result<HttpAudioSource, String> {
+    HttpAudioSource::open_at_offset_with_policy(
+        url,
+        hints,
+        seek_offset_s,
+        StreamTargetPolicy::AllowLoopback,
+        cancel,
+    )
+}
 
 fn encode_test_flac_bytes(rate_hz: u32, bits: u32, samples: &[i32]) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
@@ -194,7 +210,7 @@ fn streams_chunked_native_flac_bit_accurately() {
     let (url, srv) = spawn_single_http_server("audio/flac", flac_bytes, true);
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut src = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel).unwrap();
+    let mut src = open_loopback(&url, &HttpStreamHints::default(), None, cancel).unwrap();
     assert_eq!(src.container_format(), StreamContainerFormat::Flac);
     assert!(src.is_streaming());
     assert_eq!(src.spec().sample_rate_hz, 96_000);
@@ -248,7 +264,7 @@ fn streams_chained_ogg_flac_same_rate_and_rate_change_segments() {
 
     let (url, srv) = spawn_single_http_server("application/ogg", body, true);
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut src = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel).unwrap();
+    let mut src = open_loopback(&url, &HttpStreamHints::default(), None, cancel).unwrap();
     assert_eq!(src.container_format(), StreamContainerFormat::OggFlac);
     assert_eq!(src.spec().sample_rate_hz, 44_100);
 
@@ -290,7 +306,7 @@ fn streams_chunked_wav_with_streaming_sentinel_header_24bit() {
     let (url, srv) = spawn_single_http_server("audio/wav", wav, true);
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut src = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel).unwrap();
+    let mut src = open_loopback(&url, &HttpStreamHints::default(), None, cancel).unwrap();
     assert_eq!(src.container_format(), StreamContainerFormat::Wav);
     assert_eq!(src.spec().sample_rate_hz, 48_000);
     assert_eq!(src.spec().bits_per_sample, 24);
@@ -327,7 +343,7 @@ fn streams_raw_lpcm_l24_big_endian_from_content_type_params() {
     let (url, srv) = spawn_single_http_server("audio/L24;rate=88200;channels=2", raw, false);
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut src = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel).unwrap();
+    let mut src = open_loopback(&url, &HttpStreamHints::default(), None, cancel).unwrap();
     assert_eq!(src.container_format(), StreamContainerFormat::Lpcm24Be);
     assert_eq!(src.spec().sample_rate_hz, 88_200);
     assert_eq!(src.spec().bits_per_sample, 24);
@@ -368,7 +384,7 @@ fn cooperative_cancel_aborts_stalled_http_stream_promptly() {
     });
 
     let started = std::time::Instant::now();
-    let res = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel);
+    let res = open_loopback(&url, &HttpStreamHints::default(), None, cancel);
     assert!(res.is_err());
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
@@ -398,7 +414,7 @@ fn never_misinterprets_non_lpcm_stream_as_raw_pcm_when_didl_has_bits_per_sample(
         false,
     );
     let cancel = Arc::new(AtomicBool::new(false));
-    let err = match HttpAudioSource::open(&url, &hints, cancel) {
+    let err = match open_loopback(&url, &hints, None, cancel) {
         Ok(_) => panic!("HTML body with FLAC DIDL hints must be rejected, not played as LPCM"),
         Err(e) => e,
     };
@@ -427,7 +443,7 @@ fn skips_leading_id3v2_tag_before_native_flac_stream() {
 
     let (url, srv) = spawn_single_http_server("audio/flac", body, false);
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut src = HttpAudioSource::open(&url, &HttpStreamHints::default(), cancel).unwrap();
+    let mut src = open_loopback(&url, &HttpStreamHints::default(), None, cancel).unwrap();
     assert_eq!(src.container_format(), StreamContainerFormat::Flac);
     let mut total = 0usize;
     while let Some(b) = src.read_next_block(256).unwrap() {
@@ -464,9 +480,10 @@ fn detects_content_length_truncation_and_resumes_when_accept_ranges_supported() 
         s.write_all(&wav_a[..half]).unwrap();
     });
 
-    let mut src_a = HttpAudioSource::open(
+    let mut src_a = open_loopback(
         &format!("http://{addr_a}/trunc.wav"),
         &HttpStreamHints::default(),
+        None,
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
@@ -528,9 +545,10 @@ fn detects_content_length_truncation_and_resumes_when_accept_ranges_supported() 
         }
     });
 
-    let mut src_b = HttpAudioSource::open(
+    let mut src_b = open_loopback(
         &format!("http://{addr_b}/resume.wav"),
         &HttpStreamHints::default(),
+        None,
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
@@ -553,7 +571,7 @@ fn open_at_offset_seeks_accurately_into_flac_stream() {
     let (url, srv) = spawn_single_http_server("audio/flac", flac, false);
 
     // Seek to 0.05 s = 2205 frames into 4410-frame (0.10 s) track -> exactly 2205 frames remain.
-    let mut src = HttpAudioSource::open_at_offset(
+    let mut src = open_loopback(
         &url,
         &HttpStreamHints::default(),
         Some(0.05),
@@ -668,9 +686,10 @@ fn review6_http_stream_resumes_after_connection_reset_and_validates_content_rang
         }
     });
 
-    let mut src = HttpAudioSource::open(
+    let mut src = open_loopback(
         &format!("http://{addr}/rst.wav"),
         &HttpStreamHints::default(),
+        None,
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
@@ -717,9 +736,10 @@ fn review6_http_stream_resumes_after_connection_reset_and_validates_content_rang
         }
     });
 
-    let mut src_b = HttpAudioSource::open(
+    let mut src_b = open_loopback(
         &format!("http://{addr_b}/bad_range.wav"),
         &HttpStreamHints::default(),
+        None,
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
@@ -739,4 +759,134 @@ fn review6_http_stream_resumes_after_connection_reset_and_validates_content_rang
         "mismatched Content-Range start byte on 206 resume must fail instead of splicing bad bytes"
     );
     srv_b.join().unwrap();
+}
+
+#[test]
+fn blocks_loopback_link_local_and_redirect_ssrf_by_default() {
+    use std::net::IpAddr;
+
+    // 1. Default policy rejects loopback, unspecified, link-local, multicast, broadcast,
+    //    and IPv4-mapped / IPv4-compatible equivalents, while allowing LAN and public IPs.
+    for blocked in [
+        "127.0.0.1",
+        "127.255.255.254",
+        "0.0.0.0",
+        "0.1.2.3",
+        "169.254.169.254",
+        "169.254.0.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+        "::127.0.0.1",
+        "::169.254.169.254",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(
+            is_blocked_stream_ip(ip, StreamTargetPolicy::BlockLoopbackAndLinkLocal),
+            "{blocked} must be blocked under default policy"
+        );
+    }
+    for allowed in [
+        "192.168.1.10",
+        "10.0.0.5",
+        "172.16.0.5",
+        "fd00::1",
+        "93.184.216.34",
+    ] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(
+            !is_blocked_stream_ip(ip, StreamTargetPolicy::BlockLoopbackAndLinkLocal),
+            "{allowed} must be allowed under default policy"
+        );
+    }
+    assert!(!is_blocked_stream_ip(
+        "127.0.0.1".parse().unwrap(),
+        StreamTargetPolicy::AllowLoopback
+    ));
+    assert!(is_blocked_stream_ip(
+        "169.254.169.254".parse().unwrap(),
+        StreamTargetPolicy::AllowLoopback
+    ));
+
+    // 2. Lexical host check rejects localhost variants, trailing dots, blocked IP literals,
+    //    and non-canonical inet_aton IPv4 forms.
+    for host in [
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "0.0.0.0",
+        "0",
+        "169.254.169.254",
+        "0xa9fea9fe",
+        "[fe80::1]",
+    ] {
+        assert!(
+            validate_stream_host_lexical(host).is_err(),
+            "host '{host}' must be rejected lexically"
+        );
+    }
+    assert!(validate_stream_host_lexical("192.168.1.10").is_ok());
+    assert!(validate_stream_host_lexical("media.local").is_ok());
+
+    // 3. Default HttpBodyReader::connect refuses loopback and non-canonical IPv4 aliases
+    //    before opening a TCP connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    for bad_url in [
+        format!("http://{addr}/secret"),
+        format!("http://localhost:{}/secret", addr.port()),
+        format!("http://2130706433:{}/secret", addr.port()),
+        format!("http://169.254.169.254/latest/meta-data/"),
+    ] {
+        let err = HttpBodyReader::connect(&bad_url, Arc::new(AtomicBool::new(false)))
+            .err()
+            .unwrap_or_else(|| panic!("expected SSRF block for {bad_url}"));
+        assert!(
+            err.contains("disallowed") || err.contains("blocked"),
+            "unexpected error for {bad_url}: {err}"
+        );
+    }
+    assert!(
+        listener.accept().is_err(),
+        "blocked SSRF request must NEVER initiate a TCP connection to loopback listener"
+    );
+
+    // 4. Redirect to link-local metadata IP is blocked even under AllowLoopback.
+    listener.set_nonblocking(false).unwrap();
+    let redir_srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req = [0u8; 512];
+        let _ = s.read(&mut req);
+        let _ = s.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let redir_err = HttpBodyReader::connect_with_policy(
+        &format!("http://{addr}/redirect"),
+        None,
+        StreamTargetPolicy::AllowLoopback,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .err()
+    .expect("redirect to link-local must be blocked");
+    assert!(
+        redir_err.contains("disallowed") || redir_err.contains("blocked"),
+        "unexpected redirect error: {redir_err}"
+    );
+    redir_srv.join().unwrap();
 }

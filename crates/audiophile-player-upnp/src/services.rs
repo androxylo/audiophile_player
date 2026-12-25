@@ -137,8 +137,22 @@ pub fn handle_av_transport(
             let uri = extract_xml_element_text(body_xml, "CurrentURI").unwrap_or_default();
             let meta = extract_xml_element_text(body_xml, "CurrentURIMetaData").unwrap_or_default();
             if !uri.trim().is_empty() {
-                if let Err(_reason) = ParsedHttpUrl::parse(&uri) {
-                    return SoapResponse::fault(714, "Illegal MIME-type or unsupported URI scheme");
+                let parsed = match ParsedHttpUrl::parse(&uri) {
+                    Ok(p) => p,
+                    Err(_reason) => {
+                        return SoapResponse::fault(
+                            714,
+                            "Illegal MIME-type or unsupported URI scheme",
+                        );
+                    }
+                };
+                if audiophile_player_source::http_stream::validate_stream_host_lexical(&parsed.host)
+                    .is_err()
+                {
+                    return SoapResponse::fault(
+                        714,
+                        "Illegal MIME-type or disallowed stream destination",
+                    );
                 }
             }
             state.set_av_transport_uri(uri, meta);
@@ -148,8 +162,22 @@ pub fn handle_av_transport(
             let uri = extract_xml_element_text(body_xml, "NextURI").unwrap_or_default();
             let meta = extract_xml_element_text(body_xml, "NextURIMetaData").unwrap_or_default();
             if !uri.trim().is_empty() {
-                if let Err(_reason) = ParsedHttpUrl::parse(&uri) {
-                    return SoapResponse::fault(714, "Illegal MIME-type or unsupported URI scheme");
+                let parsed = match ParsedHttpUrl::parse(&uri) {
+                    Ok(p) => p,
+                    Err(_reason) => {
+                        return SoapResponse::fault(
+                            714,
+                            "Illegal MIME-type or unsupported URI scheme",
+                        );
+                    }
+                };
+                if audiophile_player_source::http_stream::validate_stream_host_lexical(&parsed.host)
+                    .is_err()
+                {
+                    return SoapResponse::fault(
+                        714,
+                        "Illegal MIME-type or disallowed stream destination",
+                    );
                 }
             }
             state.set_next_av_transport_uri(uri, meta);
@@ -269,11 +297,10 @@ pub fn handle_av_transport(
         ),
         "GetCurrentTransportActions" => {
             let snap = state.snapshot();
-            let actions = if snap.current.is_some() {
-                "Play,Stop,Pause,Seek"
-            } else {
-                "Stop"
-            };
+            let actions = crate::state::current_transport_actions(
+                snap.current.is_some(),
+                snap.next.is_some(),
+            );
             SoapResponse::ok(
                 AVTRANSPORT_SERVICE_TYPE,
                 "GetCurrentTransportActions",

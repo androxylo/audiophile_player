@@ -35,6 +35,18 @@ impl TransportState {
     }
 }
 
+/// Compute UPnP `AVTransport:1` `CurrentTransportActions` consistently for both SOAP queries
+/// (`GetCurrentTransportActions`) and GENA `LastChange` events. Advertises `Next` whenever a
+/// `NextURI` is queued via `SetNextAVTransportURI`.
+pub fn current_transport_actions(has_current: bool, has_next: bool) -> &'static str {
+    match (has_current, has_next) {
+        (true, true) => "Play,Stop,Pause,Seek,Next",
+        (true, false) => "Play,Stop,Pause,Seek",
+        (false, true) => "Stop,Next",
+        (false, false) => "Stop",
+    }
+}
+
 /// Complete description of a UPnP track queued via `SetAVTransportURI` or `SetNextAVTransportURI`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpnpTrackDescriptor {
@@ -884,11 +896,7 @@ impl UpnpRendererState {
             .map(format_upnp_duration)
             .unwrap_or_else(|| "00:00:00".to_string());
         let nr_tracks = if snap.current.is_some() { 1 } else { 0 };
-        let actions = if snap.current.is_some() {
-            "Play,Stop,Pause,Seek"
-        } else {
-            "Stop"
-        };
+        let actions = current_transport_actions(snap.current.is_some(), snap.next.is_some());
 
         let inner_event = format!(
             "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\">\

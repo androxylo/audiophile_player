@@ -195,7 +195,7 @@ fn serves_description_scpds_and_simulated_foobar2000_soap_session() {
         "urn:schemas-upnp-org:service:AVTransport:1",
         "SetAVTransportURI",
         "<InstanceID>0</InstanceID>\
-         <CurrentURI>http://127.0.0.1:56923/track1.wav</CurrentURI>\
+         <CurrentURI>http://192.168.1.10:56923/track1.wav</CurrentURI>\
          <CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Track One&lt;/dc:title&gt;&lt;res duration=&quot;0:03:20&quot;&gt;&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>",
     );
     assert!(set_uri.starts_with("HTTP/1.1 200 OK"));
@@ -214,7 +214,7 @@ fn serves_description_scpds_and_simulated_foobar2000_soap_session() {
     assert!(play.starts_with("HTTP/1.1 200 OK"));
     match shared.take_pending_command() {
         Some(ControlCommand::PlayUpnp(req)) => {
-            assert_eq!(req.uri, "http://127.0.0.1:56923/track1.wav");
+            assert_eq!(req.uri, "http://192.168.1.10:56923/track1.wav");
             assert_eq!(req.display_name, "Track One");
             assert_eq!(req.duration_s, Some(200.0));
         }
@@ -223,7 +223,7 @@ fn serves_description_scpds_and_simulated_foobar2000_soap_session() {
 
     // Engine marks Playing -> GetTransportInfo & GetPositionInfo reflect PLAYING & TrackDuration.
     srv.state()
-        .engine_mark_playing("http://127.0.0.1:56923/track1.wav", Some(200.0));
+        .engine_mark_playing("http://192.168.1.10:56923/track1.wav", Some(200.0));
     let tinfo = soap_post(
         port,
         "/upnp/control/AVTransport",
@@ -236,19 +236,54 @@ fn serves_description_scpds_and_simulated_foobar2000_soap_session() {
         Some("PLAYING")
     );
 
+    // Without NextURI queued, CurrentTransportActions excludes Next.
+    let actions_no_next = soap_post(
+        port,
+        "/upnp/control/AVTransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "GetCurrentTransportActions",
+        "<InstanceID>0</InstanceID>",
+    );
+    assert_eq!(
+        extract_xml_element_text(&actions_no_next, "Actions").as_deref(),
+        Some("Play,Stop,Pause,Seek")
+    );
+    assert!(
+        srv.state()
+            .render_avt_event_xml()
+            .contains("CurrentTransportActions val=&quot;Play,Stop,Pause,Seek&quot;")
+    );
+
     let set_next = soap_post(
         port,
         "/upnp/control/AVTransport",
         "urn:schemas-upnp-org:service:AVTransport:1",
         "SetNextAVTransportURI",
-        "<InstanceID>0</InstanceID><NextURI>http://127.0.0.1:56923/track2.flac</NextURI><NextURIMetaData></NextURIMetaData>",
+        "<InstanceID>0</InstanceID><NextURI>http://192.168.1.10:56923/track2.flac</NextURI><NextURIMetaData></NextURIMetaData>",
     );
     assert!(set_next.starts_with("HTTP/1.1 200 OK"));
+    // Once NextURI is queued, BOTH GetCurrentTransportActions and GENA LastChange advertise Next.
+    let actions_with_next = soap_post(
+        port,
+        "/upnp/control/AVTransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "GetCurrentTransportActions",
+        "<InstanceID>0</InstanceID>",
+    );
+    assert_eq!(
+        extract_xml_element_text(&actions_with_next, "Actions").as_deref(),
+        Some("Play,Stop,Pause,Seek,Next")
+    );
+    assert!(
+        srv.state()
+            .render_avt_event_xml()
+            .contains("CurrentTransportActions val=&quot;Play,Stop,Pause,Seek,Next&quot;")
+    );
     let promoted = srv
         .state()
         .engine_take_next_for_gapless()
         .expect("next URI queued for gapless");
-    assert_eq!(promoted.uri, "http://127.0.0.1:56923/track2.flac");
+    assert_eq!(promoted.uri, "http://192.168.1.10:56923/track2.flac");
 
     let stop = soap_post(
         port,
@@ -370,7 +405,7 @@ fn seek_and_pause_resume_preserve_position_and_per_peer_cap_prevents_starvation(
         "urn:schemas-upnp-org:service:AVTransport:1",
         "SetAVTransportURI",
         "<InstanceID>0</InstanceID>\
-         <CurrentURI>http://127.0.0.1:50000/song.flac</CurrentURI>\
+         <CurrentURI>http://192.168.1.10:50000/song.flac</CurrentURI>\
          <CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;res duration=&quot;0:03:00&quot;&gt;&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>",
     );
     let _ = soap_post(
@@ -382,7 +417,7 @@ fn seek_and_pause_resume_preserve_position_and_per_peer_cap_prevents_starvation(
     );
     let _ = shared.take_pending_command();
     srv.state()
-        .engine_mark_playing("http://127.0.0.1:50000/song.flac", Some(180.0));
+        .engine_mark_playing("http://192.168.1.10:50000/song.flac", Some(180.0));
 
     // Review #5 Finding #8: Seek(REL_TIME, 00:01:30) succeeds and dispatches PlayUpnp at 90.0 s!
     let seek_ok = soap_post(
@@ -403,7 +438,7 @@ fn seek_and_pause_resume_preserve_position_and_per_peer_cap_prevents_starvation(
         other => panic!("expected PlayUpnp(seek_offset_s=90.0), got {other:?}"),
     }
     srv.state()
-        .engine_mark_playing("http://127.0.0.1:50000/song.flac", Some(180.0));
+        .engine_mark_playing("http://192.168.1.10:50000/song.flac", Some(180.0));
 
     // Review #5 Finding #7: Pause then Play resumes from >= 90 s (never resets to 0)!
     let _ = soap_post(
@@ -762,5 +797,75 @@ fn stale_engine_callbacks_never_clobber_newer_upnp_transport_generation() {
         "stale TrackStart after Stop must not resurrect PLAYING"
     );
 
+    srv.shutdown();
+}
+
+#[test]
+fn set_av_transport_uri_and_next_reject_loopback_and_link_local_ssrf() {
+    let shared = SharedControl::new(std::env::temp_dir(), "SSRF Test DAC");
+    let mut srv = UpnpRendererServer::start(
+        shared.clone(),
+        UpnpRendererConfig {
+            friendly_name: "SSRF Test".to_string(),
+            port: None,
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            enable_ssdp: false,
+        },
+    )
+    .unwrap();
+    let port = srv.port();
+
+    for bad in [
+        "http://127.0.0.1:8085/api/v1/status",
+        "http://127.1:8085/api/v1/status",
+        "http://2130706433:8085/api/v1/status",
+        "http://0x7f000001:8085/api/v1/status",
+        "http://localhost:8085/api/v1/pause",
+        "http://sub.localhost.:8085/track.flac",
+        "http://[::1]:8085/track.flac",
+        "http://[::ffff:127.0.0.1]:8085/track.flac",
+        "http://0.0.0.0:8085/track.flac",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]/track.flac",
+    ] {
+        let cur_resp = soap_post(
+            port,
+            "/upnp/control/AVTransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetAVTransportURI",
+            &format!(
+                "<InstanceID>0</InstanceID><CurrentURI>{bad}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
+            ),
+        );
+        assert!(
+            cur_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "SetAVTransportURI must reject {bad}, got: {cur_resp}"
+        );
+        assert_eq!(
+            extract_xml_element_text(&cur_resp, "errorCode").as_deref(),
+            Some("714")
+        );
+
+        let next_resp = soap_post(
+            port,
+            "/upnp/control/AVTransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetNextAVTransportURI",
+            &format!(
+                "<InstanceID>0</InstanceID><NextURI>{bad}</NextURI><NextURIMetaData></NextURIMetaData>"
+            ),
+        );
+        assert!(
+            next_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "SetNextAVTransportURI must reject {bad}, got: {next_resp}"
+        );
+        assert_eq!(
+            extract_xml_element_text(&next_resp, "errorCode").as_deref(),
+            Some("714")
+        );
+    }
+
+    assert!(srv.state().snapshot().current.is_none());
+    assert!(srv.state().snapshot().next.is_none());
     srv.shutdown();
 }
