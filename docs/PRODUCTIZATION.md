@@ -9,7 +9,7 @@ code (file references are relative to `crates/`) or marked *open*. Decisions bel
 |---|---|
 | Distribution | All 11 crates on crates.io (`cargo install audiophile-player --locked` works from crates.io alone). GitHub Releases ship the Windows Inno Setup installer (`audiophile-player-setup-v0.6.0-win-x64.exe`), portable zip, and `bootstrap.ps1` (all no-Setup paths remain supported permanently). |
 | Runtime | Windows 10/11 x64 only (includes native `--tray` mode). The binary *compiles* on macOS/Linux and `help --json` works there, but `doctor` reports the OS as unsupported. |
-| Control | Programmatic interfaces: stdio MCP (`audiophile-player mcp`, 23 tools) and the authenticated localhost HTTP API (`/api/v1`). Built-in single-page Web UI (Step 1) served on loopback via `audiophile-player open`. UPnP AV renderer on the LAN (SSRF-filtered; advertises `Next`). |
+| Control | Programmatic interfaces: stdio MCP (`audiophile-player mcp`, 25 tools) and the authenticated localhost HTTP API (`/api/v1`, OpenAPI 3.1 at `docs/openapi.json` and `GET /api/v1/openapi.json`). Built-in single-page Web UI (Step 2) served on loopback via `audiophile-player open`. UPnP AV renderer on the LAN (SSRF-filtered; advertises `Next`). |
 | Sibling tools | `roomfir` (room-correction and crossover filters, feeds `[convolution]`), `mqa-detector` (read-only FLAC library audit, independent). Both on crates.io. |
 
 ## 2. HTTP interface review
@@ -57,7 +57,7 @@ design) and GENA eventing.
 | 2 | `SetAVTransportURI` and stream redirects have no destination filter. Any LAN host can make the player GET any `http://` URL, including loopback, which is a blind SSRF (`audiophile-player-source/src/http_stream.rs`). Block loopback and link-local by default. | S | Done in v0.6.0 |
 | 3 | There are two status shapes (`/api/status` and `ap.status/1`) and neither has position or duration. Keep one schema. | S | Done on `main` (post-v0.6.0) — single `ap.status/1` schema with `position_s` and `duration_s` |
 | 4 | Errors are bare strings. Use `{ok, error:{code, message}}`, and give every response an `ap.*/1` schema tag. | S | Done in v0.6.0 |
-| 5 | Names drift: `play_file` in MCP, `play-file` in HTTP. Publish OpenAPI for `/api/v1` and give MCP, HTTP and CLI one vocabulary. | S | Open |
+| 5 | Names drift: `play_file` in MCP, `play-file` in HTTP. Publish OpenAPI for `/api/v1` and give MCP, HTTP and CLI one vocabulary. | S | Done on `main` (post-v0.6.0) — OpenAPI 3.1 spec (`docs/openapi.json`, `GET /api/v1/openapi.json`), cross-surface naming table (`x-ap-mcp-tool` / `x-ap-cli`), and `previous`/`seek` added to MCP |
 
 **P1**
 

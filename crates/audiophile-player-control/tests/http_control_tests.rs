@@ -1718,3 +1718,101 @@ fn previous_and_seek_endpoints_validate_auth_csrf_bounds_and_playing_state() {
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
+    let dir = make_temp_music_dir("openapi_spec");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+
+    // 1. Endpoint stays behind authentication like every other /api/v1/* route.
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!("GET /api/v1/openapi.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
+
+    // 2. Authenticated GET returns valid OpenAPI 3.1 JSON matching docs/openapi.json.
+    let resp = bearer_req(addr, "GET", "/api/v1/openapi.json", TEST_TOKEN, "");
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    let body = resp.split_once("\r\n\r\n").unwrap().1;
+    let spec = JsonValue::parse(body).expect("openapi.json must be valid JSON");
+    assert_eq!(spec.get("openapi").and_then(JsonValue::as_str), Some("3.1.0"));
+
+    let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("openapi.json");
+    let docs_raw = fs::read_to_string(&docs_path).expect("docs/openapi.json must exist");
+    let normalize = |s: &str| s.replace("\r\n", "\n");
+    assert_eq!(
+        normalize(body),
+        normalize(&docs_raw),
+        "crates/audiophile-player-control/assets/openapi.json and docs/openapi.json drifted out of sync"
+    );
+
+    // 3. Every /api/v1 route handled by server.rs is documented in openapi.json paths.
+    let paths = spec.get("paths").expect("openapi.json missing paths object");
+    for (route, method) in [
+        ("/api/v1/status", "get"),
+        ("/api/v1/events", "get"),
+        ("/api/v1/browse", "get"),
+        ("/api/v1/openapi.json", "get"),
+        ("/api/v1/play", "post"),
+        ("/api/v1/play-file", "post"),
+        ("/api/v1/pause", "post"),
+        ("/api/v1/resume", "post"),
+        ("/api/v1/next", "post"),
+        ("/api/v1/previous", "post"),
+        ("/api/v1/seek", "post"),
+        ("/api/v1/login-nonce", "post"),
+        ("/api/v1/shutdown", "post"),
+    ] {
+        let item = paths
+            .get(route)
+            .unwrap_or_else(|| panic!("openapi.json missing path {route}"));
+        let op = item
+            .get(method)
+            .unwrap_or_else(|| panic!("openapi.json missing {method} on {route}"));
+        assert!(
+            op.get("operationId").and_then(JsonValue::as_str).is_some(),
+            "{method} {route} missing operationId"
+        );
+        assert!(
+            op.get("responses").is_some(),
+            "{method} {route} missing responses"
+        );
+    }
+
+    // Also guard against newly added route arms in handle_api_v1() missing from openapi.json.
+    let server_rs = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"))
+        .expect("read server.rs");
+    for line in server_rs.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("(\"GET\",") || trimmed.starts_with("(\"POST\","))
+            && trimmed.contains("\"/api/v1/")
+        {
+            let mut rest = trimmed;
+            while let Some(idx) = rest.find("\"/api/v1/") {
+                let after = &rest[idx + 1..];
+                let end = after.find('"').unwrap();
+                let route = &after[..end];
+                assert!(
+                    paths.get(route).is_some(),
+                    "route '{route}' in server.rs is missing from openapi.json"
+                );
+                rest = &after[end + 1..];
+            }
+        }
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

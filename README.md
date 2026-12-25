@@ -21,7 +21,7 @@ It has no GUI and no volume knob, no EQ beyond your REW filter, and the Windows 
 - Ultimate Mode: per-track filter selection with a 30 s look-ahead and exact known-peak headroom (gated 8x true-peak scan).
 - Zero-mixer output: event-driven WASAPI Exclusive, push fallback, or direct WDM-KS WaveRT.
 - Built-in pure-Rust UPnP AV renderer with gapless playback and GENA events.
-- Stdio MCP server (23 tools) that never opens the DAC itself, with a safety allowlist and an audit log.
+- Stdio MCP server (25 tools) that never opens the DAC itself, with a safety allowlist and an audit log.
 - Machine-introspectable CLI (`help --json`, `doctor --json`) with stable exit codes.
 - Opt-in Tidal Desktop Exclusive capture through a Rust ACX virtual driver.
 - Independent loopback null-test verification suite (`audiophile-player-verify`).

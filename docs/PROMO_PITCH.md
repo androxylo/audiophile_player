@@ -35,7 +35,7 @@ FLAC / UPnP / Tidal Exclusive (44.1–384 kHz)
 - **Filters and shapers:** Gaussian, steep sinc, apodizing, extended-sharp and minimum/intermediate-phase filters up to 4M taps, designed in double-double precision. Four clean-room noise shapers (`ns-gentle-2`, `ns-sharp-5`, `ns-wide-9`, `ns-smooth-15`) plus plain TPDF.
 - **Ultimate Mode (`--ultimate`):** a 30-second look-ahead analyses each recording (fake hi-res, pre-ringing, clipped or loud masters), picks a filter and applies exact post-chain headroom. An offline read-only `scan` and your own per-album/per-track choices (`my-filters.yaml`) are supported.
 - **Sources:** local FLAC (gapless), a built-in UPnP AV renderer (works with foobar2000, BubbleUPnP, etc.), and opt-in zero-mixer **Tidal Desktop Exclusive** capture through a Rust ACX virtual driver (Windows 11 22H2+, Secure Boot off / Test Mode on).
-- **Control:** a minimal localhost web page, a stable machine-readable CLI (`help --json`, `doctor --json`), and a stdio MCP server (23 tools) so a free AI assistant can set it up or control playback.
+- **Control:** a minimal localhost web page, a stable machine-readable CLI (`help --json`, `doctor --json`), and a stdio MCP server (25 tools) so a free AI assistant can set it up or control playback.
 - **Verification:** the separate `audiophile-player-verify` crate runs loopback null tests against the pipeline.
 
 ### Honest Limits

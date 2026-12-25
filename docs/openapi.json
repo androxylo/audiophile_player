@@ -1,0 +1,593 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Audiophile Player Local Control API",
+    "version": "0.6.0",
+    "summary": "Loopback-only HTTP/1.1 JSON control API for Audiophile Player.",
+    "description": "Localhost-only control API served on 127.0.0.1:<port> (default search range 8085-8199). Cross-surface naming rules: HTTP paths use kebab-case (for example /api/v1/play-file and /api/v1/login-nonce); operationId values, response action fields, and MCP tool names use snake_case (for example play_file, previous, seek, player_stop); CLI subcommands and flags use kebab-case (for example audiophile-player stop --when after-track). The /api/v1/shutdown 'when' field accepts both 'after-track' and 'after_track'. All /api/v1/* routes require either Authorization: Bearer <token> (from %LOCALAPPDATA%\\audiophile-player\\run.json) or an ephemeral HttpOnly SameSite=Strict ap_session cookie issued by GET /login?nonce=<hex>. Cookie-authenticated POST requests must also supply matching same-origin Origin and Sec-Fetch-Site headers.",
+    "license": {
+      "name": "GPL-3.0-or-later",
+      "url": "https://www.gnu.org/licenses/gpl-3.0.html"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "description": "Loopback-only control server",
+      "variables": {
+        "port": {
+          "default": "8085",
+          "description": "Configured --port / player.port, or first free port in 8085-8199."
+        }
+      }
+    }
+  ],
+  "security": [
+    { "bearerAuth": [] },
+    { "sessionCookie": [] }
+  ],
+  "paths": {
+    "/api/v1/status": {
+      "get": {
+        "operationId": "player_status",
+        "x-ap-mcp-tool": "player_status",
+        "x-ap-cli": "audiophile-player status --json",
+        "summary": "Get live playback, DAC, and runtime status",
+        "responses": {
+          "200": {
+            "description": "Current status snapshot (ap.status/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/StatusResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "stream_events",
+        "summary": "Stream live ap.status/1 snapshots via Server-Sent Events (SSE)",
+        "description": "Emits event 'status' containing compact ap.status/1 JSON on connect, on every state revision change, and within 1 s while playing when the live DAC peak changes. Sends ': keepalive' comments every 15 s when idle. Capped at 6 concurrent streams.",
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream.",
+            "content": {
+              "text/event-stream": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/Busy" }
+        }
+      }
+    },
+    "/api/v1/browse": {
+      "get": {
+        "operationId": "browse",
+        "summary": "Browse subfolders and playable FLAC files within the configured music root",
+        "parameters": [
+          {
+            "name": "dir",
+            "in": "query",
+            "required": false,
+            "description": "Opaque directory token returned by a previous browse call. Omit to browse the active folder.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Folder listing (ap.browse/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BrowseResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "get_openapi",
+        "summary": "Retrieve this OpenAPI 3.1 specification",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON document.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/play": {
+      "post": {
+        "operationId": "play",
+        "x-ap-mcp-tool": "play",
+        "summary": "Start playing a folder under the configured music root",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PlayRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Play command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
+    "/api/v1/play-file": {
+      "post": {
+        "operationId": "play_file",
+        "x-ap-mcp-tool": "play_file",
+        "summary": "Play a single FLAC file inside the configured music root",
+        "description": "Route uses kebab-case (/api/v1/play-file) while operationId, response action ('play_file'), and MCP tool ('play_file') use snake_case.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PlayFileRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Play file command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
+    "/api/v1/pause": {
+      "post": {
+        "operationId": "pause",
+        "x-ap-mcp-tool": "pause",
+        "summary": "Pause playback immediately and release the exclusive DAC handle",
+        "responses": {
+          "200": {
+            "description": "Pause command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/resume": {
+      "post": {
+        "operationId": "resume",
+        "x-ap-mcp-tool": "resume",
+        "summary": "Resume playback after Pause or end of queue",
+        "responses": {
+          "200": {
+            "description": "Resume command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/next": {
+      "post": {
+        "operationId": "next",
+        "x-ap-mcp-tool": "next",
+        "summary": "Skip cleanly to the next track",
+        "responses": {
+          "200": {
+            "description": "Next command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/previous": {
+      "post": {
+        "operationId": "previous",
+        "x-ap-mcp-tool": "previous",
+        "summary": "Return to the previous track in history, or restart the current track when history is empty",
+        "responses": {
+          "200": {
+            "description": "Previous command accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/seek": {
+      "post": {
+        "operationId": "seek",
+        "x-ap-mcp-tool": "seek",
+        "summary": "Seek playback within the currently playing track",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SeekRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Seek command accepted (ap.action/1), clamped to track duration when known.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "Cannot seek while paused (code: not_playing).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/login-nonce": {
+      "post": {
+        "operationId": "create_login_nonce",
+        "x-ap-cli": "audiophile-player open",
+        "security": [{ "bearerAuth": [] }],
+        "summary": "Mint a single-use browser login URL (Bearer auth required)",
+        "responses": {
+          "200": {
+            "description": "One-time launch URL with 60 s TTL (ap.login_nonce/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/LoginNonceResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/shutdown": {
+      "post": {
+        "operationId": "shutdown",
+        "x-ap-mcp-tool": "player_stop",
+        "x-ap-cli": "audiophile-player stop --when after-track",
+        "security": [{ "bearerAuth": [] }],
+        "summary": "Gracefully shut down the running player (Bearer auth required)",
+        "parameters": [
+          {
+            "name": "when",
+            "in": "query",
+            "required": false,
+            "description": "Shutdown timing; accepts 'now', 'after_track', or CLI spelling 'after-track'.",
+            "schema": {
+              "type": "string",
+              "enum": ["now", "after_track", "after-track"]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ShutdownRequest" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Shutdown accepted (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Random 256-bit token stored in %LOCALAPPDATA%\\audiophile-player\\run.json."
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "ap_session",
+        "description": "Ephemeral HttpOnly SameSite=Strict cookie issued by GET /login?nonce=<hex>. POST requests require matching same-origin Origin and Sec-Fetch-Site headers."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Malformed request or invalid parameter (code: bad_request).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid Bearer token / session cookie (code: unauthorized).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Forbidden": {
+        "description": "Host/Origin/CSRF check failed, Bearer-only route called with cookie, or path rejected (code: forbidden | path_rejected).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Busy": {
+        "description": "Server concurrency limit reached (code: busy).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "StorageBusy": {
+        "description": "Storage timed out during bounded validation or folder listing (code: busy).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected server error (code: internal_error).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["ok", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "StatusResponse": {
+        "type": "object",
+        "required": [
+          "schema",
+          "running",
+          "pid",
+          "version",
+          "started_unix_s",
+          "is_playing",
+          "dac_claimed",
+          "mode",
+          "dac",
+          "output_backend",
+          "active_folder",
+          "current_track",
+          "current_format",
+          "current_decision",
+          "current_peak",
+          "peak_source",
+          "position_s",
+          "duration_s",
+          "restart_pending",
+          "effective_options",
+          "last_playback_stats",
+          "recent_actions"
+        ],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.status/1" },
+          "running": { "type": "boolean" },
+          "pid": { "type": "integer", "minimum": 0 },
+          "version": { "type": "string" },
+          "started_unix_s": { "type": "integer", "minimum": 0 },
+          "is_playing": { "type": "boolean" },
+          "dac_claimed": { "type": "boolean" },
+          "mode": { "type": "string" },
+          "dac": { "type": "string" },
+          "output_backend": { "type": "string" },
+          "active_folder": { "type": "string" },
+          "current_track": { "type": ["string", "null"] },
+          "current_format": { "type": ["string", "null"] },
+          "current_decision": { "type": ["string", "null"] },
+          "current_peak": { "type": ["string", "null"] },
+          "peak_source": { "type": ["string", "null"] },
+          "position_s": { "type": ["number", "null"], "minimum": 0 },
+          "duration_s": { "type": ["number", "null"], "minimum": 0 },
+          "restart_pending": { "type": "boolean" },
+          "effective_options": { "type": "object" },
+          "last_playback_stats": { "type": ["object", "null"] },
+          "recent_actions": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "BrowseDir": {
+        "type": "object",
+        "required": ["token", "display"],
+        "properties": {
+          "token": { "type": "string" },
+          "display": { "type": "string" }
+        }
+      },
+      "BrowseEntry": {
+        "type": "object",
+        "required": ["token", "name"],
+        "properties": {
+          "token": { "type": "string" },
+          "name": { "type": "string" }
+        }
+      },
+      "BrowseResponse": {
+        "type": "object",
+        "required": ["schema", "dir", "parent", "breadcrumbs", "subdirs", "files", "error"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.browse/1" },
+          "dir": { "$ref": "#/components/schemas/BrowseDir" },
+          "parent": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/BrowseEntry" },
+              { "type": "null" }
+            ]
+          },
+          "breadcrumbs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BrowseEntry" }
+          },
+          "subdirs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BrowseEntry" }
+          },
+          "files": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BrowseEntry" }
+          },
+          "error": { "type": ["string", "null"] }
+        }
+      },
+      "ActionResponse": {
+        "type": "object",
+        "required": ["schema", "ok"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.action/1" },
+          "ok": { "type": "boolean", "const": true },
+          "action": {
+            "type": "string",
+            "enum": ["play", "play_file", "pause", "resume", "next", "previous", "seek"]
+          },
+          "order": {
+            "type": "string",
+            "enum": ["random", "sequential"]
+          },
+          "folder": { "type": "string" },
+          "path": { "type": "string" },
+          "position_s": { "type": "number", "minimum": 0 },
+          "accepted": { "type": "boolean" },
+          "when": { "type": "string", "enum": ["now", "after_track"] },
+          "immediate": { "type": "boolean" }
+        }
+      },
+      "LoginNonceResponse": {
+        "type": "object",
+        "required": ["schema", "ok", "ui_url"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.login_nonce/1" },
+          "ok": { "type": "boolean", "const": true },
+          "ui_url": { "type": "string", "format": "uri" }
+        }
+      },
+      "PlayRequest": {
+        "type": "object",
+        "description": "Provide either 'dir_token' or 'folder', not both. Omit both to play the active folder.",
+        "properties": {
+          "order": {
+            "type": "string",
+            "enum": ["random", "sequential"],
+            "default": "random"
+          },
+          "dir_token": { "type": "string" },
+          "folder": { "type": "string" }
+        }
+      },
+      "PlayFileRequest": {
+        "type": "object",
+        "description": "Provide exactly one of 'file_token' or 'path'.",
+        "properties": {
+          "file_token": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      },
+      "SeekRequest": {
+        "type": "object",
+        "required": ["position_s"],
+        "properties": {
+          "position_s": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 604800,
+            "description": "Target playback offset in seconds; clamped to track duration when known."
+          }
+        }
+      },
+      "ShutdownRequest": {
+        "type": "object",
+        "properties": {
+          "when": {
+            "type": "string",
+            "enum": ["now", "after_track", "after-track"],
+            "default": "now"
+          }
+        }
+      }
+    }
+  }
+}

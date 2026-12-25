@@ -297,9 +297,13 @@ impl McpServer {
                 self.audit(name, args);
                 call_running_api("POST", "/api/v1/play-file", Some(args))
             }
-            "pause" | "resume" | "next" => {
+            "pause" | "resume" | "next" | "previous" => {
                 self.audit(name, args);
                 call_running_api("POST", &format!("/api/v1/{name}"), None)
+            }
+            "seek" => {
+                self.audit(name, args);
+                call_running_api("POST", "/api/v1/seek", Some(args))
             }
             "options_list" => {
                 let group_filter = args.get("group").and_then(JsonValue::as_str);
@@ -843,6 +847,16 @@ fn tool_definitions() -> Vec<JsonValue> {
         tool_def("resume", "Resume playback after Pause.", empty_schema()),
         tool_def("next", "Skip cleanly to the next track.", empty_schema()),
         tool_def(
+            "previous",
+            "Return to the previous track in history, or restart the current track when history is empty.",
+            empty_schema(),
+        ),
+        tool_def(
+            "seek",
+            "Seek playback within the currently playing track (in seconds; clamped to duration when known).",
+            obj_schema(vec![("position_s", prop("number"))], &["position_s"]),
+        ),
+        tool_def(
             "options_list",
             "List CLI options directly from cli_spec.rs (optionally filtered by group: output|dsp|ultimate|library|network|capture|general).",
             obj_schema(vec![("group", prop("string"))], &[]),
@@ -1168,7 +1182,9 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert!(tools.len() >= 19);
+        assert!(tools.len() >= 25);
+        assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("previous")));
+        assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("seek")));
 
         // 4. tools/call options_list & option_describe
         let opt_resp = srv

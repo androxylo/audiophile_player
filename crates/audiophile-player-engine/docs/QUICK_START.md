@@ -580,11 +580,12 @@ Two exceptions need **no** restart:
 |---|---|---|
 | `player_status` | Running or not, PID, web page URL, mode, effective options, current track, DAC claimed or released | — |
 | `player_start` | Start the player in the background with the given options (fails if it's already running) | starts |
-| `player_stop` | Stop gracefully and release the DAC (`when`: `now` default, or `after_track`) | stops |
+| `player_stop` | Stop gracefully and release the DAC (`when`: `after_track` default, or `now`) | stops |
 | `player_restart` | Restart with changed options (`when`: `after_track` default, or `now`) | **yes** |
 | `play` | Play a folder under your music root, `random` or `sequential` | — |
 | `play_file` | Play one FLAC file inside your music root | — |
-| `pause` / `resume` / `next` | Pause (releases the DAC), resume, skip | — |
+| `pause` / `resume` / `next` / `previous` | Pause (releases the DAC), resume, skip forward or back | — |
+| `seek` | Seek within the currently playing track (`position_s` in seconds) | — |
 | `options_list` | List all options, optionally by group (output, dsp, ultimate, library, network, capture, general) | — |
 | `option_describe` | Full help for one option or command (same text as `help <option>`) | — |
 | `config_get` | Read effective settings and where each value comes from | — |

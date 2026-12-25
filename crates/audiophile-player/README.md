@@ -12,7 +12,7 @@ A free, headless upsampling player for Windows. Every track is processed in 64-b
 - Ultimate Mode: per-track filter selection, 30 s look-ahead, exact known-peak headroom.
 - Zero-mixer output: WASAPI Exclusive (default), push fallback, direct WDM-KS WaveRT.
 - Built-in UPnP AV renderer with gapless playback and GENA events.
-- Stdio MCP server (23 tools) that never opens the DAC itself, with a safety allowlist and audit log.
+- Stdio MCP server (25 tools) that never opens the DAC itself, with a safety allowlist and audit log.
 - Introspectable CLI with stable exit codes.
 - Opt-in Tidal Exclusive capture via a Rust ACX virtual driver (separate install).
 - Independent loopback null-test suite: [`audiophile-player-verify`](https://crates.io/crates/audiophile-player-verify).

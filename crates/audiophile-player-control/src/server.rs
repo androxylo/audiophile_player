@@ -55,6 +55,7 @@ use crate::state::{ControlCommand, SharedControl};
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_JS: &str = include_str!("../assets/app.js");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
+const OPENAPI_JSON: &str = include_str!("../assets/openapi.json");
 const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
 const UNAUTH_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Audiophile Player</h1><p>This control interface requires a browser session started from the player launcher.</p><p>Run <code>audiophile-player open</code> or double-click the desktop shortcut to sign in.</p></main></body></html>";
 const INVALID_NONCE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Launch link expired</h1><p>This one-time launch URL is invalid or was already used.</p><p>Run <code>audiophile-player open</code> to open a fresh session.</p></main></body></html>";
@@ -1107,6 +1108,21 @@ fn handle_api_v1(
         }
         ("GET", "/api/v1/events") => {
             stream_sse_events(stream, shared, active_sse, deadline, stop);
+        }
+        ("GET", "/api/v1/openapi.json") => {
+            write_response_ext(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                OPENAPI_JSON.as_bytes(),
+                None,
+                "no-store",
+                "frame-ancestors 'none'",
+                None,
+                Some("no-referrer"),
+                deadline,
+                stop,
+            );
         }
         ("GET", "/api/v1/browse") => {
             let raw_dir_param = parse_form_param(query, "dir").filter(|s| !s.trim().is_empty());
