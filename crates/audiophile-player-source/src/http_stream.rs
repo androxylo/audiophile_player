@@ -335,11 +335,10 @@ fn canonicalize_ip_for_match(ip: IpAddr) -> IpAddr {
 /// Return `true` if `ip` is disallowed as an HTTP audio stream destination under `policy`.
 pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
     let blocks_loopback = !matches!(policy, StreamTargetPolicy::AllowLoopback);
-    if let StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip) = policy {
-        if canonicalize_ip_for_match(ip) == canonicalize_ip_for_match(self_ip) {
+    if let StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip) = policy
+        && canonicalize_ip_for_match(ip) == canonicalize_ip_for_match(self_ip) {
             return true;
         }
-    }
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
@@ -401,11 +400,10 @@ pub fn validate_stream_host_lexical_with_policy(
         if is_blocked_stream_ip(ip, policy) {
             return Err(format!("disallowed HTTP stream destination address '{ip}'"));
         }
-    } else if let Some(v4) = parse_non_canonical_ipv4(no_dot) {
-        if is_blocked_stream_ip(IpAddr::V4(v4), policy) {
+    } else if let Some(v4) = parse_non_canonical_ipv4(no_dot)
+        && is_blocked_stream_ip(IpAddr::V4(v4), policy) {
             return Err(format!("disallowed HTTP stream destination address '{v4}'"));
         }
-    }
     Ok(())
 }
 
@@ -667,19 +665,17 @@ impl HttpBodyReader {
         // Review #6 Finding #15: if the server sent a `Content-Range` header, require its
         // byte-range start to match `self.bytes_consumed` exactly so mismatched offsets never
         // splice corrupted audio into the PCM stream.
-        if parsed.content_range_seen {
-            if parsed.content_range_start != Some(self.bytes_consumed) {
+        if parsed.content_range_seen
+            && parsed.content_range_start != Some(self.bytes_consumed) {
                 return Ok(false);
             }
-        }
         // Verify resumed response supplies the exact remaining byte count when declared,
         // and adopt `parsed.framing` (SR6: prevents chunked 206 resume from splicing chunk-size
         // lines into PCM/audio bytes).
-        if let BodyFraming::ContentLength(cl) = parsed.framing {
-            if cl != remaining {
+        if let BodyFraming::ContentLength(cl) = parsed.framing
+            && cl != remaining {
                 return Ok(false);
             }
-        }
         self.stream = parsed.stream;
         self.buffered = parsed.leftover;
         self.framing = parsed.framing;
@@ -734,12 +730,12 @@ impl Read for HttpBodyReader {
             return Ok(0);
         }
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(ErrorKind::Other, "HTTP stream cancelled"));
+            return Err(io::Error::other("HTTP stream cancelled"));
         }
 
         loop {
             if self.cancel.load(Ordering::Acquire) {
-                return Err(io::Error::new(ErrorKind::Other, "HTTP stream cancelled"));
+                return Err(io::Error::other("HTTP stream cancelled"));
             }
             match &mut self.framing {
                 BodyFraming::UntilEof => return self.read_raw_socket(buf),
@@ -1074,7 +1070,7 @@ fn read_socket_cancellable(
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(ErrorKind::Other, "HTTP stream cancelled"));
+            return Err(io::Error::other("HTTP stream cancelled"));
         }
         match stream.read(out) {
             Ok(n) => return Ok(n),
@@ -1285,12 +1281,9 @@ impl<R: Read> OggFlacLogicalReader<R> {
             return Ok(false);
         }
         let mut hdr = [0u8; 27];
-        match read_exact_or_eof(&mut self.inner, &mut hdr)? {
-            false => {
-                self.eos_reached = true;
-                return Ok(false);
-            }
-            true => {}
+        if !read_exact_or_eof(&mut self.inner, &mut hdr)? {
+            self.eos_reached = true;
+            return Ok(false);
         }
         if &hdr[0..4] != b"OggS" {
             return Err(io::Error::new(
@@ -1478,7 +1471,7 @@ impl<R: Read> StreamingWavDecoder<R> {
             let chunk_size = u32::from_le_bytes([ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7]]);
 
             if id == b"fmt " {
-                if chunk_size < 16 || chunk_size > 4096 {
+                if !(16..=4096).contains(&chunk_size) {
                     return Err(format!("invalid WAV fmt chunk size {chunk_size}"));
                 }
                 let mut fmt = vec![0u8; chunk_size as usize];
@@ -1939,16 +1932,14 @@ impl<R: Read> GenericFlacDecoder<R> {
         }
         let frames = filled / ch;
         let sample_count = frames * ch;
-        if sample_count > 0 {
-            if let Some(ref mut hasher) = self.md5_hasher {
+        if sample_count > 0
+            && let Some(ref mut hasher) = self.md5_hasher {
                 hasher.update_raw_samples(&self.scratch[..sample_count]);
             }
-        }
-        if self.eof && !self.saw_decode_error {
-            if let Some(hasher) = self.md5_hasher.take() {
+        if self.eof && !self.saw_decode_error
+            && let Some(hasher) = self.md5_hasher.take() {
                 self.finalized_md5 = Some(hasher.finalize());
             }
-        }
         if frames == 0 {
             return Ok(None);
         }
@@ -1962,7 +1953,7 @@ impl<R: Read> GenericFlacDecoder<R> {
                 right.push(v);
             }
         } else {
-            for pair in self.scratch[..frames * 2].chunks_exact(2) {
+            for pair in self.scratch[..frames * 2].as_chunks::<2>().0 {
                 left.push((pair[0].wrapping_shl(shift) as f64) * INV_SCALE_I32);
                 right.push((pair[1].wrapping_shl(shift) as f64) * INV_SCALE_I32);
             }
@@ -2143,11 +2134,10 @@ impl HttpAudioSource {
             if target_s > 0.0 && accept_ranges && frame_bytes > 0 {
                 let target_frames = (target_s * f64::from(rate)).round().max(0.0) as u64;
                 let byte_offset = target_frames.saturating_mul(frame_bytes);
-                if byte_offset > 0 {
-                    if let Ok(ranged_body) =
+                if byte_offset > 0
+                    && let Ok(ranged_body) =
                         HttpBodyReader::connect_with_policy(url, Some(byte_offset), policy, cancel)
-                    {
-                        if ranged_body.is_partial_content() {
+                        && ranged_body.is_partial_content() {
                             let rem_len = ranged_body.content_length();
                             return Self::from_lpcm(
                                 PrefixedReader::new(&[], ranged_body),
@@ -2158,8 +2148,6 @@ impl HttpAudioSource {
                                 content_length.map(|l| l / frame_bytes),
                             );
                         }
-                    }
-                }
             }
             Self::from_lpcm(prefixed, rate, ch, bits, content_length, None)?
         } else {
@@ -2170,8 +2158,8 @@ impl HttpAudioSource {
             ));
         };
 
-        if let Some(target_s) = seek_offset_s {
-            if target_s.is_finite() && target_s > 0.0 {
+        if let Some(target_s) = seek_offset_s
+            && target_s.is_finite() && target_s > 0.0 {
                 let mut skip_frames = (target_s * f64::from(source.spec.sample_rate_hz))
                     .round()
                     .max(0.0) as u64;
@@ -2185,7 +2173,6 @@ impl HttpAudioSource {
                     }
                 }
             }
-        }
 
         Ok(source)
     }
@@ -2382,24 +2369,18 @@ pub fn parse_lpcm_params(
         }
         for part in lower.split([';', ':']) {
             let part = part.trim();
-            if rate.is_none() {
-                if let Some(v) = part.strip_prefix("rate=") {
-                    if let Ok(r) = v.trim().parse::<u32>() {
-                        if r > 0 {
+            if rate.is_none()
+                && let Some(v) = part.strip_prefix("rate=")
+                    && let Ok(r) = v.trim().parse::<u32>()
+                        && r > 0 {
                             rate = Some(r);
                         }
-                    }
-                }
-            }
-            if channels.is_none() {
-                if let Some(v) = part.strip_prefix("channels=") {
-                    if let Ok(c) = v.trim().parse::<u16>() {
-                        if c > 0 {
+            if channels.is_none()
+                && let Some(v) = part.strip_prefix("channels=")
+                    && let Ok(c) = v.trim().parse::<u16>()
+                        && c > 0 {
                             channels = Some(c);
                         }
-                    }
-                }
-            }
         }
     };
 

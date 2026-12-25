@@ -537,9 +537,14 @@ fn gapless_pipeline_sessions_eliminate_boundary_dip_and_drain_on_rate_change() {
     assert_eq!(combined.len(), (n_a + n_b) * 8);
     let expected_l_f64 = 0.5_f64 * 10.0_f64.powf(-3.0 / 20.0) * (1_u64 << 23) as f64;
     let boundary = n_a * 8;
-    for idx in (boundary - 128)..(boundary + 128) {
-        let got_l = f64::from(combined[idx][0] >> 8);
-        let got_r = f64::from(combined[idx][1] >> 8);
+    for (idx, frame) in combined
+        .iter()
+        .enumerate()
+        .take(boundary + 128)
+        .skip(boundary - 128)
+    {
+        let got_l = f64::from(frame[0] >> 8);
+        let got_r = f64::from(frame[1] >> 8);
         assert!(
             (got_l - expected_l_f64).abs() <= 3.0,
             "gapless pipeline boundary L dip at {idx}: got {got_l}, expected {expected_l_f64:.2} +/- 3"
@@ -728,7 +733,7 @@ fn review5_carryover_preserves_convolution_scale_and_null_convolver_applies_s() 
         ..UpsamplerPolicy::default()
     };
     let pipeline = AudioPipeline::with_factories(
-        policy.clone(),
+        policy,
         Box::new(FixedIrFactory(ir)),
         Box::new(NullChannelDelayerFactory),
     )

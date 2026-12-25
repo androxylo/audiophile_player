@@ -17,6 +17,7 @@ members = [
     "crates/audiophile-player-engine",
     "crates/audiophile-player",
     "crates/audiophile-player-verify",
+    "crates/audiophile-player-testkit",
 ]
 
 [workspace.package]

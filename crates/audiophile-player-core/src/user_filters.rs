@@ -394,8 +394,8 @@ impl UserFiltersFile {
                            entry: &UserFilterEntry,
                            prov: UserFilterProvenance,
                            label: &str| {
-            if res.filter.is_none() {
-                if let Some(ref f) = entry.filter {
+            if res.filter.is_none()
+                && let Some(ref f) = entry.filter {
                     if is_known_filter_name(f) {
                         res.filter = Some((f.clone(), prov, format!("{label}: filter={f}")));
                     } else {
@@ -405,22 +405,18 @@ impl UserFiltersFile {
                         ));
                     }
                 }
-            }
-            if res.phase.is_none() {
-                if let Some(p) = entry.phase {
+            if res.phase.is_none()
+                && let Some(p) = entry.phase {
                     res.phase = Some((p, prov, format!("{label}: phase={p:?}")));
                 }
-            }
-            if res.apodizing.is_none() {
-                if let Some(a) = entry.apodizing {
+            if res.apodizing.is_none()
+                && let Some(a) = entry.apodizing {
                     res.apodizing = Some((a, format!("{label}: apodizing={a}")));
                 }
-            }
-            if res.deemphasis.is_none() {
-                if let Some(d) = entry.deemphasis {
+            if res.deemphasis.is_none()
+                && let Some(d) = entry.deemphasis {
                     res.deemphasis = Some((d, format!("{label}: deemphasis={d}")));
                 }
-            }
         };
 
         // 1. Track entry in `my-filters.yaml`
@@ -457,8 +453,8 @@ impl UserFiltersFile {
         }
 
         // 3. `AP_*` Vorbis tags in the FLAC file (rank below `my-filters.yaml` track/folder, above `defaults:`)
-        if res.filter.is_none() {
-            if let Some(ref tag_f) = track_meta.ap_filter {
+        if res.filter.is_none()
+            && let Some(ref tag_f) = track_meta.ap_filter {
                 if is_known_filter_name(tag_f) {
                     res.filter = Some((
                         tag_f.clone(),
@@ -470,22 +466,18 @@ impl UserFiltersFile {
                         .push(format!("ignoring unrecognized AP_FILTER tag '{tag_f}'"));
                 }
             }
-        }
-        if res.phase.is_none() {
-            if let Some(p) = track_meta.ap_phase {
+        if res.phase.is_none()
+            && let Some(p) = track_meta.ap_phase {
                 res.phase = Some((p, UserFilterProvenance::Tag, format!("AP_PHASE={p:?}")));
             }
-        }
-        if res.apodizing.is_none() {
-            if let Some(a) = track_meta.ap_apodizing {
+        if res.apodizing.is_none()
+            && let Some(a) = track_meta.ap_apodizing {
                 res.apodizing = Some((a, format!("AP_APODIZING={a}")));
             }
-        }
-        if res.deemphasis.is_none() {
-            if let Some(d) = track_meta.ap_deemphasis {
+        if res.deemphasis.is_none()
+            && let Some(d) = track_meta.ap_deemphasis {
                 res.deemphasis = Some((d, format!("AP_DEEMPHASIS={d}")));
             }
-        }
 
         // 4. `defaults:` in `my-filters.yaml` (lowest user tier, still beats machine suggestion)
         if !self.defaults.is_empty() {
@@ -507,14 +499,13 @@ impl UserFiltersFile {
         let mut issues = self.parse_warnings.clone();
 
         let check_entry = |label: &str, e: &UserFilterEntry, out: &mut Vec<String>| {
-            if let Some(ref f) = e.filter {
-                if !is_known_filter_name(f) {
+            if let Some(ref f) = e.filter
+                && !is_known_filter_name(f) {
                     out.push(format!(
                         "line {}: unknown filter '{f}' in {label}",
                         e.line_no
                     ));
                 }
-            }
         };
 
         check_entry("defaults", &self.defaults, &mut issues);
@@ -757,6 +748,7 @@ impl UserFiltersCache {
 
 /// Comment-preserving line-level editor: append or replace a single entry in `my-filters.yaml`
 /// (`folders:` or `tracks:`), keeping all existing comments, blank lines, and ordering intact.
+#[allow(clippy::too_many_arguments)]
 pub fn upsert_entry_preserving_comments(
     existing_text: Option<&str>,
     section: &str,
@@ -792,11 +784,10 @@ pub fn upsert_entry_preserving_comments(
     if let Some(m) = md5 {
         new_block.push(format!("    md5: {m}"));
     }
-    if let Some(n) = note {
-        if !n.is_empty() {
+    if let Some(n) = note
+        && !n.is_empty() {
             new_block.push(format!("    note: {}", yaml_quote(n)));
         }
-    }
 
     let lines: Vec<String> = base.lines().map(str::to_string).collect();
     let target_norm = canonical_lookup_key(entry_key);
@@ -808,8 +799,8 @@ pub fn upsert_entry_preserving_comments(
         let stripped = strip_yaml_comment(line);
         let trimmed = stripped.trim();
         let indent = line.len() - line.trim_start_matches(' ').len();
-        if indent == 0 && !trimmed.is_empty() {
-            if let Some((k, _)) = split_yaml_key_val(trimmed) {
+        if indent == 0 && !trimmed.is_empty()
+            && let Some((k, _)) = split_yaml_key_val(trimmed) {
                 let k_clean = parse_yaml_string(k).unwrap_or_default();
                 if sec_start.is_some() {
                     sec_end = i;
@@ -819,17 +810,15 @@ pub fn upsert_entry_preserving_comments(
                     sec_start = Some(i);
                 }
             }
-        }
     }
 
     let mut out_lines = lines.clone();
     if let Some(s_idx) = sec_start {
         // Normalize `folders: {}` -> `folders:` when inserting into an empty flow section.
-        if let Some((_, v)) = split_yaml_key_val(strip_yaml_comment(&out_lines[s_idx]).trim()) {
-            if v.trim() == "{}" {
+        if let Some((_, v)) = split_yaml_key_val(strip_yaml_comment(&out_lines[s_idx]).trim())
+            && v.trim() == "{}" {
                 out_lines[s_idx] = format!("{section}:");
             }
-        }
         // Scan inside `s_idx + 1 .. sec_end` for an existing block matching `entry_key`.
         let mut match_range: Option<(usize, usize)> = None;
         let mut i = s_idx + 1;
@@ -837,10 +826,10 @@ pub fn upsert_entry_preserving_comments(
             let stripped = strip_yaml_comment(&out_lines[i]);
             let trimmed = stripped.trim();
             let indent = out_lines[i].len() - out_lines[i].trim_start_matches(' ').len();
-            if indent == 2 && !trimmed.is_empty() {
-                if let Some((k, _)) = split_yaml_key_val(trimmed) {
-                    if let Ok(k_parsed) = parse_yaml_string(k) {
-                        if canonical_lookup_key(&k_parsed) == target_norm {
+            if indent == 2 && !trimmed.is_empty()
+                && let Some((k, _)) = split_yaml_key_val(trimmed)
+                    && let Ok(k_parsed) = parse_yaml_string(k)
+                        && canonical_lookup_key(&k_parsed) == target_norm {
                             let start = i;
                             let mut end = i + 1;
                             while end < sec_end {
@@ -855,9 +844,6 @@ pub fn upsert_entry_preserving_comments(
                             match_range = Some((start, end));
                             break;
                         }
-                    }
-                }
-            }
             i += 1;
         }
 
@@ -877,11 +863,10 @@ pub fn upsert_entry_preserving_comments(
             if let Some(m) = md5 {
                 updates.push(("md5", format!("    md5: {m}")));
             }
-            if let Some(n) = note {
-                if !n.is_empty() {
+            if let Some(n) = note
+                && !n.is_empty() {
                     updates.push(("note", format!("    note: {}", yaml_quote(n))));
                 }
-            }
 
             let mut block_lines: Vec<String> = out_lines[start..end].to_vec();
             for (field_name, new_line) in updates {
@@ -890,9 +875,9 @@ pub fn upsert_entry_preserving_comments(
                     let ind = bl.len() - bl.trim_start_matches(' ').len();
                     let stripped = strip_yaml_comment(bl);
                     let tr = stripped.trim();
-                    if ind >= 4 && !tr.is_empty() {
-                        if let Some((k_raw, _)) = split_yaml_key_val(tr) {
-                            if parse_yaml_string(k_raw).ok().as_deref() == Some(field_name) {
+                    if ind >= 4 && !tr.is_empty()
+                        && let Some((k_raw, _)) = split_yaml_key_val(tr)
+                            && parse_yaml_string(k_raw).ok().as_deref() == Some(field_name) {
                                 // Preserve any trailing inline comment on this field line.
                                 let suffix = &bl[stripped.len()..];
                                 *bl = if suffix.is_empty() {
@@ -903,8 +888,6 @@ pub fn upsert_entry_preserving_comments(
                                 replaced = true;
                                 break;
                             }
-                        }
-                    }
                 }
                 if !replaced {
                     // Insert right before any trailing blank lines in the block.
@@ -947,9 +930,9 @@ pub fn apply_relink_preserving_comments(text: &str, moves: &[RelinkEntry]) -> (S
         let stripped = strip_yaml_comment(line);
         let trimmed = stripped.trim();
         let mut updated = None;
-        if indent == 2 && !trimmed.is_empty() {
-            if let Some((k_raw, rest)) = split_yaml_key_val(trimmed) {
-                if let Ok(k_parsed) = parse_yaml_string(k_raw) {
+        if indent == 2 && !trimmed.is_empty()
+            && let Some((k_raw, rest)) = split_yaml_key_val(trimmed)
+                && let Ok(k_parsed) = parse_yaml_string(k_raw) {
                     let norm_k = canonical_lookup_key(&k_parsed);
                     if let Some(m) = moves
                         .iter()
@@ -962,8 +945,6 @@ pub fn apply_relink_preserving_comments(text: &str, moves: &[RelinkEntry]) -> (S
                         replaced += 1;
                     }
                 }
-            }
-        }
         out_lines.push(updated.unwrap_or_else(|| line.to_string()));
     }
     let mut joined = out_lines.join("\n");
@@ -1036,8 +1017,10 @@ tracks:
         );
 
         // 2. Deeper folder beats shallower folder & AP_FILTER tag!
-        let mut tagged_meta = TrackMetadata::default();
-        tagged_meta.ap_filter = Some("ext-sharp-lp".to_string());
+        let tagged_meta = TrackMetadata {
+            ap_filter: Some("ext-sharp-lp".to_string()),
+            ..Default::default()
+        };
         let r_folder = parsed.resolve_for_track(
             "main",
             "Jazz/Miles Davis/Kind of Blue (1959)",

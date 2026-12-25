@@ -129,9 +129,7 @@ impl McpServer {
             .unwrap_or_else(|| JsonValue::Object(Vec::new()));
 
         // Notifications have no `id` and expect no reply.
-        if id.is_none() {
-            return None;
-        }
+        id.as_ref()?;
         let req_id = id.unwrap();
 
         match method {
@@ -409,12 +407,11 @@ impl McpServer {
                 // Review #10 CS11: reap completed jobs and allow at most one active background
                 // scan at a time so concurrent scanners never race on album YAMLs.
                 for job in self.scan_jobs.values_mut() {
-                    if !job.finished {
-                        if let Ok(Some(st)) = job.child.try_wait() {
+                    if !job.finished
+                        && let Ok(Some(st)) = job.child.try_wait() {
                             job.finished = true;
                             job.exit_code = st.code();
                         }
-                    }
                 }
                 if let Some(active) = self.scan_jobs.values().find(|j| !j.finished) {
                     return Err(format!(
@@ -490,12 +487,11 @@ impl McpServer {
                     .scan_jobs
                     .get_mut(job_id)
                     .ok_or_else(|| format!("unknown scan job '{job_id}'"))?;
-                if !job.finished {
-                    if let Ok(Some(st)) = job.child.try_wait() {
+                if !job.finished
+                    && let Ok(Some(st)) = job.child.try_wait() {
                         job.finished = true;
                         job.exit_code = st.code();
                     }
-                }
                 Ok(JsonValue::obj(vec![
                     ("job", JsonValue::from(job.id.clone())),
                     ("folder", JsonValue::from(job.folder.clone())),

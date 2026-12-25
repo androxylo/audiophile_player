@@ -647,6 +647,7 @@ impl WasapiExclusiveSink {
     }
 
     #[cfg(windows)]
+    #[allow(clippy::result_large_err)]
     fn run_wasapi_event_pump(
         &mut self,
         sample_rate_hz: u32,
@@ -1338,6 +1339,11 @@ mod win {
     }
 
     impl<T> ComPtr<T> {
+        /// Wrap an owned COM interface pointer that must be released via `IUnknown::Release`.
+        ///
+        /// # Safety
+        /// `ptr` must be either null or a valid, non-dangling COM interface pointer with an owned
+        /// reference count whose vtable begins with `IUnknown`.
         pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
             if ptr.is_null() {
                 None

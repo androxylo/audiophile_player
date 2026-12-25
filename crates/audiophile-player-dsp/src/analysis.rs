@@ -174,7 +174,7 @@ struct BiquadF64 {
 impl BiquadF64 {
     /// Stage 1 BS.1770 pre-filter (+4 dB high-shelf at ~1681.97 Hz, Q = 0.707175).
     fn bs1770_shelf(fs: f64) -> Self {
-        let f0 = 1681.974_450_955_533_f64;
+        let f0 = 1_681.974_450_955_533_f64;
         let g_db = 3.999_843_853_973_347_f64;
         let q = 0.707_175_236_955_419_6_f64;
         let k = (PI * f0 / fs).tan();
@@ -443,8 +443,8 @@ impl TrackAnalyzer {
             }
             let rms_sq = sq / (self.fft_len as f64);
             // Ignore digital silence frames (< -70 dBFS) so silence does not dilute spectral shape.
-            if rms_sq > 1e-7 {
-                if self
+            if rms_sq > 1e-7
+                && self
                     .r2c
                     .process_with_scratch(
                         &mut self.fft_time,
@@ -459,7 +459,6 @@ impl TrackAnalyzer {
                     }
                     self.psd_frames += 1;
                 }
-            }
             off_h += hop_h;
         }
         if off_h > 0 {
@@ -684,7 +683,7 @@ impl TrackAnalyzer {
 
                 if has_hf_music && cliff_drop >= drop_thresh && rel_above_25k >= floor_thresh {
                     upsampled_from_1x = DetectorVerdict::Positive;
-                    let f_eff = if self.sample_rate_hz % 44_100 == 0 {
+                    let f_eff = if self.sample_rate_hz.is_multiple_of(44_100) {
                         22_050
                     } else {
                         24_000

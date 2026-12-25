@@ -534,11 +534,10 @@ fn cmd_migrate(
     }
 
     // 2. Optionally collect `<track.flac>.ap.yaml` sidecars under `sidecar_root`.
-    if let Some(root_dir) = sidecar_root {
-        if root_dir.is_dir() {
+    if let Some(root_dir) = sidecar_root
+        && root_dir.is_dir() {
             collect_sidecar_yamls_recursive(root_dir, &mut entries);
         }
-    }
 
     if entries.is_empty() {
         return Ok(format!(
@@ -564,6 +563,7 @@ fn cmd_migrate(
 
     // Group migrated tracks by (root, rel_folder) -> AlbumAnalysisFile, and collect user choices.
     let mut albums: BTreeMap<(String, String), AlbumAnalysisFile> = BTreeMap::new();
+    #[allow(clippy::type_complexity)]
     let mut user_choices: Vec<(
         String,
         Option<String>,
@@ -651,7 +651,7 @@ fn cmd_migrate(
     }
 
     let mut written_albums = 0usize;
-    for (_, alb) in &albums {
+    for alb in albums.values() {
         let _ = env.filter_db.save_album_nonblocking(alb)?;
         written_albums += 1;
     }
@@ -709,13 +709,10 @@ fn collect_schema1_yamls_in_dir(dir: &Path, dst: &mut Vec<TrackDbEntry>) {
         } else if p
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("yaml"))
-        {
-            if let Ok(text) = fs::read_to_string(&p) {
-                if let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
+            && let Ok(text) = fs::read_to_string(&p)
+                && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
                     dst.push(parsed);
                 }
-            }
-        }
     }
 }
 
@@ -731,13 +728,11 @@ fn collect_sidecar_yamls_recursive(dir: &Path, dst: &mut Vec<TrackDbEntry>) {
             n.to_string_lossy()
                 .to_ascii_lowercase()
                 .ends_with(".ap.yaml")
-        }) {
-            if let Ok(text) = fs::read_to_string(&p) {
-                if let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
+        })
+            && let Ok(text) = fs::read_to_string(&p)
+                && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
                     dst.push(parsed);
                 }
-            }
-        }
     }
 }
 

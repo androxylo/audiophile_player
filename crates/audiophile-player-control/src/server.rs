@@ -192,14 +192,13 @@ fn populate_reparse_volume_cache_bounded(path: &Path) {
             None
         }
     });
-    if resolved != lexical {
-        if let Ok(mut cache) = reparse_key_cache().lock() {
+    if resolved != lexical
+        && let Ok(mut cache) = reparse_key_cache().lock() {
             if cache.len() >= REPARSE_KEY_CACHE_MAX_ENTRIES {
                 cache.clear();
             }
             cache.insert(normalized_cache_path_key(path), resolved);
         }
-    }
 }
 
 /// Pure-lexical pre-validation (ZERO filesystem syscalls) enforcing syntax & allowed-root
@@ -285,6 +284,7 @@ fn fs_volume_key_with(
 /// wall-clock timeout, a per-volume concurrency cap ([`MAX_FS_HELPERS_PER_ROOT`]), and a global
 /// cap ([`MAX_CONCURRENT_WORKERS`]) so a stalled NAS/USB drive can never starve local drives or
 /// prevent `POST /api/v1/pause` from releasing the DAC.
+#[allow(clippy::result_unit_err)]
 pub fn run_fs_op_bounded_for_key<T, F>(key: &str, timeout: Duration, op: F) -> Result<T, ()>
 where
     T: Send + 'static,
@@ -605,8 +605,8 @@ fn parse_session_cookie(req: &HttpRequest, bound_port: u16) -> Option<&str> {
     let mut found: Option<&str> = None;
     for part in header.split(';') {
         let trimmed = part.trim();
-        if let Some((name, val)) = trimmed.split_once('=') {
-            if name.trim() == expected_name {
+        if let Some((name, val)) = trimmed.split_once('=')
+            && name.trim() == expected_name {
                 if found.is_some() {
                     // Reject duplicate session cookies (fail closed against cookie shadowing).
                     return None;
@@ -616,7 +616,6 @@ fn parse_session_cookie(req: &HttpRequest, bound_port: u16) -> Option<&str> {
                     found = Some(v);
                 }
             }
-        }
     }
     found
 }
@@ -1726,11 +1725,10 @@ fn stream_sse_events(
         if stop.load(Ordering::SeqCst) || shared.is_shutdown() {
             return;
         }
-        if let Some(tok) = session_token {
-            if !shared.verify_session_token(tok) {
+        if let Some(tok) = session_token
+            && !shared.verify_session_token(tok) {
                 return;
             }
-        }
         let wait_timeout = if was_playing {
             SSE_PLAYING_REFRESH_INTERVAL
         } else {
@@ -1741,11 +1739,10 @@ fn stream_sse_events(
         if shared.wait_for_state_change(last_seq, wait_timeout, stop) {
             return;
         }
-        if let Some(tok) = session_token {
-            if !shared.verify_session_token(tok) {
+        if let Some(tok) = session_token
+            && !shared.verify_session_token(tok) {
                 return;
             }
-        }
         let (cur_seq, cur_playing, cur_peak_raw) = shared.state_event_cursor();
         if cur_seq != last_seq || (cur_playing && cur_peak_raw != last_peak_raw) {
             let payload = shared.api_v1_status_json().to_compact_string();

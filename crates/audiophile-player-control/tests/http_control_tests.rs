@@ -79,11 +79,10 @@ fn assert_error_envelope(resp: &str, expected_status_prefix: &str, expected_code
 fn extract_header_value<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
     let (head, _) = split_response(resp);
     for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name) {
                 return Some(v.trim());
             }
-        }
     }
     None
 }
@@ -1950,6 +1949,271 @@ fn evicted_session_closes_open_sse_stream() {
         read_res.is_ok(),
         "SSE stream authenticated by evicted session must close cleanly, got: {read_res:?}"
     );
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn resolve_json_pointer<'a>(root: &'a JsonValue, ptr: &str) -> &'a JsonValue {
+    let rel = ptr
+        .strip_prefix("#/")
+        .unwrap_or_else(|| panic!("unsupported $ref pointer: {ptr}"));
+    let mut cur = root;
+    for seg in rel.split('/') {
+        cur = cur
+            .get(seg)
+            .unwrap_or_else(|| panic!("unresolved $ref segment '{seg}' in {ptr}"));
+    }
+    cur
+}
+
+fn json_value_matches_type(val: &JsonValue, ty: &str) -> bool {
+    match ty {
+        "null" => val.is_null(),
+        "boolean" => val.as_bool().is_some(),
+        "integer" => val.as_i64().is_some(),
+        "number" => val.as_f64().is_some(),
+        "string" => val.as_str().is_some(),
+        "array" => val.as_array().is_some(),
+        "object" => val.as_object().is_some(),
+        other => panic!("unsupported JSON Schema type '{other}'"),
+    }
+}
+
+fn validate_against_schema(
+    root: &JsonValue,
+    schema: &JsonValue,
+    val: &JsonValue,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(ref_str) = schema.get("$ref").and_then(JsonValue::as_str) {
+        let target = resolve_json_pointer(root, ref_str);
+        return validate_against_schema(root, target, val, path);
+    }
+
+    if let Some(one_of) = schema.get("oneOf").and_then(JsonValue::as_array) {
+        let matches = one_of
+            .iter()
+            .filter(|sub| validate_against_schema(root, sub, val, path).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "{path}: expected exactly 1 oneOf match, got {matches} for {val:?}"
+            ));
+        }
+        return Ok(());
+    }
+
+    if let Some(type_val) = schema.get("type") {
+        let ok = if let Some(ty) = type_val.as_str() {
+            json_value_matches_type(val, ty)
+        } else if let Some(arr) = type_val.as_array() {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .any(|ty| json_value_matches_type(val, ty))
+        } else {
+            false
+        };
+        if !ok {
+            return Err(format!(
+                "{path}: value {val:?} does not match type {type_val:?}"
+            ));
+        }
+    }
+
+    if let Some(expected_const) = schema.get("const")
+        && val != expected_const
+    {
+        return Err(format!(
+            "{path}: expected const {expected_const:?}, got {val:?}"
+        ));
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(JsonValue::as_array)
+        && !enum_vals.iter().any(|e| e == val)
+    {
+        return Err(format!(
+            "{path}: value {val:?} not in enum {enum_vals:?}"
+        ));
+    }
+
+    if let Some(n) = val.as_f64() {
+        if let Some(min) = schema.get("minimum").and_then(JsonValue::as_f64)
+            && n < min
+        {
+            return Err(format!("{path}: {n} < minimum {min}"));
+        }
+        if let Some(max) = schema.get("maximum").and_then(JsonValue::as_f64)
+            && n > max
+        {
+            return Err(format!("{path}: {n} > maximum {max}"));
+        }
+    }
+
+    if let Some(s) = val.as_str()
+        && schema.get("format").and_then(JsonValue::as_str) == Some("uri")
+        && !(s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return Err(format!("{path}: expected URI string, got {s:?}"));
+    }
+
+    if let Some(obj) = val.as_object() {
+        if let Some(req) = schema.get("required").and_then(JsonValue::as_array) {
+            for r in req {
+                let key = r.as_str().expect("required entry must be string");
+                if val.get(key).is_none() {
+                    return Err(format!("{path}: missing required field '{key}'"));
+                }
+            }
+        }
+        if let Some(props) = schema.get("properties") {
+            for (k, v) in obj {
+                if let Some(prop_schema) = props.get(k) {
+                    validate_against_schema(root, prop_schema, v, &format!("{path}.{k}"))?;
+                } else if schema.get("additionalProperties").and_then(JsonValue::as_bool)
+                    == Some(false)
+                {
+                    return Err(format!("{path}: unexpected additional property '{k}'"));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = val.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (i, item) in arr.iter().enumerate() {
+            validate_against_schema(root, item_schema, item, &format!("{path}[{i}]"))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn response_schema<'a>(
+    spec: &'a JsonValue,
+    route: &str,
+    method: &str,
+    status: &str,
+) -> &'a JsonValue {
+    let resp_obj = spec
+        .get("paths")
+        .and_then(|p| p.get(route))
+        .and_then(|r| r.get(method))
+        .and_then(|op| op.get("responses"))
+        .and_then(|rs| rs.get(status))
+        .unwrap_or_else(|| panic!("missing OpenAPI response {status} for {method} {route}"));
+    let resolved = if let Some(ref_str) = resp_obj.get("$ref").and_then(JsonValue::as_str) {
+        resolve_json_pointer(spec, ref_str)
+    } else {
+        resp_obj
+    };
+    resolved
+        .get("content")
+        .and_then(|c| c.get("application/json"))
+        .and_then(|m| m.get("schema"))
+        .unwrap_or_else(|| {
+            panic!("missing application/json schema for {method} {route} {status}")
+        })
+}
+
+#[test]
+fn openapi_get_responses_conform_to_spec_schemas() {
+    let dir = make_temp_music_dir("openapi_conformance");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.set_playing(
+        audiophile_player_control::state::PlayModeLabel::Random,
+        "Track 01".to_string(),
+        "24/96 -> 384 kHz".to_string(),
+    );
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+
+    let spec_resp = bearer_req(addr, "GET", "/api/v1/openapi.json", TEST_TOKEN, "");
+    assert!(spec_resp.starts_with("HTTP/1.1 200 OK"));
+    let spec = parse_json_body(&spec_resp);
+
+    // 1. Validate every JSON GET /api/v1/* endpoint declared in openapi.json paths.
+    let paths = spec.get("paths").and_then(JsonValue::as_object).unwrap();
+    let mut checked_get = 0usize;
+    for (route, path_item) in paths {
+        let Some(get_op) = path_item.get("get") else {
+            continue;
+        };
+        let Some(resp_200) = get_op.get("responses").and_then(|r| r.get("200")) else {
+            continue;
+        };
+        let Some(schema) = resp_200
+            .get("content")
+            .and_then(|c| c.get("application/json"))
+            .and_then(|m| m.get("schema"))
+        else {
+            // Non-JSON GET (e.g. text/event-stream /api/v1/events).
+            continue;
+        };
+        let resp = bearer_req(addr, "GET", route, TEST_TOKEN, "");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "GET {route} failed: {resp}"
+        );
+        let body = parse_json_body(&resp);
+        validate_against_schema(&spec, schema, &body, &format!("GET {route} 200"))
+            .unwrap_or_else(|e| panic!("OpenAPI schema mismatch: {e}"));
+        checked_get += 1;
+    }
+    assert!(
+        checked_get >= 3,
+        "expected >= 3 JSON GET routes validated, got {checked_get}"
+    );
+
+    // 2. Validate representative POST 200/202 responses against ActionResponse & LoginNonceResponse.
+    for (route, body_str, expected_prefix, status_code) in [
+        ("/api/v1/play", r#"{"order":"random"}"#, "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/pause", "", "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/resume", "", "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/next", "", "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/previous", "", "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/login-nonce", "", "HTTP/1.1 200 OK", "200"),
+        ("/api/v1/shutdown", r#"{"when":"after_track"}"#, "HTTP/1.1 202 Accepted", "202"),
+    ] {
+        let resp = bearer_req(addr, "POST", route, TEST_TOKEN, body_str);
+        assert!(
+            resp.starts_with(expected_prefix),
+            "POST {route} expected {expected_prefix}, got: {resp}"
+        );
+        let json = parse_json_body(&resp);
+        let schema = response_schema(&spec, route, "post", status_code);
+        validate_against_schema(&spec, schema, &json, &format!("POST {route} {status_code}"))
+            .unwrap_or_else(|e| panic!("OpenAPI schema mismatch: {e}"));
+    }
+
+    // 3. Validate error envelopes (401 Unauthorized, 400 Bad Request, 409 Conflict).
+    let port = addr.port();
+    let unauth_resp = http_request(
+        addr,
+        &format!("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"));
+    let unauth_json = parse_json_body(&unauth_resp);
+    let schema_401 = response_schema(&spec, "/api/v1/status", "get", "401");
+    validate_against_schema(&spec, schema_401, &unauth_json, "GET /api/v1/status 401")
+        .unwrap_or_else(|e| panic!("OpenAPI 401 mismatch: {e}"));
+
+    let bad_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, "{not-json");
+    assert!(bad_seek.starts_with("HTTP/1.1 400 Bad Request"));
+    let bad_seek_json = parse_json_body(&bad_seek);
+    let schema_400 = response_schema(&spec, "/api/v1/seek", "post", "400");
+    validate_against_schema(&spec, schema_400, &bad_seek_json, "POST /api/v1/seek 400")
+        .unwrap_or_else(|e| panic!("OpenAPI 400 mismatch: {e}"));
+
+    shared.set_paused("test paused");
+    let conflict_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":5}"#);
+    assert!(conflict_seek.starts_with("HTTP/1.1 409 Conflict"));
+    let conflict_json = parse_json_body(&conflict_seek);
+    let schema_409 = response_schema(&spec, "/api/v1/seek", "post", "409");
+    validate_against_schema(&spec, schema_409, &conflict_json, "POST /api/v1/seek 409")
+        .unwrap_or_else(|e| panic!("OpenAPI 409 mismatch: {e}"));
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);

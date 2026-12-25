@@ -29,6 +29,9 @@ audiophile-player-dsp = { workspace = true, features = ["verify"] }
 audiophile-player-output-win = { workspace = true, features = ["verify"] }
 rustfft = "6.4"
 
+[dev-dependencies]
+audiophile-player-testkit = { path = "../audiophile-player-testkit" }
+
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
 targets = ["x86_64-pc-windows-msvc"]

@@ -404,11 +404,10 @@ impl SharedControl {
                 st.pending_commands.push_back(other);
             }
         }
-        if trip_sink_stop {
-            if let Some(flag) = st.sink_stop_flag.as_ref() {
+        if trip_sink_stop
+            && let Some(flag) = st.sink_stop_flag.as_ref() {
                 flag.store(true, Ordering::SeqCst);
             }
-        }
         st.state_seq = st.state_seq.wrapping_add(1);
         self.cv.notify_all();
         self.state_cv.notify_all();
@@ -763,11 +762,10 @@ impl SharedControl {
         } else {
             0.0
         };
-        if let Some(d) = dur {
-            if d > 0.0 && offset > d {
+        if let Some(d) = dur
+            && d > 0.0 && offset > d {
                 offset = d;
             }
-        }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.live_output_peak_u32.store(0, Ordering::Relaxed);
         st.is_playing = true;
@@ -860,11 +858,10 @@ impl SharedControl {
             if let Some(started) = st.track_started_at {
                 elapsed += started.elapsed().as_secs_f64();
             }
-            if let Some(d) = dur {
-                if d > 0.0 && elapsed > d {
+            if let Some(d) = dur
+                && d > 0.0 && elapsed > d {
                     elapsed = d;
                 }
-            }
             if !elapsed.is_finite() || elapsed < 0.0 {
                 elapsed = 0.0;
             }
@@ -1132,7 +1129,7 @@ mod tests {
         let snap1 = ctrl.snapshot();
         assert_eq!(snap1.duration_s, Some(0.05));
         let p1 = snap1.position_s.expect("position_s must be Some while playing");
-        assert!(p1 >= 0.02 && p1 <= 0.05, "unexpected initial position {p1}");
+        assert!((0.02..=0.05).contains(&p1), "unexpected initial position {p1}");
 
         std::thread::sleep(Duration::from_millis(60));
         let snap2 = ctrl.snapshot();

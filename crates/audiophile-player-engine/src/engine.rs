@@ -467,16 +467,14 @@ impl<'a> EngineState<'a> {
     }
 
     fn record_anchor(&mut self, path: PathBuf) {
-        if !self.suppress_next_history_push {
-            if let Some(prev) = self.last_started_track.as_ref() {
-                if prev != &path && self.history.back() != Some(prev) {
+        if !self.suppress_next_history_push
+            && let Some(prev) = self.last_started_track.as_ref()
+                && prev != &path && self.history.back() != Some(prev) {
                     if self.history.len() >= MAX_TRACK_HISTORY {
                         self.history.pop_front();
                     }
                     self.history.push_back(prev.clone());
                 }
-            }
-        }
         self.suppress_next_history_push = false;
         self.last_started_track = Some(path);
         self.pending_flush_skips = 0;
@@ -587,11 +585,10 @@ impl<'a> EngineState<'a> {
     }
 
     fn notify_upnp_preempted(&self) -> Option<u64> {
-        if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
-            if let Some(ref upnp) = self.upnp_state {
+        if matches!(self.last_play, PlayDirective::UpnpStream { .. })
+            && let Some(ref upnp) = self.upnp_state {
                 return Some(upnp.engine_mark_preempted());
             }
-        }
         None
     }
 
@@ -2154,8 +2151,8 @@ fn publish_track_start_ui(
     } else {
         0.0
     };
-    if mode_label == PlayModeLabel::UpnpRenderer {
-        if let Some(upnp) = upnp_state {
+    if mode_label == PlayModeLabel::UpnpRenderer
+        && let Some(upnp) = upnp_state {
             if let Some(uri) = upnp_uri {
                 upnp.engine_mark_playing_with_session(
                     uri,
@@ -2175,7 +2172,6 @@ fn publish_track_start_ui(
                 }
             }
         }
-    }
     shared.set_playing_with_timing(
         mode_label,
         track_str,
@@ -2380,27 +2376,25 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
             // Review #9 E2: if the startup DAC rate probe was deferred due to `DeviceBusy`,
             // re-probe now (before opening the pin) so `< 8fS` DACs discover their true rate and
             // wire format on the first free open instead of failing every track until restart.
-            if let Some((shared_caps, max_rate_hz)) = state.deferred_dac_probe.clone() {
-                if let Some(Ok(probed)) = sink.probe_capabilities(max_rate_hz) {
-                    if probed.has_any_supported_rate() {
+            if let Some((shared_caps, max_rate_hz)) = state.deferred_dac_probe.clone()
+                && let Some(Ok(probed)) = sink.probe_capabilities(max_rate_hz)
+                    && probed.has_any_supported_rate() {
                         *shared_caps.write().unwrap_or_else(|e| e.into_inner()) = probed;
                         state.deferred_dac_probe = None;
                         if let Ok(expected) =
                             probed.resolve_for_internal_rate(report.internal_rate_hz)
-                        {
-                            if expected.sample_rate_hz != out_rate
-                                || expected.wire_format != report.wire_format
+                            && (expected.sample_rate_hz != out_rate
+                                || expected.wire_format != report.wire_format)
                             {
                                 eprintln!(
                                     "  [dac] Deferred probe resolved {} Hz {} — re-rendering current track",
                                     expected.sample_rate_hz,
                                     expected.wire_format.label()
                                 );
-                                if mode_label == PlayModeLabel::UpnpRenderer {
-                                    if let (Some(ng), Some(uri)) =
+                                if mode_label == PlayModeLabel::UpnpRenderer
+                                    && let (Some(ng), Some(uri)) =
                                         (upnp_next_gen, upnp_uri.as_deref())
-                                    {
-                                        if let Some(req) =
+                                        && let Some(req) =
                                             state.upnp_state.as_deref().and_then(|u| {
                                                 u.engine_play_request_for_prefetched(
                                                     uri,
@@ -2412,15 +2406,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                             state.last_play =
                                                 PlayDirective::UpnpStream { request: req };
                                         }
-                                    }
-                                }
                                 state.rerender_current_track(path);
                                 return ConsumerStepResult::Continue;
                             }
-                        }
                     }
-                }
-            }
 
             // Record the track actually started by the consumer (not producer decode-ahead).
             state.record_anchor(path.clone());
@@ -2437,11 +2426,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 total_duration_s,
                 position_offset_s,
             );
-            if mode_label == PlayModeLabel::UpnpRenderer && upnp_next_gen.is_some() {
-                if let Some(ref uri) = upnp_uri {
+            if mode_label == PlayModeLabel::UpnpRenderer && upnp_next_gen.is_some()
+                && let Some(ref uri) = upnp_uri {
                     state.sync_last_play_for_upnp_transition(uri, upnp_transport_gen);
                 }
-            }
 
             // Review #4 Finding #20 & Review #5 Finding #19 + Review #10 EN2:
             // Keep the hardware sink open continuously across same-epoch, same-rate, same-wire-format
@@ -2457,6 +2445,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 let hit_track_end = Arc::new(AtomicBool::new(false));
                 let hit_end_cb = Arc::clone(&hit_track_end);
                 let stream_done = AtomicBool::new(false);
+                #[allow(clippy::type_complexity)]
                 let crossed_tracks: Mutex<Vec<(PathBuf, Option<(String, Option<u64>)>)>> =
                     Mutex::new(Vec::new());
                 let active_wire_fmt = report.wire_format;
@@ -2825,8 +2814,8 @@ impl ProducerCtx {
     /// Drain any carried gapless tail and emit a pending `TrackEnd` for `epoch`.
     /// Returns `false` if the buffer epoch changed/closed mid-push.
     fn finalize_prev(&self, epoch: u64, gapless: &mut GaplessState) -> bool {
-        if let Some(tail) = gapless.carried_tail.take() {
-            if let Ok((pcm, drain_stats)) = self.pipeline.drain_gapless_carryover_with_stats(tail) {
+        if let Some(tail) = gapless.carried_tail.take()
+            && let Ok((pcm, drain_stats)) = self.pipeline.drain_gapless_carryover_with_stats(tail) {
                 if drain_stats.overs_count > 0 {
                     eprintln!(
                         "  [clip warn] drained gapless tail: {} pre-quantizer sample overs (max {:.2} dBFS)",
@@ -2839,7 +2828,6 @@ impl ProducerCtx {
                     return false;
                 }
             }
-        }
         if gapless.pending_track_end {
             gapless.pending_track_end = false;
             if !self.buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
@@ -3084,13 +3072,12 @@ fn run_capture_directive(
                         && ctx.ctrl.epoch() == epoch
                         && !cancel_flag.load(Ordering::Acquire)
                     {
-                        if let Ok(nst) = transport.get_status() {
-                            if nst.stream_running != 0 && verify_status_exclusive(&nst).is_ok() {
+                        if let Ok(nst) = transport.get_status()
+                            && nst.stream_running != 0 && verify_status_exclusive(&nst).is_ok() {
                                 cur_gen = nst.stream_generation;
                                 ready = true;
                                 break;
                             }
-                        }
                         thread::sleep(Duration::from_millis(10));
                     }
                     if ready {
@@ -3110,15 +3097,14 @@ fn run_capture_directive(
                     cur_gen = next_gen;
                     continue;
                 }
-                if let Ok(nst) = transport.get_status() {
-                    if nst.stream_running != 0
+                if let Ok(nst) = transport.get_status()
+                    && nst.stream_running != 0
                         && nst.stream_generation != cur_gen
                         && verify_status_exclusive(&nst).is_ok()
                     {
                         cur_gen = nst.stream_generation;
                         continue;
                     }
-                }
                 break;
             }
             TrackStreamOutcome::Unsupported(msg) | TrackStreamOutcome::Failed(msg) => {
@@ -3128,15 +3114,14 @@ fn run_capture_directive(
                     continue;
                 }
                 if msg.contains("generation already advanced") {
-                    if let Ok(nst) = transport.get_status() {
-                        if nst.stream_running != 0
+                    if let Ok(nst) = transport.get_status()
+                        && nst.stream_running != 0
                             && nst.stream_generation != cur_gen
                             && verify_status_exclusive(&nst).is_ok()
                         {
                             cur_gen = nst.stream_generation;
                             continue;
                         }
-                    }
                     break;
                 }
                 transport.mark_dispatch_failed(cur_gen);
@@ -3271,12 +3256,11 @@ fn producer_loop_inner(ctx: ProducerCtx) {
         let mut picked = pick_random_flac_walk(root)?;
         if avoid.is_some_and(|a| a == picked.as_path()) {
             for _ in 0..3 {
-                if let Ok(alt) = pick_random_flac_walk(root) {
-                    if avoid != Some(alt.as_path()) {
+                if let Ok(alt) = pick_random_flac_walk(root)
+                    && avoid != Some(alt.as_path()) {
                         picked = alt;
                         break;
                     }
-                }
             }
         }
         Ok(picked)
@@ -3677,8 +3661,8 @@ where
         gapless_carryover,
         src_block_frames,
         |speed_x_rt| {
-            if let Some((next_p, epoch_cancel, prescanner)) = e2_slot.take() {
-                if validate_playable_flac_path(next_p, Some(&allowed_root)).is_ok() {
+            if let Some((next_p, epoch_cancel, prescanner)) = e2_slot.take()
+                && validate_playable_flac_path(next_p, Some(&allowed_root)).is_ok() {
                     let _ = prescanner.maybe_start(
                         next_p,
                         speed_x_rt,
@@ -3687,7 +3671,6 @@ where
                         Arc::clone(epoch_cancel),
                     );
                 }
-            }
         },
     ) {
         UltimateStreamResult::Played {
@@ -4204,11 +4187,10 @@ fn stream_open_audio_source<S: AudioBlockSource>(
                 return false;
             }
         }
-        if let Some(start_ev) = pending_start.take() {
-            if !ctx.buf.push_for_epoch(epoch, start_ev) {
+        if let Some(start_ev) = pending_start.take()
+            && !ctx.buf.push_for_epoch(epoch, start_ev) {
                 return false;
             }
-        }
         ctx.buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm))
     };
 
@@ -4217,9 +4199,9 @@ fn stream_open_audio_source<S: AudioBlockSource>(
          pending_prev_end: &mut bool,
          attached: bool|
          -> bool {
-            if attached {
-                if let Ok(tail_pcm) = session.flush() {
-                    if !tail_pcm.is_empty()
+            if attached
+                && let Ok(tail_pcm) = session.flush()
+                    && !tail_pcm.is_empty()
                         && !ctx
                             .buf
                             .push_for_epoch(epoch, StreamEvent::PcmBlock(tail_pcm))
@@ -4227,8 +4209,6 @@ fn stream_open_audio_source<S: AudioBlockSource>(
                         *pending_prev_end = false;
                         return false;
                     }
-                }
-            }
             if *pending_prev_end {
                 *pending_prev_end = false;
                 if !ctx.buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
@@ -4324,10 +4304,10 @@ fn stream_open_audio_source<S: AudioBlockSource>(
     if !pushed_any_pcm {
         // Ultra-short track (< upsampler half-window) where all samples landed in carryover:
         // flush immediately so it still plays as its own track rather than being dropped.
-        if first_block_error.is_none() && source_frames_read > 0 {
-            if let Some(carry) = next_carryover.take() {
-                if let Ok(pcm) = ctx.pipeline.drain_gapless_carryover(carry) {
-                    if !pcm.is_empty() {
+        if first_block_error.is_none() && source_frames_read > 0
+            && let Some(carry) = next_carryover.take()
+                && let Ok(pcm) = ctx.pipeline.drain_gapless_carryover(carry)
+                    && !pcm.is_empty() {
                         if !emit_pcm(&mut gapless.pending_track_end, &mut pending_start, pcm) {
                             return (TrackStreamOutcome::Aborted, None, false);
                         }
@@ -4336,9 +4316,6 @@ fn stream_open_audio_source<S: AudioBlockSource>(
                         }
                         return (TrackStreamOutcome::Played, None, false);
                     }
-                }
-            }
-        }
         if !drain_attached_tail_onto_prev(
             &mut session,
             &mut gapless.pending_track_end,
@@ -5862,8 +5839,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(starts.len(), 2);
-        assert_eq!(
-            starts[1].1, false,
+        assert!(
+            !starts[1].1,
             "44.1k->88.2k ConvolverOnlyHandoff with REW off must NOT set had_gapless_carryover=true on Track B"
         );
     }
@@ -7837,13 +7814,11 @@ mod tests {
         let store = FilterDbStore::new(&filterdb_dir);
         let wait_deadline = Instant::now() + Duration::from_secs(20);
         let prescanned_t2 = loop {
-            if let Some(alb) = store.load_album("main", "") {
-                if let Some(tr) = alb.get_track("02_track_two.flac") {
-                    if !tr.post_chain_peaks.is_empty() {
+            if let Some(alb) = store.load_album("main", "")
+                && let Some(tr) = alb.get_track("02_track_two.flac")
+                    && !tr.post_chain_peaks.is_empty() {
                         break tr.clone();
                     }
-                }
-            }
             assert!(
                 Instant::now() < wait_deadline,
                 "E2 background pre-scan did not persist Track 2 post_chain_peaks before timeout"

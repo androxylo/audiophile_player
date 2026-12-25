@@ -95,11 +95,9 @@ pub fn resolve_seed(seed_override: Option<u64>) -> u64 {
         if let Some(hex) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
-        {
-            if let Ok(v) = u64::from_str_radix(hex, 16) {
+            && let Ok(v) = u64::from_str_radix(hex, 16) {
                 return v;
             }
-        }
         if let Ok(v) = trimmed.parse::<u64>() {
             return v;
         }
@@ -142,15 +140,14 @@ pub fn track_from_env_or_library_or_fixture(
         })
         .or_else(|| default_user_music_dir().filter(|p| p.is_dir()));
 
-    if let Some(root) = library_root {
-        if let Ok(picked) = pick_random_flac_walk_with_seed(&root, seed) {
+    if let Some(root) = library_root
+        && let Ok(picked) = pick_random_flac_walk_with_seed(&root, seed) {
             return Ok(PickedTrack {
                 path: picked,
                 seed,
                 origin: TrackOrigin::LibraryRandom { root, seed },
             });
         }
-    }
 
     let fixture = bundled_fixture_path();
     if !fixture.is_file() {

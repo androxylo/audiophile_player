@@ -53,7 +53,7 @@ jobs:
       - name: Package for crates.io (dry run, no upload)
         shell: pwsh
         run: |
-          cargo package --workspace --locked
+          cargo package --workspace --locked --exclude audiophile-player-testkit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compile-check Inno Setup installer script

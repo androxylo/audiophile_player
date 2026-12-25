@@ -218,7 +218,7 @@ pub fn brickwall_fft(x: &[f64], input_rate_hz: u32, output_rate_hz: u32) -> Vec<
         spec_out[k] = spec_in[k] * scale;
     }
     // Nyquist bin if even
-    if n_out % 2 == 0 {
+    if n_out.is_multiple_of(2) {
         spec_out[half] = Complex::new(
             0.5 * (spec_in[half].re + spec_in[n_in - half].re) * scale,
             0.0,

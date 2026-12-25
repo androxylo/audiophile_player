@@ -162,11 +162,10 @@ impl UltimateRuntimeContext {
     fn load_album_cached(&self, root: &str, rel_folder: &str) -> Option<AlbumAnalysisFile> {
         {
             let guard = self.album_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref r, ref f, ref album)) = *guard {
-                if r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
+            if let Some((ref r, ref f, ref album)) = *guard
+                && r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
                     return Some(album.clone());
                 }
-            }
         }
         let loaded = self.filter_db.load_album(root, rel_folder)?;
         let mut guard = self.album_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,6 +215,7 @@ impl UltimateRuntimeContext {
 
 /// Outcome of streaming a single track through the Ultimate `W0..W4` engine.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum UltimateStreamResult {
     Played {
         next_carryover: Option<GaplessCarryover>,
@@ -319,13 +319,12 @@ fn flush_prev_on_incompatible(
 ) -> bool {
     if let Some(tail) = carry.take() {
         *backup = Some(tail.clone());
-        if let Ok(pcm) = pipeline.drain_gapless_carryover(tail) {
-            if !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+        if let Ok(pcm) = pipeline.drain_gapless_carryover(tail)
+            && !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
                 *backup = None;
                 *pending_end = false;
                 return false;
             }
-        }
         *backup = None;
     }
     if *pending_end {
@@ -366,6 +365,7 @@ struct W0Window {
     analyzer: TrackAnalyzer,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum W0Outcome {
     Ready(W0Window),
     Aborted,
@@ -437,6 +437,7 @@ where
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 enum W2Outcome {
     Ready {
         session: audiophile_player_dsp::pipeline::StreamingPipelineSession,
@@ -763,12 +764,11 @@ fn apply_incoming_carryover(
                     carry.output_bits,
                 );
             }
-            if let Some(ct) = carry.additive_output_tail {
-                if !ct.left.is_empty() {
+            if let Some(ct) = carry.additive_output_tail
+                && !ct.left.is_empty() {
                     additive_tail = Some((ct, 0));
                     had_gapless_carryover = true;
                 }
-            }
             if *had_pending_prev_end {
                 *had_pending_prev_end = false;
                 if !buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
@@ -777,12 +777,11 @@ fn apply_incoming_carryover(
                 }
             }
         } else {
-            if let Ok(pcm) = pipeline.drain_gapless_carryover(carry) {
-                if !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+            if let Ok(pcm) = pipeline.drain_gapless_carryover(carry)
+                && !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
                     *panic_backup_carry = None;
                     return None;
                 }
-            }
             *panic_backup_carry = None;
             if *had_pending_prev_end {
                 *had_pending_prev_end = false;
@@ -1178,8 +1177,8 @@ fn spawn_e3_peak_scan(
             let seconds = scan.frames_scanned as f64 / f64::from(eff_rate.max(1));
 
             // Persist peak-only upsert ONLY when allowed, uncancelled, and MD5 verified (I3).
-            if allow_persist && md5_verified && !cancel_w.load(Ordering::Acquire) {
-                if let Some((ref root, ref rel_folder, ref file_name)) = track_loc {
+            if allow_persist && md5_verified && !cancel_w.load(Ordering::Acquire)
+                && let Some((ref root, ref rel_folder, ref file_name)) = track_loc {
                     let head_hash = file_head_4k_hash(&path_buf);
                     if let Ok(Some(merged)) = filter_db.upsert_track_peak_only_nonblocking(
                         root,
@@ -1197,18 +1196,16 @@ fn spawn_e3_peak_scan(
                         PEAK_SCAN_METER_ID,
                     ) {
                         let mut guard = album_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((r, f, album)) = guard.as_mut() {
-                            if r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
+                        if let Some((r, f, album)) = guard.as_mut()
+                            && r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
                                 let key = album
                                     .find_track_key(file_name)
                                     .unwrap_or_else(|| file_name.to_string());
                                 album.tracks.insert(key, merged);
                                 album.recompute_header_detector_version(0);
                             }
-                        }
                     }
                 }
-            }
 
             publish(E3ScanOutcome::Completed { scan, elapsed_ms });
         });
@@ -2522,8 +2519,8 @@ pub fn prescan_local_track_post_chain(
             &policy,
             ult.config.genre_rules,
             true,
-        ) {
-            if let Ok(expected_key) =
+        )
+            && let Ok(expected_key) =
                 pipeline.post_chain_key_for_plan(spec.sample_rate_hz, &active_sel.plan)
             {
                 if cached_track.find_post_chain_peak(&expected_key).is_some() {
@@ -2577,7 +2574,6 @@ pub fn prescan_local_track_post_chain(
                     };
                 }
             }
-        }
     }
 
     // --- Pass 1: Cancellable whole-file TrackAnalyzer + GatedPeakScanner (`tp8x-64`) + MD5 ---
@@ -2683,13 +2679,12 @@ pub fn prescan_local_track_post_chain(
     s2_track.rule = sug_selection.winning_rule.clone();
     s2_track.why = audiophile_player_core::filter_db::why_for_rule(&s2_track.rule).to_string();
     s2_track.deemphasis = sug_selection.plan.deemphasis;
-    if let Some(ps) = peak_scan {
-        if ps.true_peak_dbtp.is_finite() {
+    if let Some(ps) = peak_scan
+        && ps.true_peak_dbtp.is_finite() {
             s2_track.sample_peak = ps.sample_peak_linear;
             s2_track.true_peak_dbtp = Some(ps.true_peak_dbtp);
             s2_track.true_peak_meter = Some(PEAK_SCAN_METER_ID.to_string());
         }
-    }
 
     // Preserve any existing peak-current `post_chain_peaks` (e.g. after a DETECTOR_VERSION bump).
     if let Some((ref prev, _, true)) = cached_s2_track {
@@ -2781,11 +2776,10 @@ impl NextTrackPreScanner {
         if !prev_speed_x_rt.is_finite() || prev_speed_x_rt < E2_MIN_SPEED_X_RT {
             return false;
         }
-        if let Some(ref cur) = self.active {
-            if cur.target_path == next_path && !cur.handle.is_finished() {
+        if let Some(ref cur) = self.active
+            && cur.target_path == next_path && !cur.handle.is_finished() {
                 return true;
             }
-        }
         self.cancel();
 
         let target_path = next_path.to_path_buf();
@@ -3164,11 +3158,10 @@ where
         let scan_res = scanner
             .finish(None)
             .filter(|s| s.frames_scanned > 0 && s.true_peak_dbtp.is_finite());
-        if let Some(ref sr) = scan_res {
-            if let Some(notice) = check_e3_tag_disagreement(&peak_meta, spec.bits_per_sample, sr) {
+        if let Some(ref sr) = scan_res
+            && let Some(notice) = check_e3_tag_disagreement(&peak_meta, spec.bits_per_sample, sr) {
                 warnings.push(notice);
             }
-        }
         let scan_tp_db = scan_res.map(|s| s.true_peak_dbtp);
 
         let mut u_blocks = Vec::with_capacity(pre_read_blocks.len());
@@ -3405,8 +3398,8 @@ where
     if let Some((u_blocks, ending_unity, mut raw_carry, was_gapless)) = rendered_unity {
         // Scale any pre-rendered gapless tail by the now-locked `fixed_g` (since unity flush ran
         // at 0.0 dB before `fixed_g` was chosen).
-        if let Some(ref mut carry) = raw_carry {
-            if let Some(ref mut ct) = carry.additive_output_tail {
+        if let Some(ref mut carry) = raw_carry
+            && let Some(ref mut ct) = carry.additive_output_tail {
                 let g_lin = if fixed_g.is_finite() && fixed_g < 0.0 {
                     10.0_f64.powf(fixed_g / 20.0)
                 } else {
@@ -3421,7 +3414,6 @@ where
                     }
                 }
             }
-        }
 
         for u_blk in u_blocks {
             if is_aborted() || buf.current_epoch() != epoch {
@@ -3834,13 +3826,12 @@ mod tests {
             &mut self,
             max_frames: usize,
         ) -> Result<Option<StereoF64Buffer>, String> {
-            if let Some(fail_at) = self.fail_at_frame {
-                if self.cursor >= fail_at {
+            if let Some(fail_at) = self.fail_at_frame
+                && self.cursor >= fail_at {
                     return Err(format!(
                         "injected synthetic decode error at frame {fail_at}"
                     ));
                 }
-            }
             if self.cursor >= self.total_frames {
                 return Ok(None);
             }
@@ -6005,18 +5996,20 @@ mod tests {
                 case_dir.clone(),
             );
             if let Some((tp_db, meter)) = seed_cached_tp {
-                let mut entry = AlbumTrackAnalysis::default();
-                entry.suggested = "simple-test".to_string();
-                entry.rule = "rule_R_1x_clean".to_string();
-                entry.detector_version = DETECTOR_VERSION;
-                entry.md5 = Some(md5_to_hex(&md5));
-                entry.size = fsize;
-                entry.mtime_unix_s = fmtime;
-                entry.sample_rate = 44_100;
-                entry.bits = 24;
-                entry.sample_peak = amp;
-                entry.true_peak_dbtp = Some(tp_db);
-                entry.true_peak_meter = Some(meter.to_string());
+                let entry = AlbumTrackAnalysis {
+                    suggested: "simple-test".to_string(),
+                    rule: "rule_R_1x_clean".to_string(),
+                    detector_version: DETECTOR_VERSION,
+                    md5: Some(md5_to_hex(&md5)),
+                    size: fsize,
+                    mtime_unix_s: fmtime,
+                    sample_rate: 44_100,
+                    bits: 24,
+                    sample_peak: amp,
+                    true_peak_dbtp: Some(tp_db),
+                    true_peak_meter: Some(meter.to_string()),
+                    ..Default::default()
+                };
                 // Deliberately leave `post_chain_peaks` empty to simulate chain change (K6 -> E4)!
                 let _ = ult
                     .filter_db
@@ -6565,15 +6558,13 @@ mod tests {
         let wait_start = Instant::now();
         let mut cached_ok = false;
         while wait_start.elapsed() < Duration::from_secs(30) {
-            if let Some(album) = ult.filter_db.load_album("main", "") {
-                if let Some(t) = album.get_track("slow_nas_quiet.flac") {
-                    if t.effective_true_peak_meter() == Some(TRUE_PEAK_METER_8X_64) {
+            if let Some(album) = ult.filter_db.load_album("main", "")
+                && let Some(t) = album.get_track("slow_nas_quiet.flac")
+                    && t.effective_true_peak_meter() == Some(TRUE_PEAK_METER_8X_64) {
                         assert_eq!(t.detector_version, 0);
                         cached_ok = true;
                         break;
                     }
-                }
-            }
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
@@ -6895,17 +6886,19 @@ mod tests {
             },
             db_root.clone(),
         );
-        let mut stale_entry = AlbumTrackAnalysis::default();
-        stale_entry.suggested = "null".to_string();
-        stale_entry.rule = "rule_R_1x_clean".to_string();
-        stale_entry.detector_version = DETECTOR_VERSION;
-        stale_entry.md5 = Some(md5_to_hex(&md5));
-        stale_entry.size = fsize;
-        stale_entry.mtime_unix_s = fmtime;
-        stale_entry.sample_rate = 44_100;
-        stale_entry.bits = 16;
-        stale_entry.true_peak_dbtp = None;
-        stale_entry.true_peak_meter = None;
+        let mut stale_entry = AlbumTrackAnalysis {
+            suggested: "null".to_string(),
+            rule: "rule_R_1x_clean".to_string(),
+            detector_version: DETECTOR_VERSION,
+            md5: Some(md5_to_hex(&md5)),
+            size: fsize,
+            mtime_unix_s: fmtime,
+            sample_rate: 44_100,
+            bits: 16,
+            true_peak_dbtp: None,
+            true_peak_meter: None,
+            ..Default::default()
+        };
         stale_entry.upsert_post_chain_peak(post_key, -5.0, false);
         ult.update_album_cache("main", "", "hot_cached_m_no_tp.flac", stale_entry);
 

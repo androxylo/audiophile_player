@@ -626,7 +626,7 @@ fn issue23_p3_select_ultimate_headroom_v2_binary_step_dac_margin_and_streaming_t
 
     let dm = ULTIMATE_DAC_MARGIN_DB;
     assert!(
-        dm >= 0.5 && dm <= 1.5,
+        (0.5..=1.5).contains(&dm),
         "unexpected ULTIMATE_DAC_MARGIN_DB={dm}"
     );
 

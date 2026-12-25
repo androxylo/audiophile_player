@@ -351,6 +351,7 @@ impl CaptureStreamAccumulator {
 
 /// Decode a raw WASAPI capture packet (IEEE float32, PCM16, PCM24 packed, PCM24-in-32, or PCM32)
 /// into mono `f64` samples (taking `channel_idx`, clamped to `channels - 1`), updating peak & clip counters.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_capture_packet_to_mono_f64(
     bytes: &[u8],
     frames: usize,

@@ -89,14 +89,13 @@ fn detect_install_kind_for_exe(exe: Option<&Path>) -> &'static str {
             }
         }
         let lower = exe.to_string_lossy().to_ascii_lowercase();
-        if let Some(parent) = exe.parent() {
-            if parent.join("unins000.exe").is_file()
+        if let Some(parent) = exe.parent()
+            && (parent.join("unins000.exe").is_file()
                 || lower.contains("\\program files\\audiophile player\\")
-                || lower.contains("\\program files (x86)\\audiophile player\\")
+                || lower.contains("\\program files (x86)\\audiophile player\\"))
             {
                 return "setup";
             }
-        }
         if lower.contains("\\target\\release\\") || lower.contains("\\target\\debug\\") {
             return "source";
         }
@@ -258,8 +257,8 @@ fn evaluate_autostart_status(
             "Run `audiophile-player --tray-autostart off` (or toggle Start with Windows in the tray menu)",
         );
     }
-    if let Some(cur) = current_exe {
-        if normalize_win_path_key(&target) != normalize_win_path_key(cur) {
+    if let Some(cur) = current_exe
+        && normalize_win_path_key(&target) != normalize_win_path_key(cur) {
             return DoctorCheck::fail(
                 "tray_autostart",
                 "warn",
@@ -268,7 +267,6 @@ fn evaluate_autostart_status(
                 "Toggle Start with Windows in the tray menu or run `audiophile-player --tray-autostart on` from the copy you want to use",
             );
         }
-    }
     DoctorCheck::pass("tray_autostart", format!("enabled -> {}", target.display()))
 }
 

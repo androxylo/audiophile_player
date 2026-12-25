@@ -211,24 +211,22 @@ pub fn contains_unquoted_yaml_special(line: &str) -> bool {
             in_single = !in_single;
             continue;
         }
-        if !in_double && !in_single && matches!(ch, '!' | '&' | '*') {
-            if i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'{' | b'[') {
+        if !in_double && !in_single && matches!(ch, '!' | '&' | '*')
+            && (i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'{' | b'[')) {
                 // YAML 1.2 anchors (`&name`) and aliases (`*name`) must be immediately followed by
                 // a non-whitespace, non-flow-indicator character; standalone `" & "` (e.g.
                 // `Simon & Garfunkel:`) or `" * "` are plain scalar text, not anchors/aliases.
                 if ch == '!' {
                     return true;
                 }
-                if let Some(&next) = bytes.get(i + 1) {
-                    if !matches!(
+                if let Some(&next) = bytes.get(i + 1)
+                    && !matches!(
                         next,
                         b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
                     ) {
                         return true;
                     }
-                }
             }
-        }
     }
     false
 }

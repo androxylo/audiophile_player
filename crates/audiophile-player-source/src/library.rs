@@ -122,11 +122,10 @@ pub fn is_remote_network_dir(dir: &Path) -> bool {
             if let Some(d) = drive_byte {
                 static DRIVE_REMOTE_CACHE: OnceLock<Mutex<HashMap<u8, bool>>> = OnceLock::new();
                 let cache = DRIVE_REMOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-                if let Ok(guard) = cache.lock() {
-                    if let Some(&is_remote) = guard.get(&d) {
+                if let Ok(guard) = cache.lock()
+                    && let Some(&is_remote) = guard.get(&d) {
                         return is_remote;
                     }
-                }
                 const DRIVE_REMOTE: u32 = 4;
                 unsafe extern "system" {
                     fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
@@ -250,11 +249,11 @@ fn consume_ascii_digits(
 pub fn natural_path_cmp(a: &Path, b: &Path) -> CmpOrdering {
     let na = a
         .file_name()
-        .unwrap_or_else(|| a.as_os_str())
+        .unwrap_or(a.as_os_str())
         .to_string_lossy();
     let nb = b
         .file_name()
-        .unwrap_or_else(|| b.as_os_str())
+        .unwrap_or(b.as_os_str())
         .to_string_lossy();
     natural_str_cmp(&na, &nb).then_with(|| a.as_os_str().cmp(b.as_os_str()))
 }
@@ -932,7 +931,7 @@ fn next_entropy_seed(salt: u64) -> u64 {
 }
 
 /// Deterministically pick a track from `files` given an explicit `seed` (ideal for TDD).
-pub fn pick_random_flac_with_seed<'a>(files: &'a [PathBuf], seed: u64) -> Option<&'a PathBuf> {
+pub fn pick_random_flac_with_seed(files: &[PathBuf], seed: u64) -> Option<&PathBuf> {
     if files.is_empty() {
         return None;
     }
@@ -941,7 +940,7 @@ pub fn pick_random_flac_with_seed<'a>(files: &'a [PathBuf], seed: u64) -> Option
 }
 
 /// Pick a random track from `files` seeded from high-resolution wall-clock time & PID.
-pub fn pick_random_flac<'a>(files: &'a [PathBuf]) -> Option<&'a PathBuf> {
+pub fn pick_random_flac(files: &[PathBuf]) -> Option<&PathBuf> {
     if files.is_empty() {
         return None;
     }

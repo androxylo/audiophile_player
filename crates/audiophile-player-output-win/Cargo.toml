@@ -47,6 +47,11 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 audiophile-player-source = { path = "../audiophile-player-source" }
+audiophile-player-testkit = { path = "../audiophile-player-testkit" }
+
+[[test]]
+name = "corpus_wire_roundtrip"
+required-features = ["verify"]
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"

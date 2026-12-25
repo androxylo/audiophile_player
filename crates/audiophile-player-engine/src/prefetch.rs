@@ -84,6 +84,7 @@ impl Drop for PinGuard {
 
 /// Ordered stream events flowing from the DSP Producer into the WDM-KS Consumer.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {
     /// Marks the start of a track/stream (carries output sample rate & pipeline metadata).
     TrackStart {
@@ -241,7 +242,7 @@ impl BufferInner {
             std::mem::swap(&mut out, &mut self.deferred_guards);
             out
         } else {
-            self.deferred_guards.drain(..).collect()
+            std::mem::take(&mut self.deferred_guards)
         };
         let d = if self.deferred_drops.is_empty() {
             Vec::new()
@@ -250,7 +251,7 @@ impl BufferInner {
             std::mem::swap(&mut out, &mut self.deferred_drops);
             out
         } else {
-            self.deferred_drops.drain(..).collect()
+            std::mem::take(&mut self.deferred_drops)
         };
         (g, d)
     }
@@ -287,7 +288,7 @@ impl BufferInner {
         let mut guards: Vec<PinGuard> = if self.deferred_guards.is_empty() {
             Vec::new()
         } else {
-            self.deferred_guards.drain(..).collect()
+            std::mem::take(&mut self.deferred_guards)
         };
         // Remove and unlock ONLY guards for queued blocks (any block currently in-flight on the RT
         // DMA thread was already popped out of `self.events`, so its guard remains safely pinned
@@ -303,9 +304,9 @@ impl BufferInner {
         let drops: Vec<InterleavedInt32Buffer> = if self.deferred_drops.is_empty() {
             Vec::new()
         } else {
-            self.deferred_drops.drain(..).collect()
+            std::mem::take(&mut self.deferred_drops)
         };
-        let transitions = self.completed_transitions.drain(..).collect();
+        let transitions = std::mem::take(&mut self.completed_transitions);
         FlushPayload {
             epoch: self.epoch,
             guards,
@@ -360,6 +361,7 @@ pub struct BoundedBlockStreamBuffer {
     #[cfg(test)]
     test_on_lock: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     test_on_unlock: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
     #[cfg(test)]
     test_on_free_phase: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -540,11 +542,9 @@ impl BoundedBlockStreamBuffer {
         if st.epoch == expected_epoch {
             if skip_front_track_start
                 && matches!(st.events.front(), Some((StreamEvent::TrackStart { .. }, _)))
-            {
-                if let Some((StreamEvent::TrackStart { path, .. }, _)) = st.pop_front_event() {
+                && let Some((StreamEvent::TrackStart { path, .. }, _)) = st.pop_front_event() {
                     skipped_front_path = Some(path);
                 }
-            }
             if let Some(next_idx) = st.events.iter().position(|(ev, _)| {
                 matches!(
                     ev,
@@ -1332,11 +1332,10 @@ mod tests {
         let buf_weak = Arc::downgrade(&buf);
         let flag = Arc::clone(&saw_unlocked);
         *buf.test_on_lock.lock().unwrap() = Some(Arc::new(move || {
-            if let Some(b) = buf_weak.upgrade() {
-                if b.inner.try_lock().is_ok() {
+            if let Some(b) = buf_weak.upgrade()
+                && b.inner.try_lock().is_ok() {
                     flag.store(true, Ordering::SeqCst);
                 }
-            }
         }));
 
         let ep = buf.current_epoch();

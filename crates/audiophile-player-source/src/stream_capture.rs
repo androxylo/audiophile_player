@@ -99,12 +99,15 @@ pub trait CaptureTransport: Send {
     fn read_pcm(&mut self, io_buf: &mut [u8]) -> Result<(ApPcmChunkHeader, usize), CaptureError>;
 }
 
+type SharedTransportInner = Arc<Mutex<Option<Box<dyn CaptureTransport>>>>;
+type StashedCaptureChunk = Arc<Mutex<Option<(ApPcmChunkHeader, Vec<u8>)>>>;
+
 /// Shared handle wrapper + one-chunk generation-boundary stash (Review #8 B2) + consumption/pause
 /// coordination atomics (Review #8 B1/B5).
 #[derive(Clone)]
 pub struct SharedCaptureTransport {
-    inner: Arc<Mutex<Option<Box<dyn CaptureTransport>>>>,
-    stash: Arc<Mutex<Option<(ApPcmChunkHeader, Vec<u8>)>>>,
+    inner: SharedTransportInner,
+    stash: StashedCaptureChunk,
     /// Generation currently being actively consumed by the engine producer (`0` = not consuming).
     active_generation: Arc<AtomicU32>,
     /// Generation explicitly paused or preempted by the user (`0` = none), so monitor retries
@@ -529,7 +532,7 @@ pub fn decode_integer_pcm_to_f64(
 ) -> Result<usize, String> {
     validate_stream_format(fmt)?;
     let frame_bytes = (fmt.channels as usize) * (fmt.bits_per_sample as usize) / 8;
-    if raw.len() % frame_bytes != 0 {
+    if !raw.len().is_multiple_of(frame_bytes) {
         return Err(format!(
             "partial PCM frame: {} bytes is not a multiple of {frame_bytes}",
             raw.len()
@@ -542,7 +545,7 @@ pub fn decode_integer_pcm_to_f64(
     let before = left.len();
     match fmt.bits_per_sample {
         16 => {
-            for frame in raw.chunks_exact(4) {
+            for frame in raw.as_chunks::<4>().0 {
                 let l = i16::from_le_bytes([frame[0], frame[1]]) as f64 * INV_16;
                 let r = i16::from_le_bytes([frame[2], frame[3]]) as f64 * INV_16;
                 left.push(l);
@@ -550,7 +553,7 @@ pub fn decode_integer_pcm_to_f64(
             }
         }
         24 => {
-            for frame in raw.chunks_exact(6) {
+            for frame in raw.as_chunks::<6>().0 {
                 let l_i32 = i32::from_le_bytes([0, frame[0], frame[1], frame[2]]) >> 8;
                 let r_i32 = i32::from_le_bytes([0, frame[3], frame[4], frame[5]]) >> 8;
                 left.push(l_i32 as f64 * INV_24);
@@ -558,7 +561,7 @@ pub fn decode_integer_pcm_to_f64(
             }
         }
         32 => {
-            for frame in raw.chunks_exact(8) {
+            for frame in raw.as_chunks::<8>().0 {
                 let l_i32 = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                 let r_i32 = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 left.push(l_i32 as f64 * INV_32);
@@ -778,12 +781,11 @@ fn drainer_loop(
     };
 
     // 1. Drain any stashed first chunk for this generation (Review #8 B2) before issuing new IOCTLs.
-    if let Some((hdr, bytes)) = transport.take_stash_for(generation) {
-        if let Err(err) = push_verified_chunk(&hdr, bytes) {
+    if let Some((hdr, bytes)) = transport.take_stash_for(generation)
+        && let Err(err) = push_verified_chunk(&hdr, bytes) {
             finish(CaptureEndReason::Error, Some(err));
             return;
         }
-    }
 
     loop {
         if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
@@ -1260,29 +1262,30 @@ mod tests {
     }
 
     fn exclusive_status(rate: u32, bits: u16, valid: u16, gen_id: u32) -> ApDriverStatus {
-        let mut st = ApDriverStatus::default();
-        st.stream_generation = gen_id;
-        st.stream_running = 1;
-        st.exclusive_verified = 1;
-        st.format = ApStreamFormat {
-            sample_rate: rate,
-            channels: 2,
-            bits_per_sample: bits,
-            valid_bits_per_sample: valid,
-            block_align: 2 * (bits / 8),
-            is_float: 0,
-            packet_size_bytes: 8192,
-            packet_count: 2,
-            reserved: 0,
-        };
-        st.create_proc = proc16("audiodg.exe");
-        st.alloc_proc = proc16("TIDALPlayer.ex");
-        st.run_proc = proc16("TIDALPlayer.ex");
-        st.packet_proc = proc16("TIDALPlayer.ex");
-        st.alloc_pid = 4242;
-        st.run_pid = 4242;
-        st.packet_pid = 4242;
-        st
+        ApDriverStatus {
+            stream_generation: gen_id,
+            stream_running: 1,
+            exclusive_verified: 1,
+            format: ApStreamFormat {
+                sample_rate: rate,
+                channels: 2,
+                bits_per_sample: bits,
+                valid_bits_per_sample: valid,
+                block_align: 2 * (bits / 8),
+                is_float: 0,
+                packet_size_bytes: 8192,
+                packet_count: 2,
+                reserved: 0,
+            },
+            create_proc: proc16("audiodg.exe"),
+            alloc_proc: proc16("TIDALPlayer.ex"),
+            run_proc: proc16("TIDALPlayer.ex"),
+            packet_proc: proc16("TIDALPlayer.ex"),
+            alloc_pid: 4242,
+            run_pid: 4242,
+            packet_pid: 4242,
+            ..Default::default()
+        }
     }
 
     #[test]

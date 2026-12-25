@@ -440,7 +440,7 @@ fn t12_upsampler_overshoot_table_bounds_all_archetypes_and_rate_families() {
         };
         let inv_i0 = 1.0 / bessel_i0(beta);
         let mut bank = vec![vec![0.0_f64; (2 * HALF_TAPS) as usize]; OS];
-        for p in 0..OS {
+        for (p, row) in bank.iter_mut().enumerate() {
             let frac = (p as f64) / (OS as f64);
             let mut sum = 0.0_f64;
             for (idx, k) in (-HALF_TAPS..HALF_TAPS).enumerate() {
@@ -456,10 +456,10 @@ fn t12_upsampler_overshoot_table_bounds_all_archetypes_and_rate_families() {
                 } else {
                     bessel_i0(beta * (1.0 - r * r).sqrt()) * inv_i0
                 };
-                bank[p][idx] = sinc * w;
-                sum += bank[p][idx];
+                row[idx] = sinc * w;
+                sum += row[idx];
             }
-            for c in &mut bank[p] {
+            for c in row.iter_mut() {
                 *c /= sum;
             }
         }
@@ -469,8 +469,7 @@ fn t12_upsampler_overshoot_table_bounds_all_archetypes_and_rate_families() {
         let end = n.saturating_sub((HALF_TAPS as usize) + 8);
         for i in start..end {
             peak = peak.max(samples[i].abs());
-            for p in 1..OS {
-                let coeffs = &bank[p];
+            for coeffs in bank.iter().skip(1) {
                 let mut acc = 0.0_f64;
                 let base = (i as isize) - HALF_TAPS;
                 for (j, &c) in coeffs.iter().enumerate() {

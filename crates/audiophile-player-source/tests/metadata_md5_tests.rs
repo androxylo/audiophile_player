@@ -172,7 +172,7 @@ FILE \"disc.flac\" WAVE
 #[test]
 fn corrupted_truncated_flac_never_emits_computed_md5() {
     let path = temp_flac_path("corrupt_md5");
-    let samples: Vec<i32> = (0..16_384).map(|i| ((i * 7919) % 20_000) as i32).collect();
+    let samples: Vec<i32> = (0..16_384).map(|i| (i * 7919) % 20_000).collect();
     write_test_flac(&path, 44_100, 16, 2, &samples, &[], None);
 
     // Corrupt trailing audio bytes so CRC/frame decode fails.

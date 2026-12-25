@@ -770,8 +770,8 @@ impl UpsamplerPicker {
             filter_reason
         };
 
-        if filter == FilterArchetype::SimpleTest {
-            if let UpsampleRatio::Integer(r) = ratio {
+        if filter == FilterArchetype::SimpleTest
+            && let UpsampleRatio::Integer(r) = ratio {
                 let mult = r as usize;
                 match simple_test_taps_per_phase(mult, self.policy.max_taps) {
                     None => {
@@ -790,7 +790,6 @@ impl UpsamplerPicker {
                     Some(_) => {}
                 }
             }
-        }
 
         SelectedDspPlan {
             source_rate_hz: source.sample_rate_hz,
@@ -819,6 +818,7 @@ impl UpsamplerPicker {
 ///   genres and bit depths: `-14.6 dB` in-band @ 384k, `-6.5 dB` 20–40k, `+6 dB` ultrasonic ceiling,
 ///   minimal `1.21 LSB` R-2R code activity, safe for NOS multibit DACs and wideband amps).
 /// - Non-`8fS` rates (e.g. `--filter null` at 44.1–192 kHz) -> `TpdfDither`.
+///
 /// Higher-order shapers (`ns-sharp-5`, `ns-smooth-15`, `ns-wide-9`) and flat `tpdf` remain explicit overrides.
 fn auto_select_shaper(
     source: &TrackSourceInfo,
@@ -958,8 +958,8 @@ fn resolve_ultimate_filter_choice(
         _ => false,
     };
 
-    if phase_beats_filter {
-        if let Some(ref phase_ev) = fused.phase_override {
+    if phase_beats_filter
+        && let Some(ref phase_ev) = fused.phase_override {
             match phase_ev.value {
                 PhaseTagOverride::Minimum => {
                     return (
@@ -980,7 +980,6 @@ fn resolve_ultimate_filter_choice(
                 PhaseTagOverride::Linear => {}
             }
         }
-    }
 
     if let Some(ref uf) = fused.user_filter {
         match FilterArchetype::from_str(&uf.value) {
@@ -1311,7 +1310,7 @@ pub fn select_ultimate_plan(
             suggested_rule: "short_track_bypass".to_string(),
             fired_rules: vec!["M3(<30 s)".to_string()],
             short_track_bypass: true,
-            peak_meta: fused.peak_meta.clone(),
+            peak_meta: fused.peak_meta,
             warnings,
         });
     }
@@ -1450,7 +1449,7 @@ pub fn select_ultimate_plan(
         suggested_rule,
         fired_rules,
         short_track_bypass: false,
-        peak_meta: fused.peak_meta.clone(),
+        peak_meta: fused.peak_meta,
         warnings,
     })
 }
@@ -1543,8 +1542,8 @@ pub fn resolve_active_selection(
         genre_rules,
         used_cached_wt,
     )?;
-    if fused.apodizing.source == EvidenceSource::User {
-        if let Ok(sug_sel) = resolve_machine_suggestion(
+    if fused.apodizing.source == EvidenceSource::User
+        && let Ok(sug_sel) = resolve_machine_suggestion(
             spec,
             is_streaming_source,
             duration_s_hint,
@@ -1559,7 +1558,6 @@ pub fn resolve_active_selection(
             selection.suggested_filter = sug_sel.plan.filter;
             selection.suggested_rule = sug_sel.winning_rule;
         }
-    }
     Ok(selection)
 }
 
@@ -1793,15 +1791,19 @@ mod throughput_tests {
         use audiophile_player_core::metadata::{GenreClass, TrackMetadata};
         use audiophile_player_core::user_filters::ResolvedUserOverrides;
 
-        let mut meta = TrackMetadata::default();
-        meta.genre_class = GenreClass::Classical;
+        let meta = TrackMetadata {
+            genre_class: GenreClass::Classical,
+            ..Default::default()
+        };
 
-        let mut ov = ResolvedUserOverrides::default();
-        ov.filter = Some((
-            "gauss-long-lp".to_string(),
-            UserFilterProvenance::Folder,
-            "my-filters.yaml folders:main:Classical/Mahler".to_string(),
-        ));
+        let ov = ResolvedUserOverrides {
+            filter: Some((
+                "gauss-long-lp".to_string(),
+                UserFilterProvenance::Folder,
+                "my-filters.yaml folders:main:Classical/Mahler".to_string(),
+            )),
+            ..Default::default()
+        };
         let wt = CachedWholeTrackEvidence::default().with_user_overrides(&ov);
         let fused = fuse_track_evidence(
             44_100,

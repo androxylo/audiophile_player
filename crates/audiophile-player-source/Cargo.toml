@@ -32,6 +32,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
 ] }
 
+[dev-dependencies]
+audiophile-player-testkit = { path = "../audiophile-player-testkit" }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography"] }
 

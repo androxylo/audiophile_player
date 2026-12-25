@@ -305,16 +305,16 @@ fn section1_fft_upsampler_handles_multipartition_and_causal_minimum_phase_banks(
     let ratio = 4usize;
     let m = 48usize;
     let mut bank = vec![vec![0.0_f64; m]; ratio];
-    for p in 0..ratio {
+    for (p, row) in bank.iter_mut().enumerate() {
         let mut sum = 0.0;
-        for i in 0..m {
+        for (i, slot) in row.iter_mut().enumerate() {
             // Causal exponentially damped oscillatory prototype (non-symmetric!).
             let d = (m - 1 - i) as f64 + (p as f64) / (ratio as f64);
             let v = (-0.18 * d).exp() * (0.37 * d + 0.1 * (p as f64)).cos();
-            bank[p][i] = v;
+            *slot = v;
             sum += v;
         }
-        for v in &mut bank[p] {
+        for v in row.iter_mut() {
             *v /= sum;
         }
     }
@@ -404,15 +404,15 @@ fn section1_fft_upsampler_handles_multipartition_and_causal_minimum_phase_banks(
     let mut sparse_bank = vec![vec![0.0_f64; m_big]; ratio_big];
     // Place known taps near start, middle, and far tail across multiple partitions.
     let tap_positions = [3usize, 12_345, m_half_big, 55_555, m_big - 2];
-    for p in 0..ratio_big {
+    for (p, row) in sparse_bank.iter_mut().enumerate() {
         let mut s = 0.0;
         for (idx, &pos) in tap_positions.iter().enumerate() {
             let w = (0.5_f64).powi((idx as i32) + 1) * (1.0 + 0.05 * (p as f64));
-            sparse_bank[p][pos] = w;
+            row[pos] = w;
             s += w;
         }
         for &pos in &tap_positions {
-            sparse_bank[p][pos] /= s;
+            row[pos] /= s;
         }
     }
     let big_id = FilterIdentity {

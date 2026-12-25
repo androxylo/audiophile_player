@@ -872,7 +872,7 @@ fn blocks_loopback_link_local_and_redirect_ssrf_by_default() {
         format!("http://{addr}/secret"),
         format!("http://localhost:{}/secret", addr.port()),
         format!("http://2130706433:{}/secret", addr.port()),
-        format!("http://169.254.169.254/latest/meta-data/"),
+        "http://169.254.169.254/latest/meta-data/".to_string(),
         format!("https://{addr}/secret"),
         format!("https://localhost:{}/secret", addr.port()),
         format!("https://2130706433:{}/secret", addr.port()),

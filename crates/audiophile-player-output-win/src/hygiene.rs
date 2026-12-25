@@ -59,10 +59,16 @@ fn avrt_api() -> Option<&'static AvrtApi> {
             unsafe { GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast()) }?;
         Some(AvrtApi {
             set_chars: unsafe {
-                core::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym)
+                core::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvSetMmThreadCharacteristicsWFn,
+                >(set_sym)
             },
             revert: unsafe {
-                core::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(rev_sym)
+                core::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvRevertMmThreadCharacteristicsFn,
+                >(rev_sym)
             },
         })
     })

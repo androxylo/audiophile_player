@@ -80,7 +80,7 @@ fn wavert_frame_pump_writes_exact_int32_bytes_and_zero_pads_tail() {
     ];
     let mut pump = WaveRtFramePump::new(&frames, DacWireFormat::Int32);
     // Cyclic buffer holding 2 frames per half (16 bytes per half, 32 bytes total).
-    let mut ring = vec![0xAA_u8; 32];
+    let mut ring = [0xAA_u8; 32];
 
     let n0 = pump.fill_slice(&mut ring[0..16]);
     assert_eq!(n0, 2);
@@ -304,7 +304,7 @@ fn wavert_frame_pump_dithers_reduced_depths_and_zeros_int24_in_32_low_byte() {
             "TPDF dither must stay within ±2 LSB of input, got {l_q:#x}"
         );
         // Full-scale positive never wraps negative.
-        assert!(r >= 0x7FFF_FD00 && r <= 0x7FFF_FF00);
+        assert!((0x7FFF_FD00..=0x7FFF_FF00).contains(&r));
         distinct_l.insert(l_q);
         sum_l += (l_q - 0x123456) as f64;
     }
@@ -1095,11 +1095,7 @@ fn wavert_loop_controller_reestimates_lag_after_late_or_stale_first_wake() {
         ctrl.prefill(&mut ring, &mut pump).unwrap();
 
         // Wake 1: 14 ms late (t = 64 ms), real DMA = 4096 (half 1), reports 3136.
-        let pos1 = if wrap_mode == PositionWrapMode::Modular {
-            3136 % 6400
-        } else {
-            3136
-        };
+        let pos1 = 3136;
         let (h1, out1) = ctrl
             .on_notification_at(
                 &mut ring,
@@ -1690,7 +1686,7 @@ fn review5_unavailable_anchor_tracks_plus_minus_100ppm_drift_over_20000_halves()
 
         let mut k: u64 = 1;
         while k <= 20_000 {
-            let is_coalesced = k > 100 && k % 2500 == 0;
+            let is_coalesced = k > 100 && k.is_multiple_of(2500);
             if is_coalesced {
                 k += 1; // miss 1 boundary, wake lands 0.2 ms after boundary k
             }

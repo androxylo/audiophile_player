@@ -533,7 +533,7 @@ pub fn load_stereo_wav(path: &Path) -> Result<StereoImpulseWav, String> {
 
     match (info.encoding, info.bits_per_sample) {
         (WavSampleEncoding::IeeeFloat, 32) => {
-            for frame in raw.chunks_exact(8) {
+            for frame in raw.as_chunks::<8>().0 {
                 let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as f64;
                 let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as f64;
                 if !l.is_finite() || !r.is_finite() {
@@ -547,7 +547,7 @@ pub fn load_stereo_wav(path: &Path) -> Result<StereoImpulseWav, String> {
             }
         }
         (WavSampleEncoding::IeeeFloat, 64) => {
-            for frame in raw.chunks_exact(16) {
+            for frame in raw.as_chunks::<16>().0 {
                 let l = f64::from_le_bytes(frame[0..8].try_into().unwrap());
                 let r = f64::from_le_bytes(frame[8..16].try_into().unwrap());
                 if !l.is_finite() || !r.is_finite() {
@@ -562,14 +562,14 @@ pub fn load_stereo_wav(path: &Path) -> Result<StereoImpulseWav, String> {
         }
         (WavSampleEncoding::PcmInt, 16) => {
             const SCALE: f64 = 1.0 / 32_768.0;
-            for frame in raw.chunks_exact(4) {
+            for frame in raw.as_chunks::<4>().0 {
                 left.push(i16::from_le_bytes([frame[0], frame[1]]) as f64 * SCALE);
                 right.push(i16::from_le_bytes([frame[2], frame[3]]) as f64 * SCALE);
             }
         }
         (WavSampleEncoding::PcmInt, 24) => {
             const SCALE: f64 = 1.0 / 8_388_608.0;
-            for frame in raw.chunks_exact(6) {
+            for frame in raw.as_chunks::<6>().0 {
                 let l = ((i32::from_le_bytes([0, frame[0], frame[1], frame[2]])) >> 8) as f64;
                 let r = ((i32::from_le_bytes([0, frame[3], frame[4], frame[5]])) >> 8) as f64;
                 left.push(l * SCALE);
@@ -578,7 +578,7 @@ pub fn load_stereo_wav(path: &Path) -> Result<StereoImpulseWav, String> {
         }
         (WavSampleEncoding::PcmInt, 32) => {
             const SCALE: f64 = 1.0 / 2_147_483_648.0;
-            for frame in raw.chunks_exact(8) {
+            for frame in raw.as_chunks::<8>().0 {
                 let l = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as f64;
                 let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as f64;
                 left.push(l * SCALE);
@@ -640,8 +640,8 @@ pub fn load_mono_wav(path: &Path) -> Result<MonoImpulseWav, String> {
     let mut samples = Vec::with_capacity(info.num_frames);
     match (info.encoding, info.bits_per_sample) {
         (WavSampleEncoding::IeeeFloat, 32) => {
-            for s in raw.chunks_exact(4) {
-                let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64;
+            for s in raw.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(*s) as f64;
                 if !v.is_finite() {
                     return Err(format!(
                         "non-finite float sample detected in WAV '{}'",
@@ -652,8 +652,8 @@ pub fn load_mono_wav(path: &Path) -> Result<MonoImpulseWav, String> {
             }
         }
         (WavSampleEncoding::IeeeFloat, 64) => {
-            for s in raw.chunks_exact(8) {
-                let v = f64::from_le_bytes(s.try_into().unwrap());
+            for s in raw.as_chunks::<8>().0 {
+                let v = f64::from_le_bytes(*s);
                 if !v.is_finite() {
                     return Err(format!(
                         "non-finite f64 sample detected in WAV '{}'",
@@ -665,21 +665,21 @@ pub fn load_mono_wav(path: &Path) -> Result<MonoImpulseWav, String> {
         }
         (WavSampleEncoding::PcmInt, 16) => {
             const SCALE: f64 = 1.0 / 32_768.0;
-            for s in raw.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([s[0], s[1]]) as f64 * SCALE);
+            for s in raw.as_chunks::<2>().0 {
+                samples.push(i16::from_le_bytes(*s) as f64 * SCALE);
             }
         }
         (WavSampleEncoding::PcmInt, 24) => {
             const SCALE: f64 = 1.0 / 8_388_608.0;
-            for s in raw.chunks_exact(3) {
+            for s in raw.as_chunks::<3>().0 {
                 let v = ((i32::from_le_bytes([0, s[0], s[1], s[2]])) >> 8) as f64;
                 samples.push(v * SCALE);
             }
         }
         (WavSampleEncoding::PcmInt, 32) => {
             const SCALE: f64 = 1.0 / 2_147_483_648.0;
-            for s in raw.chunks_exact(4) {
-                samples.push(i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64 * SCALE);
+            for s in raw.as_chunks::<4>().0 {
+                samples.push(i32::from_le_bytes(*s) as f64 * SCALE);
             }
         }
         (enc, bits) => {
@@ -2120,11 +2120,10 @@ impl RewConvolverFactory {
 
         {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(&rate_hz) {
-                if entry.key == key {
+            if let Some(entry) = guard.get(&rate_hz)
+                && entry.key == key {
                     return Ok(Arc::clone(&entry.ir));
                 }
-            }
         }
         {
             let failed = self.failed_cache.lock().unwrap_or_else(|e| e.into_inner());

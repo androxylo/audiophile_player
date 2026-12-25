@@ -458,11 +458,10 @@ pub fn run_tray_host(
     };
 
     // SingleInstanceGuard is now held by the engine thread; safe to rotate if player.log >= 1 MiB.
-    if let Some(ref mgr) = log_manager {
-        if let Ok(mut guard) = mgr.lock() {
+    if let Some(ref mgr) = log_manager
+        && let Ok(mut guard) = mgr.lock() {
             guard.rotate_if_needed();
         }
-    }
 
     // Run Win32 tray icon + hidden window message loop until Quit, stop, or session end.
     let loop_res = win32::run_message_loop(
@@ -607,6 +606,7 @@ mod win32 {
     const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     pub(super) struct NOTIFYICONDATAW {
         cb_size: u32,
         h_wnd: *mut c_void,
@@ -626,6 +626,7 @@ mod win32 {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     pub(super) struct WNDCLASSEXW {
         cb_size: u32,
         style: u32,
@@ -643,12 +644,14 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct POINT {
         x: i32,
         y: i32,
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct MSG {
         h_wnd: *mut c_void,
         message: u32,
@@ -659,6 +662,7 @@ mod win32 {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     pub(super) struct MENUITEMINFOW {
         cb_size: u32,
         f_mask: u32,
@@ -841,13 +845,8 @@ mod win32 {
 
     fn copy_wide_tip(dst: &mut [u16; 128], text: &str) {
         dst.fill(0);
-        let mut idx = 0usize;
-        for unit in text.encode_utf16() {
-            if idx >= 127 {
-                break;
-            }
+        for (idx, unit) in text.encode_utf16().take(127).enumerate() {
             dst[idx] = unit;
-            idx += 1;
         }
     }
 
@@ -1125,11 +1124,10 @@ mod win32 {
         match shared.issue_login_nonce() {
             Ok(nonce) => {
                 let ui_url = format!("{}/login?nonce={nonce}", base_url.trim_end_matches('/'));
-                if let Err(err) = crate::lifecycle::open_url_in_browser(&ui_url) {
-                    if let Some(lp) = log_path {
+                if let Err(err) = crate::lifecycle::open_url_in_browser(&ui_url)
+                    && let Some(lp) = log_path {
                         let _ = append_log_line(lp, &format!("[tray error] {}", err.message));
                     }
-                }
             }
             Err(err) => {
                 if let Some(lp) = log_path {
@@ -1244,11 +1242,10 @@ mod win32 {
             let ticks = self.log_check_ticks.get().wrapping_add(1);
             if ticks >= LOG_ROTATE_CHECK_EVERY_TICKS {
                 self.log_check_ticks.set(0);
-                if let Some(ref mgr) = self.log_manager {
-                    if let Ok(mut guard) = mgr.try_lock() {
+                if let Some(ref mgr) = self.log_manager
+                    && let Ok(mut guard) = mgr.try_lock() {
                         guard.rotate_if_needed();
                     }
-                }
             } else {
                 self.log_check_ticks.set(ticks);
             }
@@ -1369,12 +1366,11 @@ mod win32 {
                     }
                 }
                 IDM_OPEN_LOGS => {
-                    if let Some(ref lp) = self.log_path {
-                        if let Some(dir) = lp.parent() {
+                    if let Some(ref lp) = self.log_path
+                        && let Some(dir) = lp.parent() {
                             let _ = fs::create_dir_all(dir);
                             open_folder_in_explorer(dir);
                         }
-                    }
                 }
                 IDM_QUIT => {
                     self.controller.trigger(ShutdownSignal::ApiShutdown);
@@ -1545,7 +1541,7 @@ mod win32 {
             let small_icon = unsafe {
                 LoadImageW(
                     h_inst,
-                    1usize as *const u16,
+                    std::ptr::dangling::<u16>(),
                     IMAGE_ICON,
                     cx,
                     cy,

@@ -591,7 +591,7 @@ fn decodes_zero_residual_first_partition_rfc9639_frame() {
     // 1. Generate a valid 16-frame 16-bit stereo FLAC to obtain a real STREAMINFO header and
     //    valid FrameHeader matching its exact stream parameters.
     let seed_path = make_temp_flac_path("zero_part0_seed");
-    let seed_samples: Vec<i32> = (0..16 * 2).map(|i| 100 + (i as i32)).collect();
+    let seed_samples: Vec<i32> = (0..16 * 2).map(|i| 100 + i).collect();
     let mut enc = FlacSampleWriter::create(
         &seed_path,
         Options::default(),

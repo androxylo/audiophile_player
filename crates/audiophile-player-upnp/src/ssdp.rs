@@ -136,11 +136,10 @@ pub fn parse_msearch_request(packet: &str, udn: &str) -> Option<MatchedMSearch> 
             st = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("HOST") {
             host = Some(val.to_string());
-        } else if key.eq_ignore_ascii_case("MX") {
-            if let Ok(parsed) = val.parse::<u32>() {
+        } else if key.eq_ignore_ascii_case("MX")
+            && let Ok(parsed) = val.parse::<u32>() {
                 mx = Some(parsed.min(5) as u8);
             }
-        }
     }
     if !man_ok {
         return None;
@@ -174,16 +173,14 @@ pub fn match_msearch_request(packet: &str, udn: &str) -> Vec<String> {
 /// `127.0.0.1` on air-gapped / loopback-only hosts).
 pub fn detect_local_ipv4() -> Ipv4Addr {
     for target in ["192.0.2.1:80", "8.8.8.8:80", "10.255.255.1:80"] {
-        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-            if sock.connect(target).is_ok() {
-                if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
+        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            && sock.connect(target).is_ok()
+                && let Ok(SocketAddr::V4(local)) = sock.local_addr() {
                     let ip = *local.ip();
                     if !ip.is_unspecified() && !ip.is_loopback() {
                         return ip;
                     }
                 }
-            }
-        }
     }
     Ipv4Addr::LOCALHOST
 }
@@ -369,8 +366,8 @@ fn ssdp_loop(local_ip: Ipv4Addr, location_url: String, udn: String, stop: Arc<At
                     if !crate::gena::is_private_or_loopback(src.ip()) {
                         continue;
                     }
-                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                        if let Some(matched) = parse_msearch_request(text, &udn) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n])
+                        && let Some(matched) = parse_msearch_request(text, &udn) {
                             let is_local_host = matches!(src.ip(), IpAddr::V4(v4) if v4.is_loopback() || v4 == local_ip);
                             if is_local_host || matched.mx_secs == 0 {
                                 // Answer local host, unicast M-SEARCH, or MX: 0 promptly.
@@ -394,7 +391,6 @@ fn ssdp_loop(local_ip: Ipv4Addr, location_url: String, udn: String, stop: Arc<At
                                 ));
                             }
                         }
-                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
                 Err(_) => thread::sleep(Duration::from_millis(50)),

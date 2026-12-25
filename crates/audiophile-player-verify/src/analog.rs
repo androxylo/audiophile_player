@@ -190,7 +190,7 @@ pub fn find_alignment_lag(reference: &[f64], capture: &[f64]) -> isize {
     fwd.process(&mut r_buf);
     fwd.process(&mut c_buf);
     for i in 0..fft_len {
-        c_buf[i] = c_buf[i] * r_buf[i].conj();
+        c_buf[i] *= r_buf[i].conj();
     }
     inv.process(&mut c_buf);
 
@@ -244,9 +244,9 @@ fn fit_short_fir(reference: &[f64], capture: &[f64], taps: usize) -> Vec<f64> {
     for col in 0..taps {
         let mut piv = col;
         let mut max_v = a[col][col].abs();
-        for row in (col + 1)..taps {
-            if a[row][col].abs() > max_v {
-                max_v = a[row][col].abs();
+        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
+            if a_row[col].abs() > max_v {
+                max_v = a_row[col].abs();
                 piv = row;
             }
         }

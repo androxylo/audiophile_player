@@ -107,7 +107,7 @@ pub fn hot_isp_master(
     let mut right = Vec::with_capacity(n);
     for i in 0..n {
         let t = (i as f64) / fs;
-        let in_isp_burst = ((t * 2.0) as usize) % 2 == 0;
+        let in_isp_burst = ((t * 2.0) as usize).is_multiple_of(2);
         let v = if in_isp_burst {
             // Discrete samples are exact +-1.0, reconstructed continuous peak is sqrt(2) (+3.01 dBTP).
             ((2.0 * PI * 0.25 * (i as f64) + PI / 4.0).sin() * SQRT_2).clamp(-1.0, 1.0)

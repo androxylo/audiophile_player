@@ -67,6 +67,7 @@ version = "0.6.0"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-source",
+ "audiophile-player-testkit",
  "windows-sys",
 ]
 
@@ -76,6 +77,7 @@ version = "0.6.0"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-stream-protocol",
+ "audiophile-player-testkit",
  "flac-codec",
  "schannel",
  "windows-sys",
@@ -86,12 +88,17 @@ name = "audiophile-player-stream-protocol"
 version = "0.6.0"
 
 [[package]]
+name = "audiophile-player-testkit"
+version = "0.6.0"
+
+[[package]]
 name = "audiophile-player-upnp"
 version = "0.6.0"
 dependencies = [
  "audiophile-player-control",
  "audiophile-player-core",
  "audiophile-player-source",
+ "audiophile-player-testkit",
  "windows-sys",
 ]
 
@@ -103,6 +110,7 @@ dependencies = [
  "audiophile-player-dsp",
  "audiophile-player-output-win",
  "audiophile-player-source",
+ "audiophile-player-testkit",
  "rustfft",
 ]
 

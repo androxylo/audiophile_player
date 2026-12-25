@@ -67,15 +67,12 @@ pub fn is_legacy_schema_yaml(text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((k_raw, v_raw)) = split_yaml_key_val(trimmed) {
-            if let Ok(k) = parse_yaml_string(k_raw) {
-                if k == "schema" {
-                    if let Ok(ver) = v_raw.trim().parse::<u32>() {
+        if let Some((k_raw, v_raw)) = split_yaml_key_val(trimmed)
+            && let Ok(k) = parse_yaml_string(k_raw)
+                && k == "schema"
+                    && let Ok(ver) = v_raw.trim().parse::<u32>() {
                         return ver < FILTER_DB_SCHEMA_VERSION;
                     }
-                }
-            }
-        }
         break;
     }
     false
@@ -708,11 +705,11 @@ impl AlbumAnalysisFile {
         #[cfg(windows)]
         {
             let needle = file_name.to_lowercase();
-            return self
+            self
                 .tracks
                 .iter()
                 .find(|(k, _)| k.to_lowercase() == needle)
-                .map(|(_, v)| v);
+                .map(|(_, v)| v)
         }
         #[cfg(not(windows))]
         None
@@ -727,11 +724,11 @@ impl AlbumAnalysisFile {
         #[cfg(windows)]
         {
             let needle = file_name.to_lowercase();
-            return self
+            self
                 .tracks
                 .keys()
                 .find(|k| k.to_lowercase() == needle)
-                .cloned();
+                .cloned()
         }
         #[cfg(not(windows))]
         None
@@ -974,11 +971,10 @@ impl AlbumAnalysisFile {
                             format!("album YAML line {line_no}: invalid scanned_unix_s '{val}'")
                         })?;
                     }
-                    "tracks" => {
-                        if val != "{}" {
+                    "tracks"
+                        if val != "{}" => {
                             in_tracks = true;
                         }
-                    }
                     _ => {}
                 }
                 continue;
@@ -1074,11 +1070,10 @@ impl AlbumAnalysisFile {
                             }
                         }
                     }
-                    "post_chain_peaks" => {
-                        if val != "[]" {
+                    "post_chain_peaks"
+                        if val != "[]" => {
                             cur_subsection = "post_chain_peaks";
                         }
-                    }
                     _ => {}
                 }
                 continue;
@@ -1252,11 +1247,10 @@ impl RelinkReport {
                     "generated_unix_s" => {
                         out.generated_unix_s = val.parse().unwrap_or(0);
                     }
-                    "moves" => {
-                        if val != "[]" {
+                    "moves"
+                        if val != "[]" => {
                             in_moves = true;
                         }
-                    }
                     _ => {}
                 }
             } else if in_moves {
@@ -1424,21 +1418,19 @@ impl FilterDbStore {
 
     /// Default per-user central directory (`%APPDATA%\audiophile-player\filterdb`).
     pub fn default_dir() -> PathBuf {
-        if let Some(cfg) = PlayerConfig::default_user_config_path() {
-            if let Some(parent) = cfg.parent() {
+        if let Some(cfg) = PlayerConfig::default_user_config_path()
+            && let Some(parent) = cfg.parent() {
                 return parent.join("filterdb");
             }
-        }
         PathBuf::from("filterdb")
     }
 
     /// Default per-user choices file (`%APPDATA%\audiophile-player\my-filters.yaml`).
     pub fn default_choices_path() -> PathBuf {
-        if let Some(cfg) = PlayerConfig::default_user_config_path() {
-            if let Some(parent) = cfg.parent() {
+        if let Some(cfg) = PlayerConfig::default_user_config_path()
+            && let Some(parent) = cfg.parent() {
                 return parent.join("my-filters.yaml");
             }
-        }
         PathBuf::from("my-filters.yaml")
     }
 
@@ -1882,19 +1874,13 @@ impl FilterDbStore {
                 } else if p
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("yaml"))
-                {
-                    if let Ok(meta) = fs::metadata(&p) {
-                        if meta.len() <= MAX_ALBUM_YAML_BYTES as u64 {
-                            if let Ok(text) = fs::read_to_string(&p) {
-                                if !is_legacy_schema_yaml(&text) {
-                                    if let Ok(album) = AlbumAnalysisFile::from_yaml_str(&text) {
+                    && let Ok(meta) = fs::metadata(&p)
+                        && meta.len() <= MAX_ALBUM_YAML_BYTES as u64
+                            && let Ok(text) = fs::read_to_string(&p)
+                                && !is_legacy_schema_yaml(&text)
+                                    && let Ok(album) = AlbumAnalysisFile::from_yaml_str(&text) {
                                         out.push((p, album));
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
         out
@@ -1921,19 +1907,16 @@ fn is_stale_lock(lock_path: &Path) -> bool {
     // Review #9 U5: check owner PID FIRST — a live process holding a lock during a long scan is
     // NEVER stale even past 600 s! Only purge when the recorded PID is dead, or when no valid PID
     // exists and the lock mtime exceeds `STALE_LOCK_MAX_AGE_SECS`.
-    if let Ok(txt) = fs::read_to_string(lock_path) {
-        if let Some(pid_s) = txt
+    if let Ok(txt) = fs::read_to_string(lock_path)
+        && let Some(pid_s) = txt
             .split_whitespace()
             .find_map(|tok| tok.strip_prefix("pid="))
-        {
-            if let Ok(pid) = pid_s.parse::<u32>() {
+            && let Ok(pid) = pid_s.parse::<u32>() {
                 if pid == std::process::id() || is_process_alive(pid) {
                     return false;
                 }
                 return true;
             }
-        }
-    }
     let age_s = meta
         .modified()
         .ok()
@@ -2166,15 +2149,17 @@ mod tests {
 
         // Drop lock -> upsert succeeds and writes valid album YAML!
         drop(guard);
-        let mut track = AlbumTrackAnalysis::default();
-        track.suggested = "sinc-steep-4m".to_string();
-        track.rule = "rule_G_classical".to_string();
-        track.md5 = Some("11223344556677889900aabbccddeeff".to_string());
-        track.size = 12345;
-        track.mtime_unix_s = 1_700_000_000;
-        track.sample_peak = 0.5;
-        track.true_peak_dbtp = Some(-5.92);
-        track.true_peak_meter = Some(TRUE_PEAK_METER_8X_64.to_string());
+        let track = AlbumTrackAnalysis {
+            suggested: "sinc-steep-4m".to_string(),
+            rule: "rule_G_classical".to_string(),
+            md5: Some("11223344556677889900aabbccddeeff".to_string()),
+            size: 12345,
+            mtime_unix_s: 1_700_000_000,
+            sample_peak: 0.5,
+            true_peak_dbtp: Some(-5.92),
+            true_peak_meter: Some(TRUE_PEAK_METER_8X_64.to_string()),
+            ..Default::default()
+        };
         let wrote2 = store
             .upsert_track_nonblocking("main", "Jazz/Album", "01.flac", 7, track)
             .unwrap();
@@ -2188,15 +2173,17 @@ mod tests {
         );
 
         // Upserting a 4x measurement for the same audio MUST NOT downgrade tp8x-64!
-        let mut track_4x = AlbumTrackAnalysis::default();
-        track_4x.suggested = "sinc-steep-4m".to_string();
-        track_4x.rule = "rule_G_classical".to_string();
-        track_4x.md5 = Some("11223344556677889900aabbccddeeff".to_string());
-        track_4x.size = 12345;
-        track_4x.mtime_unix_s = 1_700_000_000;
-        track_4x.sample_peak = 0.49;
-        track_4x.true_peak_dbtp = Some(-6.30);
-        track_4x.true_peak_meter = Some(TRUE_PEAK_METER_4X_12.to_string());
+        let track_4x = AlbumTrackAnalysis {
+            suggested: "sinc-steep-4m".to_string(),
+            rule: "rule_G_classical".to_string(),
+            md5: Some("11223344556677889900aabbccddeeff".to_string()),
+            size: 12345,
+            mtime_unix_s: 1_700_000_000,
+            sample_peak: 0.49,
+            true_peak_dbtp: Some(-6.30),
+            true_peak_meter: Some(TRUE_PEAK_METER_4X_12.to_string()),
+            ..Default::default()
+        };
         let merged = store
             .upsert_track_nonblocking("main", "Jazz/Album", "01.flac", 8, track_4x)
             .unwrap()

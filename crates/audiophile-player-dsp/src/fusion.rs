@@ -376,11 +376,10 @@ pub fn fuse_track_evidence(
 ) -> FusedTrackEvidence {
     let mut notices = Vec::new();
     let ignore_user = cached_wt.is_some_and(|c| c.ignore_user_overrides);
-    if !ignore_user {
-        if let Some(c) = cached_wt {
+    if !ignore_user
+        && let Some(c) = cached_wt {
             notices.extend(c.user_warnings.iter().cloned());
         }
-    }
     // Gate detector-result lookups on `results_current` so stale entries never mask fresh
     // W30 / whole-track analysis, while `peak_current` independently gates audio-identity-only
     // peak measurements (Issue #23 P1 / K5) and `cached_wt` still provides `user:` overrides.
@@ -393,14 +392,14 @@ pub fn fuse_track_evidence(
     let mut stale_peak_tag_detail = None;
     let mut w30_peak_lower_bound_dbtp = None;
 
-    if let Some(wt) = wt_peak {
-        if let Some(wt_tp_db) = wt.true_peak_dbtp {
+    if let Some(wt) = wt_peak
+        && let Some(wt_tp_db) = wt.true_peak_dbtp {
             peak_meta = peak_meta.with_full_scan_true_peak_dbtp(wt_tp_db);
             // Issue #23 §3.3 + Review #10 HP-12: E4 cached whole-track peak unconditionally wins;
             // compare TruePeak tags against cached true peak, SamplePeak tags against cached
             // sample peak, and skip album-peak-only tags.
-            if let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits) {
-                if cp.source_tag != "REPLAYGAIN_ALBUM_PEAK" {
+            if let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits)
+                && cp.source_tag != "REPLAYGAIN_ALBUM_PEAK" {
                     let measured_opt = match cp.kind {
                         PeakKind::TruePeak => Some((wt_tp_db, "cached true peak", "dBTP")),
                         PeakKind::SamplePeak => wt
@@ -419,16 +418,14 @@ pub fn fuse_track_evidence(
                         }
                     }
                 }
-            }
         }
-    }
 
     // Disprove stale Vorbis peak tags if the 30 s window provably exceeds them.
     // Review #10 HP-20: condition ONLY on `full_scan_true_peak_linear.is_none()` so a cached
     // entry without an accurate true peak never skips W30 stale-tag validation.
-    if peak_meta.full_scan_true_peak_linear.is_none() {
-        if let Some(w) = window {
-            if let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits) {
+    if peak_meta.full_scan_true_peak_linear.is_none()
+        && let Some(w) = window
+            && let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits) {
                 let lb = if w.true_peak_dbtp.is_finite() {
                     w.true_peak_dbtp.max(cp.dbfs)
                 } else {
@@ -463,8 +460,6 @@ pub fn fuse_track_evidence(
                     }
                 }
             }
-        }
-    }
 
     // --- User filter & phase overrides (`my-filters.yaml` > `AP_FILTER` / `AP_PHASE`, skipped in `suggested` mode) ---
     let (user_filter, user_filter_provenance) = if ignore_user {
@@ -476,17 +471,15 @@ pub fn fuse_track_evidence(
         let detail = cached_wt
             .and_then(|c| c.user_filter_detail.clone())
             .unwrap_or_else(|| format!("YAML user.filter={uf}"));
-        if prov != UserFilterProvenance::Tag {
-            if let Some(ref tag_f) = track_meta.ap_filter {
-                if !tag_f.eq_ignore_ascii_case(uf)
+        if prov != UserFilterProvenance::Tag
+            && let Some(ref tag_f) = track_meta.ap_filter
+                && !tag_f.eq_ignore_ascii_case(uf)
                     && !notices.iter().any(|n| n.contains("wins over AP_FILTER"))
                 {
                     notices.push(format!(
                         "filter override conflict: {detail} wins over AP_FILTER='{tag_f}'"
                     ));
                 }
-            }
-        }
         (
             Some(Evidence::new(uf.clone(), EvidenceSource::User, detail)),
             Some(prov),
@@ -552,14 +545,13 @@ pub fn fuse_track_evidence(
             "CUESHEET track 1 FLAGS PRE".to_string(),
         )
     } else {
-        if let Some(w) = window {
-            if w.pre_emphasis_shelf_suspected && track_meta.is_pre_emphasis_era_cd() {
+        if let Some(w) = window
+            && w.pre_emphasis_shelf_suspected && track_meta.is_pre_emphasis_era_cd() {
                 notices.push(
                     "bright HF shelf on 1982–1989 CD without CUESHEET flag; consider tagging AP_DEEMPHASIS=1 (not auto-applied)"
                         .to_string(),
                 );
             }
-        }
         Evidence::new(false, EvidenceSource::Default, "no pre-emphasis flag")
     };
     if track_meta.cuesheet_mixed_emphasis {
@@ -795,13 +787,12 @@ pub fn fuse_track_evidence(
     let eff_bits = wt_results
         .and_then(|c| c.effective_bits)
         .or_else(|| window.map(|w| w.effective_bits));
-    if let Some(eb) = eff_bits {
-        if eb > 0 && eb + 2 <= container_bits {
+    if let Some(eb) = eff_bits
+        && eb > 0 && eb + 2 <= container_bits {
             notices.push(format!(
                 "Rule B: {eb}-bit effective content in {container_bits}-bit container"
             ));
         }
-    }
 
     // --- Row 10: Lossy origin (report only) ---
     let w_lossy = window.is_some_and(|w| w.lossy_origin_suspected);
@@ -899,23 +890,27 @@ mod tests {
 
     #[test]
     fn suggested_only_ignores_user_overrides_and_ap_tags_but_keeps_cuesheet_preemphasis() {
-        let mut meta = TrackMetadata::default();
-        meta.ap_filter = Some("short-mp".to_string());
-        meta.ap_phase = Some(PhaseTagOverride::Minimum);
-        meta.ap_apodizing = Some(true);
-        meta.cuesheet_pre_emphasis = true;
+        let meta = TrackMetadata {
+            ap_filter: Some("short-mp".to_string()),
+            ap_phase: Some(PhaseTagOverride::Minimum),
+            ap_apodizing: Some(true),
+            cuesheet_pre_emphasis: true,
+            ..Default::default()
+        };
 
-        let mut ov = ResolvedUserOverrides::default();
-        ov.filter = Some((
-            "gauss-long-lp".to_string(),
-            UserFilterProvenance::Folder,
-            "my-filters.yaml folders:main:Jazz".to_string(),
-        ));
-        ov.phase = Some((
-            PhaseTagOverride::Intermediate,
-            UserFilterProvenance::Track,
-            "my-filters.yaml phase=ip".to_string(),
-        ));
+        let ov = ResolvedUserOverrides {
+            filter: Some((
+                "gauss-long-lp".to_string(),
+                UserFilterProvenance::Folder,
+                "my-filters.yaml folders:main:Jazz".to_string(),
+            )),
+            phase: Some((
+                PhaseTagOverride::Intermediate,
+                UserFilterProvenance::Track,
+                "my-filters.yaml phase=ip".to_string(),
+            )),
+            ..Default::default()
+        };
 
         // Mine mode applies folder override and user phase
         let wt_mine = CachedWholeTrackEvidence::default().with_user_overrides(&ov);

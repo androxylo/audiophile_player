@@ -31,6 +31,7 @@ use audiophile_player_dsp::selector::{
 use audiophile_player_dsp::worker_pool::with_force_sequential;
 use audiophile_player_output_win::wdm_ks::WaveRtFramePump;
 use audiophile_player_source::flac::decode_flac_full_memory;
+use audiophile_player_testkit::{Source as CorpusSource, corpus_with_limit};
 use audiophile_player_verify::metrics::band_residual_db;
 use audiophile_player_verify::pick::{bundled_fixture_path, random_chunk_sizes};
 use audiophile_player_verify::reference::brickwall_fft;
@@ -45,6 +46,41 @@ fn load_fixture_excerpt(seconds: f64) -> (StreamSpec, Vec<f64>, Vec<f64>) {
         decoded.audio.left[..take].to_vec(),
         decoded.audio.right[..take].to_vec(),
     )
+}
+
+/// Load a corpus excerpt (1 file when `AP_CORPUS_DIR` / `AP_CORPUS_FILE` is set) or fall back
+/// identically to the bundled Nocturne fixture on CI (`roundtrip-audiophile_player.md` P5).
+fn load_corpus_or_fixture_excerpt(
+    test_name: &'static str,
+    seconds: f64,
+) -> (StreamSpec, Vec<f64>, Vec<f64>, u64) {
+    if let CorpusSource::Corpus(c) = corpus_with_limit(test_name, &["flac"], Some(1)) {
+        let ff = c.format_filter();
+        let seed = c.seed;
+        for path in &c.files {
+            if let Ok(decoded) = decode_flac_full_memory(path)
+                && ff.matches(decoded.spec.sample_rate_hz, decoded.spec.bits_per_sample)
+                && decoded.spec.sample_rate_hz < 352_800
+                && decoded.audio.left.len() >= (decoded.spec.sample_rate_hz as usize) / 2
+            {
+                let rel = c.display_rel(path);
+                println!(
+                    "corpus[{test_name}]: seed={seed:#x} file={rel} rate={} bits={}",
+                    decoded.spec.sample_rate_hz, decoded.spec.bits_per_sample
+                );
+                let take = ((f64::from(decoded.spec.sample_rate_hz) * seconds) as usize)
+                    .min(decoded.audio.left.len());
+                return (
+                    decoded.spec,
+                    decoded.audio.left[..take].to_vec(),
+                    decoded.audio.right[..take].to_vec(),
+                    seed,
+                );
+            }
+        }
+    }
+    let (spec, l, r) = load_fixture_excerpt(seconds);
+    (spec, l, r, 0x2026_0505)
 }
 
 fn write_stereo_f32_wav(path: &Path, sample_rate_hz: u32, left: &[f64], right: &[f64]) {
@@ -82,7 +118,7 @@ fn encode_wire_bytes(frames: &[[i32; 2]], fmt: DacWireFormat) -> Vec<u8> {
 
 #[test]
 fn l4_chunk_independence_end_to_end_and_ultimate_vs_normal() {
-    let (spec, left, right) = load_fixture_excerpt(1.5);
+    let (spec, left, right, _seed) = load_corpus_or_fixture_excerpt("l4_chunk_independence", 1.5);
     let policy = UpsamplerPolicy {
         filter_override: Some(FilterArchetype::ShortLp),
         shaper_override: Some(NoiseShaperProfile::NsGentle2),
@@ -216,7 +252,7 @@ fn l4_chunk_independence_end_to_end_and_ultimate_vs_normal() {
 
 #[test]
 fn l5_gapless_equals_continuous_with_downsampler_integer_and_rational() {
-    let (_, fix_l, fix_r) = load_fixture_excerpt(1.0);
+    let (_, fix_l, fix_r, _seed) = load_corpus_or_fixture_excerpt("l5_gapless", 1.0);
 
     // Test ÷2 (384->192k), ÷4 (384->96k), ÷8 (384->48k), AND rational 352.8->48k (D1/D6/D10)!
     let cases: &[(u32, u32, usize)] = &[
@@ -504,8 +540,8 @@ fn l5_ultimate_gapless_equals_continuous_with_negative_gain_rew_and_downsampler(
                 .unwrap()
                 .frames,
         );
-        if let Some((tail, off)) = additive_tail.take() {
-            if off < tail.left.len() {
+        if let Some((tail, off)) = additive_tail.take()
+            && off < tail.left.len() {
                 let zeros = StereoF64Buffer {
                     sample_rate_hz: out_rate,
                     left: vec![0.0; tail.left.len() - off],
@@ -518,7 +554,6 @@ fn l5_ultimate_gapless_equals_continuous_with_negative_gain_rew_and_downsampler(
                         .frames,
                 );
             }
-        }
 
         // Compare overlapping body + full join region (must match within <= 1 LSB at 24-bit!).
         let cmp_len = cont_frames.len().min(gap_frames.len());
@@ -679,7 +714,7 @@ fn l6_seam_after_30s_lookahead_equals_single_session() {
 
 #[test]
 fn l7_linearity_and_time_invariance_on_real_fixture() {
-    let (spec, left, right) = load_fixture_excerpt(0.75);
+    let (spec, left, right, _seed) = load_corpus_or_fixture_excerpt("l7_linearity", 0.75);
     let policy = UpsamplerPolicy {
         filter_override: Some(FilterArchetype::GaussHiresLp),
         ..UpsamplerPolicy::default()
@@ -837,7 +872,7 @@ fn l8_downsampler_antialiasing_below_minus_180db_on_real_content() {
 
 #[test]
 fn l9_determinism_same_seed_and_parallel_vs_sequential() {
-    let (spec, left, right) = load_fixture_excerpt(0.75);
+    let (spec, left, right, _seed) = load_corpus_or_fixture_excerpt("l9_determinism", 0.75);
     let tmp_ir = std::env::temp_dir().join(format!("ap_verify_l9_ir_{}.wav", std::process::id()));
     // 16,384-tap IR + ExtSharpLp (FFT UPOLS) exercises both parallel worker pools!
     let mut ir = vec![0.0_f64; 16_384];
@@ -851,7 +886,6 @@ fn l9_determinism_same_seed_and_parallel_vs_sequential() {
         shaper_override: Some(NoiseShaperProfile::NsSharp5),
         dac_bits: 24,
         max_taps: 65_536,
-        ..UpsamplerPolicy::default()
     };
     let conv_cfg = ConvolutionConfig {
         enabled: true,

@@ -45,7 +45,7 @@ const ALL_SHAPERS: &[NoiseShaperProfile] = &[
 const ALL_DAC_BITS: &[u8] = &[16, 18, 20, 24];
 
 fn max_rate_for_tier(src_rate: u32, tier: u8) -> Option<u32> {
-    let base = if src_rate % 44_100 == 0 {
+    let base = if src_rate.is_multiple_of(44_100) {
         44_100
     } else {
         48_000
@@ -58,6 +58,7 @@ fn max_rate_for_tier(src_rate: u32, tier: u8) -> Option<u32> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_cell(
     label: &str,
     src_rate: u32,
@@ -73,7 +74,7 @@ fn check_cell(
     if dac_bits > wire_format.bit_depth() {
         return;
     }
-    let base_rate = if src_rate % 44_100 == 0 {
+    let base_rate = if src_rate.is_multiple_of(44_100) {
         44_100
     } else {
         48_000

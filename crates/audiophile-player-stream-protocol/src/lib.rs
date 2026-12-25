@@ -271,7 +271,7 @@ fn eq_ascii_ci(buf: &[u8; 16], target: &[u8]) -> bool {
     let mut i = 0;
     while i < target.len() {
         let mut c = buf[i];
-        if c >= b'A' && c <= b'Z' {
+        if c.is_ascii_uppercase() {
             c += b'a' - b'A';
         }
         if c != target[i] {

@@ -83,14 +83,14 @@ pub fn xml_unescape(input: &str) -> String {
 /// closing tag `</...>` starting at `lt` (`bytes[lt] == b'<'`), returning the next scan offset.
 fn skip_non_open_tag(xml: &str, lt: usize) -> usize {
     let rest = &xml[lt..];
-    if rest.starts_with("<!--") {
-        return match rest[4..].find("-->") {
+    if let Some(after_comment) = rest.strip_prefix("<!--") {
+        return match after_comment.find("-->") {
             Some(end) => lt + 4 + end + 3,
             None => xml.len(),
         };
     }
-    if rest.starts_with("<![CDATA[") {
-        return match rest[9..].find("]]>") {
+    if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+        return match after_cdata.find("]]>") {
             Some(end) => lt + 9 + end + 3,
             None => xml.len(),
         };
@@ -142,9 +142,7 @@ pub fn extract_xml_element_text(xml: &str, local_name: &str) -> Option<String> {
             // Find matching closing tag `</...local_name>`, skipping nested comments/CDATA.
             let mut search = content_start;
             while search < bytes.len() {
-                let Some(rel_next) = xml[search..].find('<') else {
-                    return None;
-                };
+                let rel_next = xml[search..].find('<')?;
                 let pos = search + rel_next;
                 let rest = &xml[pos..];
                 if rest.starts_with("<!--") || rest.starts_with("<![CDATA[") {
@@ -152,9 +150,7 @@ pub fn extract_xml_element_text(xml: &str, local_name: &str) -> Option<String> {
                     continue;
                 }
                 if rest.starts_with("</") {
-                    let Some(rel_end) = xml[pos + 2..].find('>') else {
-                        return None;
-                    };
+                    let rel_end = xml[pos + 2..].find('>')?;
                     let close_name = xml[pos + 2..pos + 2 + rel_end].trim();
                     let close_local = close_name.rsplit(':').next().unwrap_or(close_name);
                     if close_local == local_name {
@@ -198,13 +194,11 @@ pub fn extract_xml_tag_attribute(xml: &str, tag_local: &str, attr_name: &str) ->
         let mut parts = tag_inner.splitn(2, |c: char| c.is_ascii_whitespace());
         let full_name = parts.next().unwrap_or("");
         let found_local = full_name.rsplit(':').next().unwrap_or(full_name);
-        if found_local == tag_local {
-            if let Some(attrs) = parts.next() {
-                if let Some(v) = parse_attribute_from_slice(attrs, attr_name) {
+        if found_local == tag_local
+            && let Some(attrs) = parts.next()
+                && let Some(v) = parse_attribute_from_slice(attrs, attr_name) {
                     return Some(xml_unescape(&v));
                 }
-            }
-        }
         i = gt + 1;
     }
     None

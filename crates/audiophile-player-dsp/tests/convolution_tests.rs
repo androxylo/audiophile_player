@@ -989,8 +989,7 @@ fn rejects_oversized_ir_wav_and_handles_zero_sized_or_reordered_data_chunks_safe
         f.set_len(44 + u64::from(data_bytes)).unwrap();
     }
     let huge_err = probe_wav_header(&huge_path)
-        .err()
-        .expect("oversized WAV must be rejected before allocation");
+        .expect_err("oversized WAV must be rejected before allocation");
     assert!(
         huge_err.contains("exceeds maximum supported"),
         "unexpected oversized WAV error: {huge_err}"
@@ -1224,8 +1223,8 @@ fn all_pass_ir_treats_l1_as_diagnostic_only_under_decided_headroom_policy() {
     let n_taps = 64_usize;
     let mut h = vec![0.0_f64; n_taps];
     h[0] = -0.5;
-    for k in 1..n_taps {
-        h[k] = 0.75 * 0.5_f64.powi((k - 1) as i32);
+    for (k, slot) in h.iter_mut().enumerate().skip(1) {
+        *slot = 0.75 * 0.5_f64.powi((k - 1) as i32);
     }
     let mut wav_samples = Vec::with_capacity(n_taps * 2);
     for &v in &h {

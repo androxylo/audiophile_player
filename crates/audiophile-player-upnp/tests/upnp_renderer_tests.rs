@@ -604,13 +604,11 @@ fn review6_gena_per_sid_strict_seq_ordering_per_peer_cap_and_ssdp_unicast_mx0() 
             }
             let text = String::from_utf8_lossy(&raw);
             for line in text.split("\r\n") {
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.trim().eq_ignore_ascii_case("SEQ") {
-                        if let Ok(s) = v.trim().parse::<u32>() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("SEQ")
+                        && let Ok(s) = v.trim().parse::<u32>() {
                             seqs.push(s);
                         }
-                    }
-                }
             }
             let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }

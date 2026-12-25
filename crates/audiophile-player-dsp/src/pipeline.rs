@@ -107,6 +107,7 @@ impl GaplessCarryover {
 
 /// Outcome of attaching a preceding track's [`GaplessCarryover`] to a new streaming session.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum GaplessAttachOutcome {
     /// Output rate and upsampler geometry both matched: upsampler FIR history AND REW convolution
     /// tail were seamlessly handed off into the new session with zero extra drain frames.
@@ -888,6 +889,7 @@ impl StreamingPipelineSession {
 
     /// Attach full gapless carryover (unpadded upsampler FIR history + REW convolution tail +
     /// optional last-stage downsampler FIR history) from the preceding track.
+    #[allow(clippy::result_large_err)]
     pub fn set_incoming_gapless_carryover(
         &mut self,
         mut carryover: GaplessCarryover,
@@ -898,36 +900,32 @@ impl StreamingPipelineSession {
         {
             return Err(carryover);
         }
-        if let Some(ref ct) = carryover.convolver {
-            if !self.convolver.accepts_tail() || ct.sample_rate_hz != self.report.internal_rate_hz {
+        if let Some(ref ct) = carryover.convolver
+            && (!self.convolver.accepts_tail() || ct.sample_rate_hz != self.report.internal_rate_hz) {
                 return Err(carryover);
             }
-        }
-        if let Some(up) = carryover.upsampler.take() {
-            if let Err(rejected_up) = self.upsampler.set_incoming_carryover(up) {
+        if let Some(up) = carryover.upsampler.take()
+            && let Err(rejected_up) = self.upsampler.set_incoming_carryover(up) {
                 carryover.upsampler = Some(rejected_up);
                 return Err(carryover);
             }
-        }
-        if let Some(down) = carryover.downsampler.take() {
-            if let Err(rejected_down) = self.downsampler.set_incoming_carryover(down) {
+        if let Some(down) = carryover.downsampler.take()
+            && let Err(rejected_down) = self.downsampler.set_incoming_carryover(down) {
                 carryover.downsampler = Some(rejected_down);
                 return Err(carryover);
             }
-        }
         if let Some(deemph) = carryover.deemphasis.take() {
             let _ = self.deemphasis.restore_state(deemph);
         }
         if let Some(conv) = carryover.convolver.take() {
             self.convolver.set_incoming_tail(conv);
         }
-        if let Some(q_state) = carryover.quantizer_state.take() {
-            if carryover.effective_shaper == self.report.effective_shaper
+        if let Some(q_state) = carryover.quantizer_state.take()
+            && carryover.effective_shaper == self.report.effective_shaper
                 && carryover.output_bits == self.report.output_bits
             {
                 self.quantizer.restore_state(q_state);
             }
-        }
         Ok(())
     }
 
@@ -960,8 +958,8 @@ impl StreamingPipelineSession {
             self.overlay_incoming_additive_tail(&mut down_tail);
             frames.extend(self.quantizer.quantize_block(&down_tail).frames);
         }
-        if let Some((tail, offset)) = self.incoming_additive_tail.take() {
-            if offset < tail.left.len() {
+        if let Some((tail, offset)) = self.incoming_additive_tail.take()
+            && offset < tail.left.len() {
                 let rem = StereoF64Buffer {
                     sample_rate_hz: rate,
                     left: tail.left[offset..].to_vec(),
@@ -969,7 +967,6 @@ impl StreamingPipelineSession {
                 };
                 frames.extend(self.quantizer.quantize_block(&rem).frames);
             }
-        }
         Ok(InterleavedInt32Buffer {
             sample_rate_hz: rate,
             frames,
@@ -1010,8 +1007,8 @@ impl StreamingPipelineSession {
             self.overlay_incoming_additive_tail(&mut ds_tail);
             frames.extend(self.quantizer.quantize_block(&ds_tail).frames);
         }
-        if let Some((tail, offset)) = self.incoming_additive_tail.take() {
-            if offset < tail.left.len() {
+        if let Some((tail, offset)) = self.incoming_additive_tail.take()
+            && offset < tail.left.len() {
                 let rem = StereoF64Buffer {
                     sample_rate_hz: out_rate,
                     left: tail.left[offset..].to_vec(),
@@ -1019,7 +1016,6 @@ impl StreamingPipelineSession {
                 };
                 frames.extend(self.quantizer.quantize_block(&rem).frames);
             }
-        }
 
         let deemph_state = self.deemphasis.export_state();
         let carryover =
@@ -1510,17 +1506,16 @@ impl AudioPipeline {
                     //   through a zero-state clone of Track B's carried downsampler geometry
                     //   (`post_ds_zero_carry`) so `incoming_additive_tail` aligns 1-to-1 with
                     //   Track B's first emitted output frame right before quantization!
-                    if let Some(mut post_ring) = up_post_ring {
-                        if !post_ring.is_empty() {
+                    if let Some(mut post_ring) = up_post_ring
+                        && !post_ring.is_empty() {
                             if let Some(mut de) = post_ring_deemph {
                                 post_ring = de.process_block(post_ring)?;
                             }
                             if session.accepts_convolver_tail() {
                                 if let Ok(mut post_conv) =
                                     self.convolver_factory.create_for_rate(internal_rate)
-                                {
-                                    if post_conv.accepts_tail() {
-                                        if let Ok(mut p_out) = post_conv.process_block(post_ring) {
+                                    && post_conv.accepts_tail()
+                                        && let Ok(mut p_out) = post_conv.process_block(post_ring) {
                                             if let Ok(p_tail) = post_conv.flush() {
                                                 p_out.left.extend_from_slice(&p_tail.left);
                                                 p_out.right.extend_from_slice(&p_tail.right);
@@ -1552,8 +1547,6 @@ impl AudioPipeline {
                                                 }
                                             }
                                         }
-                                    }
-                                }
                             } else if let Ok(mut post_ds) =
                                 build_downsampler(internal_rate, out_rate)
                             {
@@ -1569,8 +1562,8 @@ impl AudioPipeline {
                                 // Push `half_tpp` trailing zeros before `flush()` (which appends
                                 // another `half_tpp` zeros) so the full decimator FIR post-ring
                                 // of `post_ring` rings out completely.
-                                if extra_tail_zeros > 0 {
-                                    if let Ok(mid) = post_ds.process_block(StereoF64Buffer {
+                                if extra_tail_zeros > 0
+                                    && let Ok(mid) = post_ds.process_block(StereoF64Buffer {
                                         sample_rate_hz: internal_rate,
                                         left: vec![0.0; extra_tail_zeros],
                                         right: vec![0.0; extra_tail_zeros],
@@ -1578,7 +1571,6 @@ impl AudioPipeline {
                                         out_post.left.extend_from_slice(&mid.left);
                                         out_post.right.extend_from_slice(&mid.right);
                                     }
-                                }
                                 if let Ok(f) = post_ds.flush() {
                                     out_post.left.extend_from_slice(&f.left);
                                     out_post.right.extend_from_slice(&f.right);
@@ -1595,21 +1587,18 @@ impl AudioPipeline {
                                 }
                             }
                         }
-                    }
 
-                    if let Some(tail) = updated_tail {
-                        if !tail.left.is_empty() && session.accepts_convolver_tail() {
+                    if let Some(tail) = updated_tail
+                        && !tail.left.is_empty() && session.accepts_convolver_tail() {
                             session.set_incoming_convolver_tail(tail);
                             attached_convolver_tail = true;
                         }
-                    }
                 } else {
-                    if let Some(conv_tail) = rejected.convolver.take() {
-                        if !conv_tail.left.is_empty() && session.accepts_convolver_tail() {
+                    if let Some(conv_tail) = rejected.convolver.take()
+                        && !conv_tail.left.is_empty() && session.accepts_convolver_tail() {
                             session.set_incoming_convolver_tail(conv_tail);
                             attached_convolver_tail = true;
                         }
-                    }
                     if let Some(down_carry) = rejected.downsampler.take() {
                         session
                             .downsampler
@@ -1621,13 +1610,12 @@ impl AudioPipeline {
                                 )
                             })?;
                     }
-                    if let Some(q_state) = rejected.quantizer_state.take() {
-                        if rejected.effective_shaper == session.report.effective_shaper
+                    if let Some(q_state) = rejected.quantizer_state.take()
+                        && rejected.effective_shaper == session.report.effective_shaper
                             && rejected.output_bits == session.report.output_bits
                         {
                             session.quantizer.restore_state(q_state);
                         }
-                    }
                 }
 
                 Ok(GaplessAttachOutcome::ConvolverOnlyHandoff {

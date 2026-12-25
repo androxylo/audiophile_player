@@ -91,11 +91,10 @@ fn list_folder_entries_inner(dir: &Path, allowed_root: Option<&Path>) -> FolderL
 /// readability. Paths containing invalid UTF-8 (Unix) or unpaired UTF-16 surrogates (Windows NTFS)
 /// are encoded with an unambiguous hex prefix so no OS path characters are ever lost to U+FFFD.
 pub fn encode_path_token(path: &Path) -> String {
-    if let Some(s) = path.to_str() {
-        if !s.starts_with(RAW_OS_PATH_PREFIX_UTF16) && !s.starts_with(RAW_OS_PATH_PREFIX_BYTES) {
+    if let Some(s) = path.to_str()
+        && !s.starts_with(RAW_OS_PATH_PREFIX_UTF16) && !s.starts_with(RAW_OS_PATH_PREFIX_BYTES) {
             return s.to_owned();
         }
-    }
 
     #[cfg(windows)]
     {
@@ -135,7 +134,7 @@ pub fn decode_path_token(raw: &str) -> Result<PathBuf, String> {
             }
             let bytes = hex.as_bytes();
             let mut units = Vec::with_capacity(bytes.len() / 4);
-            for chunk in bytes.chunks_exact(4) {
+            for chunk in bytes.as_chunks::<4>().0 {
                 let d0 =
                     hex_val(chunk[0]).ok_or_else(|| "invalid hex in path token".to_string())?;
                 let d1 =
@@ -252,11 +251,10 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Extract a single parameter from a query string or `application/x-www-form-urlencoded` body.
 pub fn parse_form_param(encoded: &str, key: &str) -> Option<String> {
     for pair in encoded.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if url_decode(k) == key {
+        if let Some((k, v)) = pair.split_once('=')
+            && url_decode(k) == key {
                 return Some(url_decode(v));
             }
-        }
     }
     None
 }

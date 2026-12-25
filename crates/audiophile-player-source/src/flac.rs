@@ -596,16 +596,14 @@ impl AudioBlockSource for FlacBlockReader {
 
         let frames = filled / ch;
         let sample_count = frames * ch;
-        if sample_count > 0 {
-            if let Some(ref mut hasher) = self.md5_hasher {
+        if sample_count > 0
+            && let Some(ref mut hasher) = self.md5_hasher {
                 hasher.update_raw_samples(&self.scratch[..sample_count]);
             }
-        }
-        if self.eof && !self.saw_decode_error {
-            if let Some(hasher) = self.md5_hasher.take() {
+        if self.eof && !self.saw_decode_error
+            && let Some(hasher) = self.md5_hasher.take() {
                 self.finalized_md5 = Some(hasher.finalize());
             }
-        }
         if frames == 0 {
             return Ok(None);
         }
@@ -623,7 +621,7 @@ impl AudioBlockSource for FlacBlockReader {
                 right.push(v);
             }
         } else {
-            for pair in self.scratch[..frames * 2].chunks_exact(2) {
+            for pair in self.scratch[..frames * 2].as_chunks::<2>().0 {
                 left.push((pair[0].wrapping_shl(shift) as f64) * inv_scale);
                 right.push((pair[1].wrapping_shl(shift) as f64) * inv_scale);
             }
@@ -856,12 +854,11 @@ pub fn parse_peak_metadata_fields(fields: &[String]) -> TrackPeakMetadata {
     );
 
     // §2 tag sanity: when both track and album true-peak tags exist, track <= album (within 0.5%).
-    if let (Some(t_tp), Some(a_tp)) = (resolved_track_tp, resolved_album_tp) {
-        if t_tp > a_tp * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE) {
+    if let (Some(t_tp), Some(a_tp)) = (resolved_track_tp, resolved_album_tp)
+        && t_tp > a_tp * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE) {
             meta.true_peak_invalid = true;
             return meta;
         }
-    }
 
     // Also verify album true peak against album sample peak when album true peak stands in.
     let valid_album_tp = resolved_album_tp.filter(|&a_tp| {
@@ -875,11 +872,10 @@ pub fn parse_peak_metadata_fields(fields: &[String]) -> TrackPeakMetadata {
     // Mathematical sanity cross-check: True Peak can never be lower than discrete sample peak.
     // If a mis-tagged or mis-unit-ed True Peak falls below the track's sample peak (beyond 0.5%
     // tag-rounding tolerance), discard `true_peak_linear` so headroom falls back safely.
-    if let (Some(tp), Some(sp)) = (meta.true_peak_linear, meta.replaygain_track_peak) {
-        if sp.is_finite() && sp > 0.0 && tp < sp * (1.0 - PEAK_TAG_ROUNDING_TOLERANCE) {
+    if let (Some(tp), Some(sp)) = (meta.true_peak_linear, meta.replaygain_track_peak)
+        && sp.is_finite() && sp > 0.0 && tp < sp * (1.0 - PEAK_TAG_ROUNDING_TOLERANCE) {
             meta.true_peak_linear = None;
         }
-    }
 
     meta
 }
@@ -911,7 +907,7 @@ pub fn decode_flac_full_memory_int32(path: &Path) -> Result<DecodedFlacInt32, St
             frames.push([shifted, shifted]);
         }
     } else {
-        for pair in raw_interleaved.chunks_exact(2) {
+        for pair in raw_interleaved.as_chunks::<2>().0 {
             frames.push([pair[0].wrapping_shl(shift), pair[1].wrapping_shl(shift)]);
         }
     }

@@ -289,8 +289,9 @@ fn gate3_minus_100_dbfs_997hz_tone_at_16bit_is_linear_and_spur_free() {
         // Coherent single-shot rectangular FFT (bin-aligned tone) averaged in power over L/R.
         let mut mag2 = vec![0.0_f64; fft_n / 2 + 1];
         for ch in 0..2 {
-            let mut input: Vec<f64> = (skip..total)
-                .map(|i| ((out.frames[i][ch] >> shift) as f64) / levels)
+            let mut input: Vec<f64> = out.frames[skip..total]
+                .iter()
+                .map(|frame| ((frame[ch] >> shift) as f64) / levels)
                 .collect();
             let mut spec = r2c.make_output_vec();
             r2c.process_with_scratch(&mut input, &mut spec, &mut scratch)
@@ -315,9 +316,14 @@ fn gate3_minus_100_dbfs_997hz_tone_at_16bit_is_linear_and_spur_free() {
             let h_bin = h * tone_bin;
             let mut local_sum = 0.0_f64;
             let mut local_n = 0_usize;
-            for k in (h_bin - 32)..=(h_bin + 32) {
-                if k != h_bin && k > 0 && k < fft_n / 2 {
-                    local_sum += mag2[k];
+            for (k, &val) in mag2
+                .iter()
+                .enumerate()
+                .take((h_bin + 32).min(fft_n / 2 - 1) + 1)
+                .skip(h_bin.saturating_sub(32).max(1))
+            {
+                if k != h_bin {
+                    local_sum += val;
                     local_n += 1;
                 }
             }

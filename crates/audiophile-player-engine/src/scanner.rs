@@ -778,8 +778,8 @@ fn scan_album_folder(
     if album_dirty {
         album.recompute_header_detector_version(DETECTOR_VERSION);
         album.scanned_unix_s = now_unix_secs();
-        if let Some(ref lk) = lock {
-            if let Err(err) = filter_db.save_album_under_lock(&album, lk) {
+        if let Some(ref lk) = lock
+            && let Err(err) = filter_db.save_album_under_lock(&album, lk) {
                 out.report_lines.push((
                     true,
                     format!(
@@ -788,7 +788,6 @@ fn scan_album_folder(
                     ),
                 ));
             }
-        }
     }
     drop(lock);
     out
@@ -855,8 +854,8 @@ fn scan_single_track_schema2(
     // --- Fast Path 1: Unchanged (size + mtime ±2 s + current detector version + tp8x-64 peak) ---
     // Review #10 UL5: when `--post-chain` is enabled, also fast-skip when every expected
     // `PostChainKey` (active + suggested) is already cached on this entry!
-    if !force {
-        if let Some(prev) = old_track
+    if !force
+        && let Some(prev) = old_track
             .filter(|p| p.detector_version == DETECTOR_VERSION && p.has_accurate_source_peak())
         {
             let md5_matches = match (prev.md5.as_deref(), header_md5_hex.as_deref()) {
@@ -936,9 +935,9 @@ fn scan_single_track_schema2(
             }
 
             // --- Fast Path 2: Metadata-only edit (MD5 unchanged, size/mtime changed) ---
-            if !measure_post_chain {
-                if let (Some(a), Some(b)) = (prev.md5.as_deref(), header_md5_hex.as_deref()) {
-                    if a.eq_ignore_ascii_case(b) {
+            if !measure_post_chain
+                && let (Some(a), Some(b)) = (prev.md5.as_deref(), header_md5_hex.as_deref())
+                    && a.eq_ignore_ascii_case(b) {
                         let mut updated = prev.clone();
                         updated.size = file_size;
                         updated.mtime_unix_s = file_mtime;
@@ -974,10 +973,7 @@ fn scan_single_track_schema2(
                             };
                         }
                     }
-                }
-            }
         }
-    }
 
     // --- Fast Path 3: Moved File Detection (vanished old entry with identical MD5 or fallback) ---
     let mut detected_move_entry: Option<RelinkEntry> = None;
@@ -1062,15 +1058,14 @@ fn scan_single_track_schema2(
 
     // Verify RFC 9639 STREAMINFO.md5 before persisting whole-track results.
     let computed_md5 = reader.computed_md5();
-    if let (Some(expected), Some(actual)) = (header_md5, computed_md5) {
-        if expected != actual {
+    if let (Some(expected), Some(actual)) = (header_md5, computed_md5)
+        && expected != actual {
             return SingleTrackResult::Failed(format!(
                 "FAIL  {file_name}: MD5 mismatch (header={} computed={}); refusing to cache",
                 md5_to_hex(&expected),
                 md5_to_hex(&actual)
             ));
         }
-    }
     let final_md5_hex = header_md5_hex.or_else(|| computed_md5.as_ref().map(md5_to_hex));
     let peak_scan = peak_scanner.finish(None);
 
@@ -1153,11 +1148,10 @@ fn scan_single_track_schema2(
     }
 
     // Preserve any existing `post_chain_peaks` when audio MD5 is unchanged.
-    if let Some(prev) = old_track {
-        if prev.md5.is_some() && prev.md5 == s2_track.md5 {
+    if let Some(prev) = old_track
+        && prev.md5.is_some() && prev.md5 == s2_track.md5 {
             s2_track.post_chain_peaks = prev.post_chain_peaks.clone();
         }
-    }
 
     // Pass 2 (`--post-chain`): measure unity-gain whole-track peak M through the exact chain!
     let mut peak_note = String::new();
@@ -1220,11 +1214,8 @@ fn run_post_chain_pass(
 ) -> Result<Option<(PostChainKey, f64)>, String> {
     let mut runner = prepare_post_chain_runner(spec, plan, rew_factory)?;
     let mut reader2 = FlacBlockReader::open(path)?;
-    loop {
-        match reader2.read_next_block(SCAN_BLOCK_FRAMES)? {
-            Some(block) => runner.process_block(&block)?,
-            None => break,
-        }
+    while let Some(block) = reader2.read_next_block(SCAN_BLOCK_FRAMES)? {
+        runner.process_block(&block)?;
     }
     let (key, peak_dbfs) = runner.finish()?;
     if peak_dbfs.is_finite() {

@@ -33,7 +33,7 @@ fn brickwall_lowpass(sig: &[f64], fs_hz: f64, fc_hz: f64, half_len: usize) -> Ve
     let n = 2 * half_len + 1;
     let mut h = vec![0.0_f64; n];
     let mut sum = 0.0;
-    for k in 0..n {
+    for (k, slot) in h.iter_mut().enumerate() {
         let t = (k as isize - half_len as isize) as f64;
         let sinc = if t == 0.0 {
             2.0 * fc_hz / fs_hz
@@ -41,14 +41,14 @@ fn brickwall_lowpass(sig: &[f64], fs_hz: f64, fc_hz: f64, half_len: usize) -> Ve
             (2.0 * PI * fc_hz * t / fs_hz).sin() / (PI * t)
         };
         let win = 0.54 - 0.46 * (2.0 * PI * (k as f64) / ((n - 1) as f64)).cos();
-        h[k] = sinc * win;
-        sum += h[k];
+        *slot = sinc * win;
+        sum += *slot;
     }
     for v in &mut h {
         *v /= sum;
     }
     let mut out = vec![0.0_f64; sig.len()];
-    for i in 0..sig.len() {
+    for (i, slot) in out.iter_mut().enumerate() {
         let mut acc = 0.0;
         for (k, &c) in h.iter().enumerate() {
             let j = i as isize + k as isize - half_len as isize;
@@ -56,7 +56,7 @@ fn brickwall_lowpass(sig: &[f64], fs_hz: f64, fc_hz: f64, half_len: usize) -> Ve
                 acc += sig[j as usize] * c;
             }
         }
-        out[i] = acc;
+        *slot = acc;
     }
     out
 }
@@ -258,7 +258,7 @@ fn detector_l_and_b_measure_loudness_clipping_true_peak_and_16_in_24_padding() {
     // Real 24-bit content -> effective_bits == 24!
     let scale_24 = (1_u64 << 23) as f64;
     let real_24: Vec<f64> = (0..4_096)
-        .map(|i| ((i as i32 * 13 + 1) % 8_000_000) as f64 / scale_24)
+        .map(|i| ((i * 13 + 1) % 8_000_000) as f64 / scale_24)
         .collect();
     let mut an_b24 = TrackAnalyzer::new(44_100, 24);
     an_b24.push_block(&StereoF64Buffer {

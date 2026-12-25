@@ -190,10 +190,16 @@ fn simple_upsampler_reconstructs_1khz_sine_at_8x_352800_with_high_accuracy() {
     let margin = 136 * 8;
     let mut err_sq = 0.0_f64;
     let mut sig_sq = 0.0_f64;
-    for i in margin..(out.left.len() - margin) {
+    for (i, &sample) in out
+        .left
+        .iter()
+        .enumerate()
+        .take(out.left.len() - margin)
+        .skip(margin)
+    {
         let t = (i as f64) / 352_800.0;
         let expected_l = 0.5 * (2.0 * std::f64::consts::PI * freq * t).sin();
-        let diff = out.left[i] - expected_l;
+        let diff = sample - expected_l;
         err_sq += diff * diff;
         sig_sq += expected_l * expected_l;
     }
@@ -567,11 +573,15 @@ fn gapless_upsampler_carryover_matches_oneshot_bit_for_bit_across_track_boundary
 
     // Confirm boundary DC samples are exact 0.500 (no dip/click!).
     let boundary = n_a * 8;
-    for idx in (boundary - 64)..(boundary + 64) {
+    for (idx, &sample) in out_l
+        .iter()
+        .enumerate()
+        .take(boundary + 64)
+        .skip(boundary - 64)
+    {
         assert!(
-            (out_l[idx] - 0.5).abs() < 1e-12,
-            "DC boundary discontinuity at {idx}: got {}",
-            out_l[idx]
+            (sample - 0.5).abs() < 1e-12,
+            "DC boundary discontinuity at {idx}: got {sample}"
         );
     }
 }
@@ -690,13 +700,13 @@ fn safe_gain_and_tpdf_quantizer_never_boost_and_clamp_cleanly() {
     let min_24 = (-0x80_0000_i32) << 8; // -(2^23) << 8 = i32::MIN
 
     let pcm24_bypass = quantize_to_int32(&hot, NoiseShaperProfile::Bypass, 24).unwrap();
-    for i in 0..3 {
-        assert_eq!(pcm24_bypass.frames[i][0], max_24);
-        assert_eq!(pcm24_bypass.frames[i][1], max_24);
+    for frame in pcm24_bypass.frames.iter().take(3) {
+        assert_eq!(frame[0], max_24);
+        assert_eq!(frame[1], max_24);
     }
-    for i in 3..6 {
-        assert_eq!(pcm24_bypass.frames[i][0], min_24);
-        assert_eq!(pcm24_bypass.frames[i][1], min_24);
+    for frame in pcm24_bypass.frames.iter().take(6).skip(3) {
+        assert_eq!(frame[0], min_24);
+        assert_eq!(frame[1], min_24);
     }
 
     // TPDF dither on overloaded inputs (> +1.0 / < -1.0) must also clamp cleanly to exact 24-bit bounds.
@@ -713,13 +723,13 @@ fn safe_gain_and_tpdf_quantizer_never_boost_and_clamp_cleanly() {
 
     // 32-bit clamping must saturate cleanly to exact i32::MAX / i32::MIN.
     let pcm32 = quantize_to_int32(&hot, NoiseShaperProfile::Bypass, 32).unwrap();
-    for i in 0..3 {
-        assert_eq!(pcm32.frames[i][0], i32::MAX);
-        assert_eq!(pcm32.frames[i][1], i32::MAX);
+    for frame in pcm32.frames.iter().take(3) {
+        assert_eq!(frame[0], i32::MAX);
+        assert_eq!(frame[1], i32::MAX);
     }
-    for i in 3..6 {
-        assert_eq!(pcm32.frames[i][0], i32::MIN);
-        assert_eq!(pcm32.frames[i][1], i32::MIN);
+    for frame in pcm32.frames.iter().take(6).skip(3) {
+        assert_eq!(frame[0], i32::MIN);
+        assert_eq!(frame[1], i32::MIN);
     }
 }
 

@@ -36,6 +36,14 @@ jobs:
           cargo test --release --locked -p audiophile-player-verify --test matrix_l10 -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Exercise AP_CORPUS_DIR round-trip harness against bundled CC0 fixtures
+        shell: pwsh
+        run: |
+          $env:AP_CORPUS_DIR = (Resolve-Path "crates/audiophile-player-verify/fixtures").Path
+          $env:AP_CORPUS_SEED = "2026"
+          cargo test --release --locked --workspace --features verify corpus_ -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload nightly null-test YAML reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

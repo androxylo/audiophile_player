@@ -205,7 +205,7 @@ impl KsPinConnectBlob {
             ));
             core::ptr::addr_of_mut!((*ptr).connect.Medium).write(ks_identifier(
                 KSMEDIUMSETID_Standard,
-                KSMEDIUM_STANDARD_DEVIO as u32,
+                KSMEDIUM_STANDARD_DEVIO,
                 0,
             ));
             core::ptr::addr_of_mut!((*ptr).connect.PinId).write(pin_id);
@@ -284,8 +284,8 @@ impl KsPinConnectBlob {
     }
 
     pub fn channel_mask(&self) -> u32 {
-        let mask = self.layout().wave_format.dwChannelMask;
-        mask
+        
+        self.layout().wave_format.dwChannelMask
     }
 }
 
@@ -376,6 +376,7 @@ impl WireDitherState {
 /// `wire_format`. When `force_dither == false && !dither.active`, passes clean-grid integer
 /// samples through bit-identically with zero dither (Review #9 O4/O14).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn pack_wire_frame(
     dst: &mut [u8],
     l_raw: i32,
@@ -448,7 +449,7 @@ pub fn decode_wire_frames(
     wire_format: DacWireFormat,
 ) -> Result<Vec<[i32; 2]>, String> {
     let bpf = wire_format.bytes_per_frame();
-    if bpf == 0 || bytes.len() % bpf != 0 {
+    if bpf == 0 || !bytes.len().is_multiple_of(bpf) {
         return Err(format!(
             "wire buffer length {} is not a multiple of {} bytes/frame ({wire_format:?})",
             bytes.len(),
@@ -743,21 +744,19 @@ where
     }
 
     fn release_current(&mut self) {
-        if let Some(old) = self.current.take() {
-            if let Some(ref mut recycle) = self.recycler {
+        if let Some(old) = self.current.take()
+            && let Some(ref mut recycle) = self.recycler {
                 recycle(old);
             }
-        }
         self.cursor = 0;
     }
 
     fn ensure_current(&mut self) -> bool {
         while !self.eof {
-            if let Some(buf) = &self.current {
-                if self.cursor < buf.frames.len() {
+            if let Some(buf) = &self.current
+                && self.cursor < buf.frames.len() {
                     return true;
                 }
-            }
             self.release_current();
             match (self.next_block)().into() {
                 StreamBlock::Ready(buf) if !buf.frames.is_empty() => {
@@ -912,7 +911,7 @@ pub struct WaveRtRingLayout {
 
 impl WaveRtRingLayout {
     pub fn new(buf_len: usize, bpf: usize) -> Result<Self, OutputError> {
-        if bpf == 0 || buf_len < bpf * 2 || buf_len % bpf != 0 {
+        if bpf == 0 || buf_len < bpf * 2 || !buf_len.is_multiple_of(bpf) {
             return Err(OutputError::Win32 {
                 operation: "KSPROPERTY_RTAUDIO_BUFFER_WITH_NOTIFICATION",
                 code: 0,
@@ -1997,8 +1996,8 @@ impl WaveRtLoopController {
         // on zero-lag position registers (`lag_bytes == 0`) or boundary-quantized cursors!
         let min_lag_for_upper_guard =
             (half / 32).max((self.layout.bytes_per_frame() as u64).saturating_mul(2));
-        if self.observed_intra_half_pos && self.lag_bytes > min_lag_for_upper_guard {
-            if let Some((now, hd)) = clock_info {
+        if self.observed_intra_half_pos && self.lag_bytes > min_lag_for_upper_guard
+            && let Some((now, hd)) = clock_info {
                 let candidate_next = raw_bidx.saturating_add(1);
                 let next_byte = self.boundary_byte(candidate_next);
                 let upper_margin = (half / 16).max(self.layout.bytes_per_frame() as u64);
@@ -2009,12 +2008,11 @@ impl WaveRtLoopController {
                     raw_bidx = candidate_next;
                 }
             }
-        }
 
         // Guard against an initially overestimated stale lag sample falsely triggering coalescing
         // when the wall clock proves the subsequent boundary has not yet been reached.
-        if raw_bidx == next_expected_bidx.saturating_add(1) {
-            if let Some((now, hd)) = clock_info {
+        if raw_bidx == next_expected_bidx.saturating_add(1)
+            && let Some((now, hd)) = clock_info {
                 let now_ns = now.as_nanos() as i128;
                 let ideal_raw = self.ideal_boundary_ns(raw_bidx, hd);
                 let early_margin = self.effective_half_ns_for(hd) / 8;
@@ -2024,7 +2022,6 @@ impl WaveRtLoopController {
                     raw_bidx = next_expected_bidx;
                 }
             }
-        }
 
         let (new_bidx, coalesced, record_lag, rescue) = if raw_bidx
             >= next_expected_bidx.saturating_add(1)
@@ -3304,7 +3301,9 @@ fn resolve_ks_create_pin() -> Result<KsCreatePinFn, OutputError> {
                 "KsCreatePin export missing from ksuser.dll",
             ));
         };
-        Ok(unsafe { core::mem::transmute::<_, KsCreatePinFn>(sym) })
+        Ok(unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, KsCreatePinFn>(sym)
+        })
     }) {
         Ok(f) => Ok(f),
         Err((operation, code, detail)) => Err(OutputError::Win32 {
@@ -3430,8 +3429,8 @@ fn create_ks_render_pin(
             }
         }
         // Confirm via KSPROPERTY_PIN_CINSTANCES whether another exclusive/KS client holds the pin.
-        if let Some(inst) = query_pin_cinstances(filter, device.render_pin_id) {
-            if inst.CurrentCount >= inst.PossibleCount {
+        if let Some(inst) = query_pin_cinstances(filter, device.render_pin_id)
+            && inst.CurrentCount >= inst.PossibleCount {
                 return Err(OutputError::DeviceBusy {
                     device: device.friendly_name.clone(),
                     os_error: status,
@@ -3441,7 +3440,6 @@ fn create_ks_render_pin(
                     ),
                 });
             }
-        }
         return Err(classify_ks_pin_error(
             status,
             &device.friendly_name,
@@ -3616,7 +3614,7 @@ fn pin_supports_looped_wavert(filter: HANDLE, pin_id: u32) -> bool {
     };
 
     // Back with `Vec<u64>` so the buffer is 8-byte aligned for KSMULTIPLE_ITEM / KSIDENTIFIER.
-    let mut buf = vec![0u64; (alloc_bytes + 7) / 8];
+    let mut buf = vec![0u64; alloc_bytes.div_ceil(8)];
     let mut bytes_returned: u32 = 0;
     let mut ok = unsafe {
         DeviceIoControl(
@@ -3639,7 +3637,7 @@ fn pin_supports_looped_wavert(filter: HANDLE, pin_id: u32) -> bool {
             && (bytes_returned as usize) <= MAX_INTERFACES_BYTES
         {
             alloc_bytes = bytes_returned as usize;
-            buf = vec![0u64; (alloc_bytes + 7) / 8];
+            buf = vec![0u64; alloc_bytes.div_ceil(8)];
             bytes_returned = 0;
             ok = unsafe {
                 DeviceIoControl(
@@ -3715,7 +3713,7 @@ fn get_interface_device_path(
     }
 
     // Allocate 4-byte-aligned backing buffer for SP_DEVICE_INTERFACE_DETAIL_DATA_W.
-    let mut buf = vec![0u32; (required as usize + 3) / 4];
+    let mut buf = vec![0u32; (required as usize).div_ceil(4)];
     let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
     unsafe {
         (*detail).cbSize = core::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
@@ -3758,21 +3756,19 @@ fn get_friendly_name(
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        if let Some(n) = name {
-            if !n.is_empty() {
+        if let Some(n) = name
+            && !n.is_empty() {
                 return Some(n);
             }
-        }
     }
 
     // 2. Fallback to device SPDRP_FRIENDLYNAME or SPDRP_DEVICEDESC.
     let _ = DIREG_DEV;
     for prop in [SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC] {
-        if let Some(s) = query_dev_registry_string(dev_info, dev_data, prop) {
-            if !s.is_empty() {
+        if let Some(s) = query_dev_registry_string(dev_info, dev_data, prop)
+            && !s.is_empty() {
                 return Some(s);
             }
-        }
     }
     None
 }
@@ -3863,7 +3859,7 @@ mod tests {
         };
         assert!(is_own_virtual_endpoint(&virt));
         assert!(!is_own_virtual_endpoint(&dac));
-        assert!(select_wdm_ks_device(&[virt.clone()], None).is_err());
+        assert!(select_wdm_ks_device(std::slice::from_ref(&virt), None).is_err());
         let picked = select_wdm_ks_device(&[virt, dac], None).unwrap();
         assert_eq!(picked.friendly_name, "Gungnir 2 Unison 384");
     }
@@ -3958,7 +3954,7 @@ mod review_tests {
             let m = grid_mask(fmt);
             let mut frames: Vec<[i32; 2]> = vec![
                 [i32::MIN, i32::MAX & m],
-                [0, -1 & m],
+                [0, m],
                 [
                     1i32.wrapping_shl(32 - (fmt.bytes_per_sample() as u32 * 8).min(32)) & m,
                     i32::MIN,

@@ -257,6 +257,7 @@ pub trait Upsampler: Send {
     /// Attach unpadded FIR history from the preceding equal-filter gapless track instead of
     /// leading zeros. Returns `Err(carryover)` if the carryover's [`FilterIdentity`] or geometry
     /// does not match this upsampler.
+    #[allow(clippy::result_large_err)]
     fn set_incoming_carryover(
         &mut self,
         carryover: UpsamplerCarryover,
@@ -325,7 +326,7 @@ impl GaussianFilterSpec {
                  {MIN_SUPPORTED_SOURCE_RATE_HZ}..={MAX_SUPPORTED_SOURCE_RATE_HZ} Hz range"
             ));
         }
-        if target_rate_hz <= source_rate_hz || target_rate_hz % source_rate_hz != 0 {
+        if target_rate_hz <= source_rate_hz || !target_rate_hz.is_multiple_of(source_rate_hz) {
             return Err(format!(
                 "{UNSUPPORTED_SAMPLE_RATE_PREFIX} Gaussian upsampler requires an exact integer \
                  ratio >= 2x (got {source_rate_hz} -> {target_rate_hz} Hz)"
@@ -511,7 +512,7 @@ pub fn short_gaussian_spec(
              {MIN_SUPPORTED_SOURCE_RATE_HZ}..={MAX_SUPPORTED_SOURCE_RATE_HZ} Hz range"
         ));
     }
-    if target_rate_hz <= source_rate_hz || target_rate_hz % source_rate_hz != 0 {
+    if target_rate_hz <= source_rate_hz || !target_rate_hz.is_multiple_of(source_rate_hz) {
         return Err(format!(
             "{UNSUPPORTED_SAMPLE_RATE_PREFIX} short Gaussian requires an exact integer ratio >= 2x \
              (got {source_rate_hz} -> {target_rate_hz} Hz)"
@@ -615,7 +616,7 @@ pub fn gauss_apod_4m_spec(
             "{UNSUPPORTED_SAMPLE_RATE_PREFIX} {source_rate_hz} Hz is outside supported range"
         ));
     }
-    if target_rate_hz <= source_rate_hz || target_rate_hz % source_rate_hz != 0 {
+    if target_rate_hz <= source_rate_hz || !target_rate_hz.is_multiple_of(source_rate_hz) {
         return Err(format!(
             "{UNSUPPORTED_SAMPLE_RATE_PREFIX} gauss-apod-4m requires an exact integer ratio >= 2x"
         ));
@@ -745,7 +746,7 @@ impl KaiserFilterSpec {
                 "{UNSUPPORTED_SAMPLE_RATE_PREFIX} {source_rate_hz} Hz is outside supported range"
             ));
         }
-        if target_rate_hz <= source_rate_hz || target_rate_hz % source_rate_hz != 0 {
+        if target_rate_hz <= source_rate_hz || !target_rate_hz.is_multiple_of(source_rate_hz) {
             return Err(format!(
                 "{UNSUPPORTED_SAMPLE_RATE_PREFIX} '{archetype}' requires an exact integer ratio >= 2x"
             ));
@@ -1388,9 +1389,11 @@ pub fn design_phase_converted_filter(
 /// - Failed builds remove their slot so a subsequent retry can succeed.
 /// - Eviction uses true LRU order (evicting the oldest entry not actively shared externally, or
 ///   the oldest entry when all are shared) rather than wiping all hot cached kernels.
+type OnceCacheSlot<V> = Arc<OnceLock<Result<Arc<V>, String>>>;
+
 struct LruOnceCache<K, V> {
     capacity: usize,
-    entries: HashMap<K, Arc<OnceLock<Result<Arc<V>, String>>>>,
+    entries: HashMap<K, OnceCacheSlot<V>>,
     order: VecDeque<K>,
 }
 
@@ -1557,8 +1560,8 @@ fn gauss_spec_for_plan(
                     f_stop * 0.85
                 },
             );
-            if f_stop > f_pass + 1.0 {
-                if let Ok(spec) = GaussianFilterSpec::from_pass_stop(
+            if f_stop > f_pass + 1.0
+                && let Ok(spec) = GaussianFilterSpec::from_pass_stop(
                     archetype,
                     plan.source_rate_hz,
                     plan.target_rate_hz,
@@ -1568,7 +1571,6 @@ fn gauss_spec_for_plan(
                 ) {
                     return Ok(spec);
                 }
-            }
         }
     }
     GaussianFilterSpec::for_default_archetype(archetype, plan.source_rate_hz, plan.target_rate_hz)
@@ -2110,6 +2112,7 @@ impl Upsampler for PolyphaseFirUpsampler {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     fn set_incoming_carryover(
         &mut self,
         carryover: UpsamplerCarryover,
@@ -2252,6 +2255,7 @@ impl Upsampler for SimpleWindowedSincUpsampler {
     fn flush(&mut self) -> Result<StereoF64Buffer, String> {
         self.0.flush()
     }
+    #[allow(clippy::result_large_err)]
     fn set_incoming_carryover(
         &mut self,
         carryover: UpsamplerCarryover,

@@ -669,13 +669,13 @@ mod tests {
         // (`-3.01 dBTP`), plus another loud burst at frame 49152 (`0.55` sample peak, low freq)!
         // Notice: `0.50` is > `0.55 * 0.495`, so the fs/4@45deg burst MUST survive the gate and
         // produce the global true peak `0.7071` even though its sample peak (0.50) < 0.55!
-        for i in 16_360..16_440 {
+        for (i, slot) in left.iter_mut().enumerate().take(16_440).skip(16_360) {
             let v =
                 0.50 * std::f64::consts::SQRT_2 * (2.0 * PI * 0.25 * (i as f64) + PI / 4.0).sin();
-            left[i] = v.clamp(-0.50, 0.50);
+            *slot = v.clamp(-0.50, 0.50);
         }
-        for i in 49_140..49_220 {
-            right[i] = 0.55 * (2.0 * PI * 0.01 * (i as f64)).sin();
+        for (i, slot) in right.iter_mut().enumerate().take(49_220).skip(49_140) {
+            *slot = 0.55 * (2.0 * PI * 0.01 * (i as f64)).sin();
         }
 
         let ungated = meter.scan_stereo_ungated(&left, &right);

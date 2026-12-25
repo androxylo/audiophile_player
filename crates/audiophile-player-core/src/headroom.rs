@@ -11,6 +11,7 @@
 //! - **Convolution is scaled ONLY by the excess** over `0.0 dBFS` of:
 //!   - `P + A_isp + G_up + max(G_c, 0)` (metadata-driven), or
 //!   - `M + G_up` (when a current full-scan post-chain peak `M` exists),
+//!
 //!   where `A_isp = 3.0 dB` for a sample-peak or unknown peak and `0.0 dB` for a true peak,
 //!   and `G_c` is the active REW filter's `max |H(f)|` in dB (uncapped; REW filters are never
 //!   normalized at load so their boosts fill hardware dips on purpose).
@@ -217,8 +218,8 @@ impl TrackPeakMetadata {
         if self.true_peak_invalid {
             return None;
         }
-        if let Some(p) = self.true_peak_linear {
-            if p.is_finite() && p > 0.0 {
+        if let Some(p) = self.true_peak_linear
+            && p.is_finite() && p > 0.0 {
                 if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
                     return None;
                 }
@@ -237,12 +238,11 @@ impl TrackPeakMetadata {
                     }
                 }
             }
-        }
 
         // §2 tag sanity: track sample peak must be <= album sample peak (within 0.5% rounding)
         // whenever both positive finite tags exist.
-        if let (Some(tp), Some(ap)) = (self.replaygain_track_peak, self.replaygain_album_peak) {
-            if tp.is_finite()
+        if let (Some(tp), Some(ap)) = (self.replaygain_track_peak, self.replaygain_album_peak)
+            && tp.is_finite()
                 && ap.is_finite()
                 && tp > 0.0
                 && ap > 0.0
@@ -250,11 +250,10 @@ impl TrackPeakMetadata {
             {
                 return None;
             }
-        }
 
         // Priority 3: REPLAYGAIN_TRACK_PEAK.
-        if let Some(p) = self.replaygain_track_peak {
-            if p.is_finite() && p > 0.0 {
+        if let Some(p) = self.replaygain_track_peak
+            && p.is_finite() && p > 0.0 {
                 if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
                     return None;
                 }
@@ -272,11 +271,10 @@ impl TrackPeakMetadata {
                     });
                 }
             }
-        }
 
         // Priority 4: REPLAYGAIN_ALBUM_PEAK.
-        if let Some(p) = self.replaygain_album_peak {
-            if p.is_finite() && p > 0.0 {
+        if let Some(p) = self.replaygain_album_peak
+            && p.is_finite() && p > 0.0 {
                 if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
                     return None;
                 }
@@ -294,7 +292,6 @@ impl TrackPeakMetadata {
                     });
                 }
             }
-        }
 
         None
     }

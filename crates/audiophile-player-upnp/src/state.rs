@@ -232,19 +232,17 @@ impl UpnpRendererState {
     pub fn snapshot(&self) -> AvTransportSnapshot {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut elapsed_s = st.accumulated_elapsed_s;
-        if st.transport_state == TransportState::Playing {
-            if let Some(started) = st.playing_started_at {
+        if st.transport_state == TransportState::Playing
+            && let Some(started) = st.playing_started_at {
                 elapsed_s += started.elapsed().as_secs_f64();
             }
-        }
         let duration_s = st
             .active_duration_s
             .or_else(|| st.current.as_ref().and_then(|c| c.duration_s));
-        if let Some(dur) = duration_s {
-            if dur > 0.0 && elapsed_s > dur {
+        if let Some(dur) = duration_s
+            && dur > 0.0 && elapsed_s > dur {
                 elapsed_s = dur;
             }
-        }
         AvTransportSnapshot {
             transport_state: st.transport_state,
             transport_status: st.transport_status.clone(),
@@ -490,11 +488,10 @@ impl UpnpRendererState {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let _ = Self::bump_transport_gen(&mut st);
-            if st.transport_state == TransportState::Playing {
-                if let Some(started) = st.playing_started_at.take() {
+            if st.transport_state == TransportState::Playing
+                && let Some(started) = st.playing_started_at.take() {
                     st.accumulated_elapsed_s += started.elapsed().as_secs_f64();
                 }
-            }
             st.transport_state = if st.current.is_some() {
                 TransportState::PausedPlayback
             } else {
@@ -588,11 +585,10 @@ impl UpnpRendererState {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return;
                 }
-            }
             if let Some(next_gen) = prefetched_next_gen {
                 let promoted_desc = if st.next.as_ref().is_some_and(|(g, _)| *g == next_gen) {
                     st.prefetched_nexts.retain(|(g, _)| *g != next_gen);
@@ -620,12 +616,11 @@ impl UpnpRendererState {
                     st.transport_state = TransportState::Playing;
                     st.transport_status = "OK".to_string();
                     st.playing_started_at = Some(Instant::now());
-                    if let Some(dur) = decoded_duration_s {
-                        if st.active_duration_s != Some(dur) {
+                    if let Some(dur) = decoded_duration_s
+                        && st.active_duration_s != Some(dur) {
                             st.active_duration_s = Some(dur);
                             changed = true;
                         }
-                    }
                 }
             } else if st.current.as_ref().is_some_and(|c| c.uri == uri) {
                 if st.transport_state != TransportState::Playing {
@@ -634,12 +629,11 @@ impl UpnpRendererState {
                 st.transport_state = TransportState::Playing;
                 st.transport_status = "OK".to_string();
                 st.playing_started_at = Some(Instant::now());
-                if let Some(dur) = decoded_duration_s {
-                    if st.active_duration_s != Some(dur) {
+                if let Some(dur) = decoded_duration_s
+                    && st.active_duration_s != Some(dur) {
                         st.active_duration_s = Some(dur);
                         changed = true;
                     }
-                }
             }
         }
         if changed {
@@ -662,11 +656,10 @@ impl UpnpRendererState {
     ) {
         let uri = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return;
                 }
-            }
             st.current.as_ref().map(|c| c.uri.clone())
         };
         if let Some(u) = uri {
@@ -696,11 +689,10 @@ impl UpnpRendererState {
         expected_transport_gen: Option<u64>,
     ) -> Option<UpnpPlayRequest> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(exp) = expected_transport_gen {
-            if st.transport_gen != exp {
+        if let Some(exp) = expected_transport_gen
+            && st.transport_gen != exp {
                 return None;
             }
-        }
         let cur = st.current.as_ref().filter(|c| c.uri == uri)?;
         let mut req = cur.to_play_request();
         req.transport_gen = Some(st.transport_gen);
@@ -716,11 +708,10 @@ impl UpnpRendererState {
         expected_transport_gen: Option<u64>,
     ) -> Option<UpnpPlayRequest> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(exp) = expected_transport_gen {
-            if st.transport_gen != exp {
+        if let Some(exp) = expected_transport_gen
+            && st.transport_gen != exp {
                 return None;
             }
-        }
         let prefetched = if let Some((_, desc)) = st.next.as_ref().filter(|(g, _)| *g == next_gen) {
             Some(desc)
         } else {
@@ -731,10 +722,9 @@ impl UpnpRendererState {
         };
         let mut req = if let Some(desc) = prefetched {
             desc.to_play_request_prefetched(next_gen)
-        } else if let Some(cur) = st.current.as_ref().filter(|c| c.uri == uri) {
-            cur.to_play_request()
         } else {
-            return None;
+            let cur = st.current.as_ref().filter(|c| c.uri == uri)?;
+            cur.to_play_request()
         };
         req.transport_gen = Some(st.transport_gen);
         Some(req)
@@ -751,11 +741,10 @@ impl UpnpRendererState {
     ) -> Option<UpnpPlayRequest> {
         let req = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return None;
                 }
-            }
             if !matches!(
                 st.transport_state,
                 TransportState::Stopped | TransportState::PausedPlayback
@@ -824,11 +813,10 @@ impl UpnpRendererState {
     ) -> Option<UpnpPlayRequest> {
         let promoted = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return None;
                 }
-            }
             let (next_gen, next) = st.next.take()?;
             let tgen = Self::bump_transport_gen(&mut st);
             st.prefetched_nexts.retain(|(g, _)| *g != next_gen);
@@ -855,11 +843,10 @@ impl UpnpRendererState {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return;
                 }
-            }
             st.prefetched_nexts.clear();
             if matches!(
                 st.transport_state,
@@ -891,11 +878,10 @@ impl UpnpRendererState {
         let mut changed = false;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(exp) = expected_transport_gen {
-                if st.transport_gen != exp {
+            if let Some(exp) = expected_transport_gen
+                && st.transport_gen != exp {
                     return;
                 }
-            }
             st.transport_status = "ERROR_OCCURRED".to_string();
             if st.transport_state != TransportState::Stopped {
                 st.transport_state = if st.current.is_some() {

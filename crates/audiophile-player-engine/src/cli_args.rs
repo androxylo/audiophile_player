@@ -772,14 +772,14 @@ where
     Ok(RunMode::Filters(FiltersCommand { paths, action }))
 }
 
-fn parse_help_args<I>(mut iter: I) -> Result<RunMode, String>
+fn parse_help_args<I>(iter: I) -> Result<RunMode, String>
 where
     I: Iterator<Item = OsString>,
 {
     let mut topic: Option<String> = None;
     let mut as_json = false;
     let mut as_markdown = false;
-    while let Some(raw) = iter.next() {
+    for raw in iter {
         let arg = require_utf8_arg("help", raw)?;
         match arg.as_str() {
             "--json" => as_json = true,
@@ -949,12 +949,12 @@ where
     }
 }
 
-fn parse_status_args<I>(mut iter: I) -> Result<RunMode, String>
+fn parse_status_args<I>(iter: I) -> Result<RunMode, String>
 where
     I: Iterator<Item = OsString>,
 {
     let mut as_json = false;
-    while let Some(raw) = iter.next() {
+    for raw in iter {
         let arg = require_utf8_arg("status", raw)?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("status".to_string()))),
@@ -965,12 +965,12 @@ where
     Ok(RunMode::Status { as_json })
 }
 
-fn parse_open_args<I>(mut iter: I) -> Result<RunMode, String>
+fn parse_open_args<I>(iter: I) -> Result<RunMode, String>
 where
     I: Iterator<Item = OsString>,
 {
     let mut as_json = false;
-    while let Some(raw) = iter.next() {
+    for raw in iter {
         let arg = require_utf8_arg("open", raw)?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("open".to_string()))),
@@ -1109,7 +1109,7 @@ fn parse_mcp_args<I>(mut iter: I) -> Result<RunMode, String>
 where
     I: Iterator<Item = OsString>,
 {
-    while let Some(raw) = iter.next() {
+    if let Some(raw) = iter.next() {
         let arg = require_utf8_arg("mcp", raw)?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("mcp".to_string()))),

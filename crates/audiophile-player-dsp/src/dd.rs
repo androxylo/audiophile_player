@@ -19,24 +19,28 @@ pub struct Dd {
 }
 
 /// High-precision `pi` to ~106 bits.
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 pub const DD_PI: Dd = Dd {
     hi: 3.141592653589793116e+00,
     lo: 1.224646799147353207e-16,
 };
 
 /// High-precision `2 * pi` to ~106 bits.
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 pub const DD_TWO_PI: Dd = Dd {
     hi: 6.283185307179586232e+00,
     lo: 2.449293598294706414e-16,
 };
 
 /// High-precision `pi / 2` to ~106 bits.
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 pub const DD_HALF_PI: Dd = Dd {
     hi: 1.570796326794896558e+00,
     lo: 6.123233995736766036e-17,
 };
 
 /// High-precision `ln(2)` to ~106 bits.
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 pub const DD_LN2: Dd = Dd {
     hi: 6.931471805599452862e-01,
     lo: 2.319046813846299558e-17,
@@ -107,6 +111,7 @@ impl Dd {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         let s = two_sum(self.hi, rhs.hi);
         let t = two_sum(self.lo, rhs.lo);
@@ -122,11 +127,13 @@ impl Dd {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         self.add(rhs.neg())
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         let p = two_prod(self.hi, rhs.hi);
         let e = self.hi * rhs.lo + self.lo * rhs.hi;
@@ -147,6 +154,7 @@ impl Dd {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: Self) -> Self {
         let q1 = self.hi / rhs.hi;
         let r1 = self.sub(rhs.mul_f64(q1));
