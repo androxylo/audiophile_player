@@ -4,7 +4,7 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
-## Unreleased (target v0.6.0) — Windows Installer, Tray Mode & Web UI Hardening
+## v0.6.0 — Windows Installer, Tray Mode & Web UI Hardening
 
 | | |
 |---|---|

@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "ap-exclusive-acx"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "audiophile-player-stream-protocol",
  "bindgen",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-stream-protocol"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "bindgen"

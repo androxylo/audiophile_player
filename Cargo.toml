@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["androxylo"]
@@ -33,14 +33,14 @@ homepage = "https://www.superbestaudiofriends.org/index.php?threads/opensource-a
 # (used for local builds). Keep `version` equal to [workspace.package].version.
 # audiophile-player-capture (used by roomfir) and audiophile-player-verify (dev-dependency and
 # tool) are leaf crates here, so they are intentionally not listed.
-audiophile-player-core = { version = "0.5.1", path = "crates/audiophile-player-core" }
-audiophile-player-stream-protocol = { version = "0.5.1", path = "crates/audiophile-player-stream-protocol" }
-audiophile-player-source = { version = "0.5.1", path = "crates/audiophile-player-source" }
-audiophile-player-dsp = { version = "0.5.1", path = "crates/audiophile-player-dsp" }
-audiophile-player-output-win = { version = "0.5.1", path = "crates/audiophile-player-output-win" }
-audiophile-player-control = { version = "0.5.1", path = "crates/audiophile-player-control" }
-audiophile-player-upnp = { version = "0.5.1", path = "crates/audiophile-player-upnp" }
-audiophile-player-engine = { version = "0.5.1", path = "crates/audiophile-player-engine" }
+audiophile-player-core = { version = "0.6.0", path = "crates/audiophile-player-core" }
+audiophile-player-stream-protocol = { version = "0.6.0", path = "crates/audiophile-player-stream-protocol" }
+audiophile-player-source = { version = "0.6.0", path = "crates/audiophile-player-source" }
+audiophile-player-dsp = { version = "0.6.0", path = "crates/audiophile-player-dsp" }
+audiophile-player-output-win = { version = "0.6.0", path = "crates/audiophile-player-output-win" }
+audiophile-player-control = { version = "0.6.0", path = "crates/audiophile-player-control" }
+audiophile-player-upnp = { version = "0.6.0", path = "crates/audiophile-player-upnp" }
+audiophile-player-engine = { version = "0.6.0", path = "crates/audiophile-player-engine" }
 
 # Optimize third-party codec/DSP dependencies even in dev/test builds so
 # decoding large 32-bit/384 kHz HiRes FLACs stays fast during `cargo test`.

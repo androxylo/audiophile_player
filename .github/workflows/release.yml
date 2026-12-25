@@ -144,7 +144,7 @@ jobs:
                       else { $null }
           if (-not $isccPath) { throw "Inno Setup compiler (ISCC.exe >= 6.3) not found on runner." }
           $isccVer = [version]((Get-Item -LiteralPath $isccPath).VersionInfo.FileVersion -replace '[^0-9.]', '')
-          if ($isccVer -lt [version]"6.3.0.0") {
+          if ($isccVer -lt [version]"6.3.0") {
             throw "Inno Setup compiler version $isccVer is older than required 6.3."
           }
           Write-Host "Using Inno Setup $isccVer at $isccPath"
