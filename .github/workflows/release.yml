@@ -138,16 +138,51 @@ jobs:
           }
 
           # Require preinstalled Inno Setup 6.3+ (never download at build time).
-          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          $isccPath = if ($isccCmd) { $isccCmd.Source }
-                      elseif (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-                      else { $null }
+          # Prefer real install paths before PATH because Chocolatey shims report PE FileVersion 0.0.0.0.
+          $isccCandidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          $isccPath = $isccCandidates | Select-Object -First 1
           if (-not $isccPath) { throw "Inno Setup compiler (ISCC.exe >= 6.3) not found on runner." }
-          $isccVer = [version]((Get-Item -LiteralPath $isccPath).VersionInfo.FileVersion -replace '[^0-9.]', '')
-          if ($isccVer -lt [version]"6.3.0") {
-            throw "Inno Setup compiler version $isccVer is older than required 6.3."
+
+          $isccVer = $null
+          $verFiles = @(
+            (Join-Path (Split-Path -Parent $isccPath) "ISCmplr.dll"),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCmplr.dll",
+            "${env:ProgramFiles}\Inno Setup 6\ISCmplr.dll",
+            $isccPath
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          foreach ($vf in $verFiles) {
+            $vi = (Get-Item -LiteralPath $vf).VersionInfo
+            foreach ($rawVer in @($vi.FileVersion, $vi.ProductVersion)) {
+              $cleanVer = ($rawVer -replace '[^0-9.]', '').Trim('.')
+              $parsed = $null
+              if ($cleanVer -and [version]::TryParse($cleanVer, [ref]$parsed) -and $parsed -gt [version]"0.0.0.0") {
+                $isccVer = $parsed
+                break
+              }
+            }
+            if ($isccVer) { break }
           }
-          Write-Host "Using Inno Setup $isccVer at $isccPath"
+          if (-not $isccVer) {
+            $helpOut = (& $isccPath /? 2>&1) -join "`n"
+            if ($helpOut -match 'Inno Setup\s+(\d+\.\d+(?:\.\d+)?)') {
+              $parsed = $null
+              if ([version]::TryParse($Matches[1], [ref]$parsed) -and $parsed -gt [version]"0.0.0.0") {
+                $isccVer = $parsed
+              }
+            }
+          }
+          if ($isccVer) {
+            if ($isccVer -lt [version]"6.3.0") {
+              throw "Inno Setup compiler version $isccVer is older than required 6.3."
+            }
+            Write-Host "Using Inno Setup $isccVer at $isccPath"
+          } else {
+            Write-Warning "Could not determine Inno Setup version from PE metadata or '/?' at $isccPath; relying on #if VER >= 0x06030000 in installer\audiophile-player.iss."
+          }
 
           $env:AP_VERSION = $ver
           $env:AP_STAGE_DIR = $stageRoot
@@ -162,9 +197,12 @@ jobs:
           $smokeMusic = Join-Path $env:RUNNER_TEMP "ap-smoke-music"
           New-Item -ItemType Directory -Force -Path $smokeMusic | Out-Null
           $installLog = Join-Path $PWD "dist\install-smoke.log"
-          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$installLog", "/MUSICDIR=$smokeMusic")
+          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=$installLog", "/MUSICDIR=$smokeMusic")
           $p1 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
-          if ($p1.ExitCode -ne 0) { throw "Silent install failed with $($p1.ExitCode)" }
+          if ($p1.ExitCode -ne 0) {
+            Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
+            throw "Silent install failed with $($p1.ExitCode)"
+          }
 
           $installedExe = Join-Path $env:ProgramFiles "Audiophile Player\audiophile-player.exe"
           if (-not (Test-Path -LiteralPath $installedExe)) { throw "Installed exe missing: $installedExe" }
@@ -181,12 +219,16 @@ jobs:
           $cfgJson = (& $installedExe config show --json) | ConvertFrom-Json
           $musicEntry = $cfgJson.entries | Where-Object { $_.key -eq "player.music_dir" } | Select-Object -First 1
           if (-not $musicEntry -or $musicEntry.value -ne $smokeMusic) {
+            Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
             throw "Expected config player.music_dir='$smokeMusic', got '$($musicEntry.value)'"
           }
 
           # Upgrade-in-place smoke test (install same version twice).
           $p2 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
-          if ($p2.ExitCode -ne 0) { throw "Silent upgrade-in-place failed with $($p2.ExitCode)" }
+          if ($p2.ExitCode -ne 0) {
+            Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
+            throw "Silent upgrade-in-place failed with $($p2.ExitCode)"
+          }
 
           # Silent uninstall and confirm clean removal while preserving %APPDATA%\audiophile-player.
           $unins = Join-Path $env:ProgramFiles "Audiophile Player\unins000.exe"

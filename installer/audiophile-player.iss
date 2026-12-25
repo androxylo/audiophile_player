@@ -13,6 +13,10 @@
 ;   - Per-user config and autostart are written as the original (non-elevated) user.
 ;   - Uninstalling preserves the user's music library and %APPDATA%\audiophile-player.
 
+#if VER < 0x06030000
+  #error "Inno Setup 6.3.0 or newer is required (ExecAndCaptureOutput)."
+#endif
+
 #define AppVer GetEnv("AP_VERSION")
 #define Stage  GetEnv("AP_STAGE_DIR")
 
@@ -27,6 +31,7 @@
 AppId={{D2873042-3D63-4A0B-B004-76820367986C}
 AppName=Audiophile Player
 AppVersion={#AppVer}
+VersionInfoVersion={#AppVer}
 AppVerName=Audiophile Player {#AppVer}
 AppPublisher=androxylo
 AppPublisherURL=https://github.com/androxylo/audiophile_player
@@ -201,14 +206,17 @@ begin
 
   if EnsureTempExe then
   begin
-    if ExecAndCaptureOutput(TempExePath, 'config show --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
-    begin
-      if (ResultCode = 0) and (not Output.Error) then
+    try
+      if ExecAndCaptureOutput(TempExePath, 'config show --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
       begin
-        Result := JsonConfigEntryValue(Output.StdOut, 'player.music_dir');
-        if Result <> '' then
-          Exit;
+        if (ResultCode = 0) and (not Output.Error) then
+        begin
+          Result := JsonConfigEntryValue(Output.StdOut, 'player.music_dir');
+          if Result <> '' then
+            Exit;
+        end;
       end;
+    except
     end;
   end;
 
@@ -231,36 +239,39 @@ begin
 
   if EnsureTempExe then
   begin
-    if ExecAndCaptureOutput(TempExePath, 'devices --names', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
-    begin
-      if (ResultCode = 0) and (not Output.Error) then
+    try
+      if ExecAndCaptureOutput(TempExePath, 'devices --names', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
       begin
-        for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        if (ResultCode = 0) and (not Output.Error) then
         begin
-          RawLine := Trim(Output.StdOut[I]);
-          if RawLine = '' then
-            Continue;
-          IsAuto := False;
-          CleanName := RawLine;
-          if (Length(RawLine) >= 2) and (Copy(RawLine, 1, 2) = '* ') then
+          for I := 0 to GetArrayLength(Output.StdOut) - 1 do
           begin
-            IsAuto := True;
-            CleanName := Trim(Copy(RawLine, 3, Length(RawLine) - 2));
+            RawLine := Trim(Output.StdOut[I]);
+            if RawLine = '' then
+              Continue;
+            IsAuto := False;
+            CleanName := RawLine;
+            if (Length(RawLine) >= 2) and (Copy(RawLine, 1, 2) = '* ') then
+            begin
+              IsAuto := True;
+              CleanName := Trim(Copy(RawLine, 3, Length(RawLine) - 2));
+            end;
+            if CleanName = '' then
+              Continue;
+            LabelText := CleanName;
+            if IsAuto then
+              LabelText := CleanName + ' (auto-selected)';
+            SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
+            DacNames[GetArrayLength(DacNames) - 1] := CleanName;
+            DacPage.Add(LabelText);
+            if IsAuto then
+              AutoIdx := GetArrayLength(DacNames) - 1;
+            if (ChosenDevice <> '') and (CompareText(CleanName, ChosenDevice) = 0) then
+              PrevIdx := GetArrayLength(DacNames) - 1;
           end;
-          if CleanName = '' then
-            Continue;
-          LabelText := CleanName;
-          if IsAuto then
-            LabelText := CleanName + ' (auto-selected)';
-          SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
-          DacNames[GetArrayLength(DacNames) - 1] := CleanName;
-          DacPage.Add(LabelText);
-          if IsAuto then
-            AutoIdx := GetArrayLength(DacNames) - 1;
-          if (ChosenDevice <> '') and (CompareText(CleanName, ChosenDevice) = 0) then
-            PrevIdx := GetArrayLength(DacNames) - 1;
         end;
       end;
+    except
     end;
   end;
 
