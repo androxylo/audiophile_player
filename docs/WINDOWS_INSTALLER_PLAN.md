@@ -1,6 +1,6 @@
 # Windows installer: implementation plan
 
-Status: plan, not implemented. Target release: 0.6.0.
+Status: implemented on `main` (target release: 0.6.0; Setup exe not yet tagged/published).
 Audience: someone who has never opened a terminal. No AI agent needed.
 
 ## Decisions (made 2026-12-24)
@@ -51,6 +51,15 @@ Exit criteria:
 - A double-click shows no console, or only the blink in B.
 
 Write the result into this file.
+
+**Spike result (2026-12-24, Windows 11 26H2 Build `26300.0`, Windows SDK `10.0.26100.0` `mt.exe`):**
+**Option A (`consoleAllocationPolicy=detached`) wins on Windows 11 24H2+ (Build 26100+), paired with Option B (`FreeConsole()` fallback when `GetConsoleProcessList == 1` and `hwnd != 0` / non-redirected stdio) for Windows 10 and Windows 11 < 24H2.**
+- Embedded manifest with `<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>` on a `/SUBSYSTEM:CONSOLE` binary (`mt.exe -inputresource` confirmed).
+- Control binary (no manifest) via `ShellExecute` (Explorer-like): `hwnd=0x4807dc`, `console_procs=1`, `h_in/h_out/h_err` type `2` (`FILE_TYPE_CHAR`) — Windows spawned a new console window.
+- Detached-manifest binary via `ShellExecute` (no hidden flag) and via `DETACHED_PROCESS`: `hwnd=0x0`, `console_procs=0`, `h_in/h_out/h_err` = `0x0` — zero console window and zero flash.
+- Detached-manifest binary from PowerShell (`console_procs=4`) and `cmd.exe /c` (`console_procs=5`): `--version`, `--exit7` (exit code `7`), and piped stdin/stdout (`t=3`) all work normally with no `AllocConsoleWithOptions` call needed.
+- Detached-manifest binary via `CREATE_NO_WINDOW` with redirected stdin/stdout/stderr pipes (MCP client pattern): `stdout` echoed JSON-RPC payload verbatim, `exit=0`, handles type `3` (`FILE_TYPE_PIPE`).
+- Auto-tray rule: when `args.is_empty()`, enter tray mode if `console_procs == 0` (Win 11 24H2+ Explorer/shortcut launch) or if `console_procs == 1` with non-redirected console handles (Win 10 / Win 11 < 24H2 Explorer launch, calling `FreeConsole()`). CLI invocations with `console_procs >= 2` or redirected pipes/files stay in normal CLI mode.
 
 ### 2. Windows resources and static CRT (small)
 
@@ -253,9 +262,9 @@ In `build-and-test`, after `package-release.ps1 -WithoutDriver`:
 - **Settings in the tray and web UI.** Roadmap step 5 replaces "re-run Setup to change folder/DAC" and turns on the tray's "Settings…" item.
 - **ARM64** build and installer.
 
-## Open questions
+## Open questions (resolved 2026-12-24)
 
-1. Does `consoleAllocationPolicy` behave as needed with MCP stdio pipes, and from which Windows build? The spike answers this.
-2. Should the Setup offer **"Allow phones on Public networks too"** (unticked by default) for users whose home Wi-Fi is set to Public? The plan says no and has `doctor` explain instead.
-3. The over-the-shoulder admin case writes config into the right hive through `runasoriginaluser`. Is that enough, or should first-run config move into the tray itself (a first-run web page) once settings exist?
-4. Should the zip and `bootstrap.ps1 -Binary` keep shipping once the Setup exists, or should the zip become "portable" only?
+1. **`consoleAllocationPolicy` with MCP stdio pipes:** resolved by spike above — works cleanly on Windows 11 Build `26300.0`, paired with `FreeConsole()` fallback for Windows 10 / < 24H2.
+2. **Public network firewall option:** resolved — **Private only**; Public/remote access is intentionally never enabled (too much risk). `doctor` warns when Windows marks the active network Public.
+3. **Over-the-shoulder admin case:** `runasoriginaluser` writes config and autostart into the non-elevated user's hive; `doctor` flags stale autostart targets. Moving first-run config into the web UI remains part of roadmap step 5.
+4. **Zip and `bootstrap.ps1`:** resolved — keep all no-Setup options (portable zip, `bootstrap.ps1`, and `cargo install`) forever alongside the Setup exe.

@@ -161,7 +161,11 @@ pub enum RunMode {
         trace_wavert: bool,
         /// Explicit CLI overrides for `[ultimate]` and `[trackdb]` in `config.toml`.
         ultimate_override: UltimateCliOverride,
+        /// Run in Windows system-tray mode with rotating log file and no console window (`--tray`).
+        tray: bool,
     },
+    /// Enable or disable per-user Windows autostart (`HKCU\...\Run\AudiophilePlayer`) and exit.
+    TrayAutostart { enable: bool },
     /// Offline parallel resumable library scanner (`audiophile-player scan [FOLDER|ROOT] [OPTIONS]`).
     Scan {
         folder: Option<PathBuf>,
@@ -386,6 +390,8 @@ where
     let mut capture_disabled = false;
     let mut trace_wavert = false;
     let mut ultimate_override = UltimateCliOverride::default();
+    let mut tray = false;
+    let mut tray_autostart: Option<bool> = None;
     let mut idle = false;
     let mut show_version = false;
     let mut as_json = false;
@@ -407,6 +413,19 @@ where
             "-V" | "--version" => show_version = true,
             "--json" => as_json = true,
             "--idle" => idle = true,
+            "--tray" => tray = true,
+            "--tray-autostart" => {
+                let val_str = take_opt_str("--tray-autostart", &mut iter)?;
+                match val_str.to_ascii_lowercase().as_str() {
+                    "on" => tray_autostart = Some(true),
+                    "off" => tray_autostart = Some(false),
+                    other => {
+                        return Err(format!(
+                            "invalid --tray-autostart '{other}'; expected on or off"
+                        ));
+                    }
+                }
+            }
             "--music-dir" => music_dir = Some(take_opt_path("--music-dir", &mut iter)?),
             "--device" => device_filter = Some(take_opt_str("--device", &mut iter)?),
             "--output" => {
@@ -531,6 +550,10 @@ where
         );
     }
 
+    if let Some(enable) = tray_autostart {
+        return Ok(RunMode::TrayAutostart { enable });
+    }
+
     if idle {
         return Ok(RunMode::Idle);
     }
@@ -556,6 +579,7 @@ where
         capture_disabled,
         trace_wavert,
         ultimate_override,
+        tray,
     })
 }
 
@@ -1002,6 +1026,7 @@ pub fn validate_play_argv(flags: &[String]) -> Result<(), String> {
                 RunMode::Stop { .. } => "stop",
                 RunMode::Restart { .. } => "restart",
                 RunMode::Mcp => "mcp",
+                RunMode::TrayAutostart { .. } => "--tray-autostart",
                 RunMode::PlayRandom { .. } => unreachable!(),
             }
         )),
@@ -1135,6 +1160,7 @@ mod tests {
                 capture_disabled: false,
                 trace_wavert: false,
                 ultimate_override: UltimateCliOverride::default(),
+                tray: false,
             }
         );
     }
@@ -1286,6 +1312,7 @@ mod tests {
                     filterdb_dir: None,
                     choices_file: None,
                 },
+                tray: false,
             }
         );
 

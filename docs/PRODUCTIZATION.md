@@ -111,9 +111,8 @@ unverified; check the license file before acting.
 
 ## 4. Future exploration paths (too large to decide now)
 
-- **Packaging:** an Inno Setup installer with a tray mode is now planned in
-  [WINDOWS_INSTALLER_PLAN.md](WINDOWS_INSTALLER_PLAN.md). winget, signing and the Store come after it.
-  MSI or MSIX versus the current PowerShell bootstrap.
+- **Packaging:** an Inno Setup installer with tray mode is implemented for target v0.6.0 (see
+  [WINDOWS_INSTALLER_PLAN.md](WINDOWS_INSTALLER_PLAN.md)). No-Setup options (portable zip, `bootstrap.ps1`, and `cargo install`) stay supported permanently; winget, signing and the Store come later.
 - **Binary distribution from crates.io:** `cargo binstall` metadata pointing at GitHub release
   assets, so you get crates.io discovery without a compiler.
 - **Windows service mode** instead of the per-user process, which matters for a headless appliance PC.

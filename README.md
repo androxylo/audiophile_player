@@ -32,16 +32,17 @@ Windows 10/11 x64 and a USB DAC. Pick **one** way in:
 
 | | Way in | You do | Good for |
 |---|---|---|---|
-| 1 | **Paste one line** | Open PowerShell, paste the line below, approve the Windows admin prompt(s), wait 10-30 min while it builds | Most people. Builds the newest code on your PC from source you can read |
-| 2 | **Ask a free AI** | Install a free AI agent (Antigravity CLI or VS Code + Copilot Free), then type *"Install and set up https://github.com/androxylo/audiophile_player on this PC"* | People who'd rather ask than type. The AI can also control the player afterwards |
-| 3 | **Download prebuilt** | Run the installer with `-Binary`, or download the zip from [Releases](https://github.com/androxylo/audiophile_player/releases) and check its SHA-256 | No compiler, no admin prompt. May be older than the newest source |
-| 4 | **crates.io** | `cargo install audiophile-player --locked` | People with Rust 1.88+ and the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++") |
+| 1 | **Windows Setup (coming in v0.6.0)** | Download `audiophile-player-setup-vX.Y.Z-win-x64.exe` from [Releases](https://github.com/androxylo/audiophile_player/releases) (unsigned for now: click **More info → Run anyway**), pick your music folder and DAC | Most people. Installs to `Program Files`, adds tray icon + Start Menu shortcut + **Private-only** firewall rule. Never includes the kernel driver |
+| 2 | **Paste one line (no Setup exe)** | Open PowerShell, paste the line below, approve the Windows admin prompt(s), wait 10-30 min while it builds | Transparent source build (supported permanently). Builds the newest code on your PC from source you can read |
+| 3 | **Ask a free AI** | Install a free AI agent (Antigravity CLI or VS Code + Copilot Free), then type *"Install and set up https://github.com/androxylo/audiophile_player on this PC"* | People who'd rather ask than type. The AI can also control the player afterwards |
+| 4 | **Portable / prebuilt zip (no Setup exe)** | Run the installer with `-Binary`, or download the zip from [Releases](https://github.com/androxylo/audiophile_player/releases) and check its SHA-256 | No Setup exe, no compiler, no admin prompt (supported permanently) |
+| 5 | **crates.io** | `cargo install audiophile-player --locked` | People with Rust 1.88+ and the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++") |
 
 ```powershell
 $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s
 ```
 
-Then press the **Audiophile Player** icon on your desktop (ways 1-3), or run `audiophile-player` (way 4). Details for all four: **[Quick Start](docs/QUICK_START.md)**. For AI agents (Claude Code, VS Code, any MCP client), see [Control it from an AI agent](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
+Then click **Audiophile Player** in the Start Menu (tray icon + Web UI; Setup / ways 2-4), or run `audiophile-player` (way 5). Details for every path: **[Quick Start](docs/QUICK_START.md)**. For AI agents (Claude Code, VS Code, any MCP client), see [Control it from an AI agent](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
 
 ---
 

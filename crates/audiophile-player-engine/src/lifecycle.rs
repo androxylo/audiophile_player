@@ -609,7 +609,7 @@ pub fn is_valid_login_ui_url(raw: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn open_url_in_browser(url: &str) -> Result<(), CliError> {
+pub(crate) fn open_url_in_browser(url: &str) -> Result<(), CliError> {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteW(

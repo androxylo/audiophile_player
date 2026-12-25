@@ -61,8 +61,8 @@ pub fn version_json() -> JsonValue {
     ])
 }
 
-fn detect_install_kind() -> &'static str {
-    if let Ok(exe) = std::env::current_exe() {
+fn detect_install_kind_for_exe(exe: Option<&Path>) -> &'static str {
+    if let Some(exe) = exe {
         // Review #9 Q14: check `install-receipt.yaml` FIRST (handling both quoted `'binary'`
         // written by bootstrap.ps1 and unquoted values) in both exe's parent and grandparent
         // (for `<root>\bin\vX.Y.Z\audiophile-player.exe` layouts).
@@ -89,14 +89,218 @@ fn detect_install_kind() -> &'static str {
             }
         }
         let lower = exe.to_string_lossy().to_ascii_lowercase();
+        if let Some(parent) = exe.parent() {
+            if parent.join("unins000.exe").is_file()
+                || lower.contains("\\program files\\audiophile player\\")
+                || lower.contains("\\program files (x86)\\audiophile player\\")
+            {
+                return "setup";
+            }
+        }
         if lower.contains("\\target\\release\\") || lower.contains("\\target\\debug\\") {
             return "source";
         }
         if lower.contains("\\bin\\v") || lower.contains("/bin/v") {
             return "binary";
         }
+        if exe.parent().is_some_and(|p| {
+            p.join("scripts")
+                .join("launch-audiophile-player.ps1")
+                .is_file()
+        }) {
+            return "zip";
+        }
     }
     "source"
+}
+
+fn detect_install_kind() -> &'static str {
+    let exe = std::env::current_exe().ok();
+    detect_install_kind_for_exe(exe.as_deref())
+}
+
+fn normalize_win_path_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn evaluate_network_profiles(profiles: &[String]) -> DoctorCheck {
+    let cleaned: Vec<String> = profiles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return DoctorCheck::pass(
+            "network_profile",
+            "no active network profile reported (or query unavailable)",
+        );
+    }
+    let has_public = cleaned.iter().any(|p| p.eq_ignore_ascii_case("Public"));
+    let joined = cleaned.join(", ");
+    if has_public {
+        DoctorCheck::fail(
+            "network_profile",
+            "warn",
+            format!("active profile(s): {joined}"),
+            "Windows reports a Public network profile; the Private-only firewall rule intentionally blocks UPnP on Public networks",
+            "Switch your trusted home network to Private in Windows Settings -> Network & internet (Public/remote access is intentionally disallowed)",
+        )
+    } else {
+        DoctorCheck::pass("network_profile", format!("active profile(s): {joined}"))
+    }
+}
+
+fn evaluate_firewall_rules(
+    rules: &[(bool, String, String)],
+    current_exe: &Path,
+    install_kind: &str,
+) -> DoctorCheck {
+    if rules.is_empty() {
+        if install_kind == "setup" {
+            return DoctorCheck::fail(
+                "firewall_rule",
+                "warn",
+                "rule 'Audiophile Player' not found",
+                "Expected Private-only inbound firewall rule is missing for this Setup install",
+                "Re-run Audiophile Player Setup to restore the Private-only firewall rule",
+            );
+        }
+        return DoctorCheck::pass(
+            "firewall_rule",
+            "rule 'Audiophile Player' not installed (Setup creates a Private-only rule automatically)",
+        );
+    }
+    let cur_key = normalize_win_path_key(current_exe);
+    let mut matches_exe = false;
+    let mut exposes_public = false;
+    let mut first_prog = String::new();
+    let mut first_profile = String::new();
+    for (enabled, profile, prog) in rules {
+        if first_prog.is_empty() {
+            first_prog = prog.clone();
+            first_profile = profile.clone();
+        }
+        if *enabled && normalize_win_path_key(Path::new(prog)) == cur_key {
+            matches_exe = true;
+            first_prog = prog.clone();
+            first_profile = profile.clone();
+        }
+        let lower_prof = profile.to_ascii_lowercase();
+        if *enabled && (lower_prof.contains("public") || lower_prof.contains("any")) {
+            exposes_public = true;
+        }
+    }
+    if exposes_public {
+        return DoctorCheck::fail(
+            "firewall_rule",
+            "warn",
+            format!("rule 'Audiophile Player' allows profile '{first_profile}'"),
+            "Firewall rule unexpectedly allows Public/Any network profile",
+            if install_kind == "setup" {
+                "Re-run Audiophile Player Setup to reset the firewall rule to Private only"
+            } else {
+                "Restrict the 'Audiophile Player' firewall rule to Profile=Private"
+            },
+        );
+    }
+    if !matches_exe {
+        return DoctorCheck::fail(
+            "firewall_rule",
+            "warn",
+            format!(
+                "rule 'Audiophile Player' targets '{first_prog}' (current exe: '{}')",
+                current_exe.display()
+            ),
+            "Firewall rule does not match the currently running executable (or is disabled)",
+            if install_kind == "setup" {
+                "Re-run Audiophile Player Setup to update the firewall rule path"
+            } else {
+                "Update or recreate the 'Audiophile Player' Private-only rule for this executable if UPnP discovery is blocked"
+            },
+        );
+    }
+    DoctorCheck::pass(
+        "firewall_rule",
+        format!("enabled ({first_profile}) -> {first_prog}"),
+    )
+}
+
+fn evaluate_autostart_status(
+    entry: Option<&str>,
+    current_exe: Option<&Path>,
+    exe_exists: impl Fn(&Path) -> bool,
+) -> DoctorCheck {
+    let Some(raw) = entry.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DoctorCheck::pass("tray_autostart", "disabled (Start with Windows is off)");
+    };
+    let Some(target) = crate::tray::parse_autostart_exe_path(raw) else {
+        return DoctorCheck::fail(
+            "tray_autostart",
+            "warn",
+            format!("unparseable Run entry: {raw}"),
+            "Start with Windows registry value could not be parsed",
+            "Run `audiophile-player --tray-autostart off` to clear it",
+        );
+    };
+    if !exe_exists(&target) {
+        return DoctorCheck::fail(
+            "tray_autostart",
+            "warn",
+            format!("stale -> {} (missing)", target.display()),
+            "Start with Windows points to an executable that no longer exists",
+            "Run `audiophile-player --tray-autostart off` (or toggle Start with Windows in the tray menu)",
+        );
+    }
+    if let Some(cur) = current_exe {
+        if normalize_win_path_key(&target) != normalize_win_path_key(cur) {
+            return DoctorCheck::fail(
+                "tray_autostart",
+                "warn",
+                format!("enabled -> {} (differs from current exe)", target.display()),
+                "Start with Windows points to a different copy of audiophile-player.exe",
+                "Toggle Start with Windows in the tray menu or run `audiophile-player --tray-autostart on` from the copy you want to use",
+            );
+        }
+    }
+    DoctorCheck::pass("tray_autostart", format!("enabled -> {}", target.display()))
+}
+
+#[cfg(windows)]
+fn query_windows_network_and_firewall() -> (Vec<String>, Vec<(bool, String, String)>) {
+    let script = concat!(
+        "Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { 'PROF|' + $_.NetworkCategory }; ",
+        "Get-NetFirewallRule -DisplayName 'Audiophile Player' -ErrorAction SilentlyContinue | ForEach-Object { ",
+        "$p = ($_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program; ",
+        "'FW|' + $_.Enabled + '|' + $_.Profile + '|' + $p }; exit 0"
+    );
+    let mut profiles = Vec::new();
+    let mut rules = Vec::new();
+    if let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+    {
+        if !out.stdout.is_empty() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(prof) = line.trim().strip_prefix("PROF|") {
+                    profiles.push(prof.to_string());
+                } else if let Some(rest) = line.trim().strip_prefix("FW|") {
+                    let mut parts = rest.splitn(3, '|');
+                    if let (Some(en), Some(prof), Some(prog)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        let enabled = en.eq_ignore_ascii_case("True");
+                        rules.push((enabled, prof.to_string(), prog.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    (profiles, rules)
 }
 
 #[derive(Debug, Clone)]
@@ -738,12 +942,30 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
         },
     ));
 
+    // 8. Windows network profile, Private-only firewall rule, and tray autostart (read-only).
+    let install_kind = detect_install_kind();
+    let cur_exe = std::env::current_exe().ok();
+    #[cfg(windows)]
+    {
+        let (profiles, fw_rules) = query_windows_network_and_firewall();
+        checks.push(evaluate_network_profiles(&profiles));
+        if let Some(ref exe) = cur_exe {
+            checks.push(evaluate_firewall_rules(&fw_rules, exe, install_kind));
+        }
+    }
+    let autostart_entry = crate::tray::read_autostart_entry();
+    checks.push(evaluate_autostart_status(
+        autostart_entry.as_deref(),
+        cur_exe.as_deref(),
+        |p| p.is_file(),
+    ));
+
     let has_errors = checks.iter().any(|c| !c.ok && c.severity == "error");
     let report = JsonValue::obj(vec![
         ("schema", JsonValue::from("ap.doctor/1")),
         ("ok", JsonValue::from(!has_errors)),
         ("version", JsonValue::from(env!("CARGO_PKG_VERSION"))),
-        ("install_kind", JsonValue::from(detect_install_kind())),
+        ("install_kind", JsonValue::from(install_kind)),
         (
             "checks",
             JsonValue::Array(checks.iter().map(DoctorCheck::to_json).collect()),
@@ -1173,5 +1395,71 @@ mod tests {
         assert_eq!(reloaded.config.player.device, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_evaluates_network_profiles_firewall_and_autostart() {
+        let priv_ok = evaluate_network_profiles(&["Private".to_string()]);
+        assert!(priv_ok.ok);
+        let pub_warn = evaluate_network_profiles(&["Public".to_string()]);
+        assert!(!pub_warn.ok);
+        assert_eq!(pub_warn.severity, "warn");
+
+        let exe = Path::new(r"C:\Program Files\Audiophile Player\audiophile-player.exe");
+        let missing_setup = evaluate_firewall_rules(&[], exe, "setup");
+        assert!(!missing_setup.ok);
+        assert_eq!(missing_setup.severity, "warn");
+        let missing_src = evaluate_firewall_rules(&[], exe, "source");
+        assert!(missing_src.ok);
+        let match_priv = evaluate_firewall_rules(
+            &[(true, "Private".to_string(), exe.display().to_string())],
+            exe,
+            "setup",
+        );
+        assert!(match_priv.ok);
+        let mismatch = evaluate_firewall_rules(
+            &[(
+                true,
+                "Private".to_string(),
+                r"C:\Old\audiophile-player.exe".to_string(),
+            )],
+            exe,
+            "setup",
+        );
+        assert!(!mismatch.ok);
+        let public_fw = evaluate_firewall_rules(
+            &[(
+                true,
+                "Private, Public".to_string(),
+                exe.display().to_string(),
+            )],
+            exe,
+            "setup",
+        );
+        assert!(!public_fw.ok);
+
+        assert!(evaluate_autostart_status(None, Some(exe), |_| true).ok);
+        let ok_auto = evaluate_autostart_status(
+            Some(r#""C:\Program Files\Audiophile Player\audiophile-player.exe" --tray"#),
+            Some(exe),
+            |_| true,
+        );
+        assert!(ok_auto.ok);
+        let stale_auto = evaluate_autostart_status(
+            Some(r#""C:\Gone\audiophile-player.exe" --tray"#),
+            Some(exe),
+            |_| false,
+        );
+        assert!(!stale_auto.ok);
+        assert_eq!(stale_auto.severity, "warn");
+        assert!(stale_auto.detail.contains("stale"));
+
+        assert_eq!(detect_install_kind_for_exe(Some(exe)), "setup");
+        assert_eq!(
+            detect_install_kind_for_exe(Some(Path::new(
+                r"C:\repo\target\release\audiophile-player.exe"
+            ))),
+            "source"
+        );
     }
 }

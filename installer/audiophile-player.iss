@@ -1,0 +1,403 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 androxylo
+;
+; Inno Setup 6.3+ per-machine installer for Audiophile Player (Windows 10/11 x64).
+; Build via CI or locally with:
+;   $env:AP_VERSION   = "0.5.1"
+;   $env:AP_STAGE_DIR = "C:\path\to\audiophile-player-v0.5.1-win-x64"
+;   iscc /Q installer\audiophile-player.iss
+;
+; Security & scope invariants:
+;   - Never bundles the opt-in ACX kernel driver (drivers/ap-exclusive-acx).
+;   - Firewall rule allows inbound traffic strictly on Private network profiles (no Public/remote access).
+;   - Per-user config and autostart are written as the original (non-elevated) user.
+;   - Uninstalling preserves the user's music library and %APPDATA%\audiophile-player.
+
+#define AppVer GetEnv("AP_VERSION")
+#define Stage  GetEnv("AP_STAGE_DIR")
+
+#if AppVer == ""
+  #error "AP_VERSION environment variable must be set (e.g. 0.6.0)"
+#endif
+#if Stage == ""
+  #error "AP_STAGE_DIR environment variable must be set to the extracted app-only zip folder"
+#endif
+
+[Setup]
+AppId={{D2873042-3D63-4A0B-B004-76820367986C}
+AppName=Audiophile Player
+AppVersion={#AppVer}
+AppVerName=Audiophile Player {#AppVer}
+AppPublisher=androxylo
+AppPublisherURL=https://github.com/androxylo/audiophile_player
+AppSupportURL=https://github.com/androxylo/audiophile_player/issues
+DefaultDirName={autopf}\Audiophile Player
+DefaultGroupName=Audiophile Player
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.19041
+OutputDir=..\dist
+OutputBaseFilename=audiophile-player-setup-v{#AppVer}-win-x64
+SetupIconFile={#Stage}\assets\audiophile-player.ico
+UninstallDisplayIcon={app}\audiophile-player.exe
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+DisableProgramGroupPage=yes
+Compression=lzma2
+SolidCompression=yes
+; GPL-3.0-or-later needs no click-through EULA; LICENSE is installed into {app}.
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+ConfirmUninstall=Are you sure you want to remove %1?%n%nYour music library and settings in %%APPDATA%%\audiophile-player will be kept in place.
+
+[Files]
+Source: "{#Stage}\audiophile-player.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\audiophile-player.exe"; Flags: dontcopy noencryption
+Source: "{#Stage}\audiophile-player.example.toml"; DestDir: "{app}"
+Source: "{#Stage}\LICENSE"; DestDir: "{app}"
+Source: "{#Stage}\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"
+Source: "{#Stage}\assets\audiophile-player.ico"; DestDir: "{app}\assets"
+Source: "{#Stage}\docs\*"; DestDir: "{app}\docs"; Flags: recursesubdirs
+; scripts\*.ps1 and install-receipt.yaml are intentionally NOT installed: tray mode replaces the launcher shim.
+; The opt-in ACX kernel driver is NEVER included in this installer.
+
+[Tasks]
+Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: autostart;   Description: "Start with Windows"; Flags: unchecked
+
+[Icons]
+Name: "{autoprograms}\Audiophile Player"; Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"
+Name: "{autodesktop}\Audiophile Player";  Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"; Tasks: desktopicon
+
+[Run]
+; Firewall: inbound program rule for Private networks ONLY (no Public/remote access).
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Audiophile Player"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Audiophile Player"" dir=in action=allow program=""{app}\audiophile-player.exe"" profile=private enable=yes"; Flags: runhidden
+; Per-user config and autostart written strictly as the original non-elevated user.
+Filename: "{app}\audiophile-player.exe"; Parameters: "config set music_dir {code:MusicDirArg}"; Flags: runasoriginaluser runhidden; Check: HasMusicDir
+Filename: "{app}\audiophile-player.exe"; Parameters: "config set device {code:DeviceArg}"; Flags: runasoriginaluser runhidden; Check: HasDevice
+Filename: "{app}\audiophile-player.exe"; Parameters: "config unset device"; Flags: runasoriginaluser runhidden; Check: ShouldUnsetDevice
+Filename: "{app}\audiophile-player.exe"; Parameters: "--tray-autostart on"; Flags: runasoriginaluser runhidden; Check: ShouldEnableAutostart
+Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"; Description: "Launch Audiophile Player"; Flags: postinstall nowait skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{app}\audiophile-player.exe"; Parameters: "stop --when now"; Flags: runhidden; RunOnceId: "StopPlayer"
+Filename: "{app}\audiophile-player.exe"; Parameters: "--tray-autostart off"; Flags: runhidden; RunOnceId: "RemoveAutostart"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Audiophile Player"""; Flags: runhidden; RunOnceId: "DelFw"
+
+[Code]
+var
+  MusicDirPage: TInputDirWizardPage;
+  DacPage: TInputOptionWizardPage;
+  DacNames: TArrayOfString;
+  TempExeExtracted: Boolean;
+  TempExePath: String;
+  ChosenMusicDir: String;
+  ChosenDevice: String;
+  DeviceUnsetRequested: Boolean;
+
+function EnsureTempExe: Boolean;
+begin
+  if not TempExeExtracted then
+  begin
+    try
+      ExtractTemporaryFile('audiophile-player.exe');
+      TempExePath := ExpandConstant('{tmp}\audiophile-player.exe');
+      TempExeExtracted := FileExists(TempExePath);
+    except
+      TempExeExtracted := False;
+    end;
+  end;
+  Result := TempExeExtracted;
+end;
+
+function QuoteCliArg(const S: String): String;
+var
+  Esc: String;
+begin
+  Esc := S;
+  if (Length(Esc) > 0) and (Esc[Length(Esc)] = '\') then
+    Esc := Esc + '\';
+  Result := '"' + Esc + '"';
+end;
+
+function JsonConfigEntryValue(const Lines: TArrayOfString; const EntryKey: String): String;
+var
+  I, P, StartPos: Integer;
+  KeyNeedle, Line, OutStr: String;
+  FoundKey: Boolean;
+  Ch: Char;
+  Esc: Boolean;
+begin
+  Result := '';
+  FoundKey := False;
+  KeyNeedle := '"key"';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Lines[I];
+    if not FoundKey then
+    begin
+      if (Pos(KeyNeedle, Line) > 0) and (Pos('"' + EntryKey + '"', Line) > 0) then
+        FoundKey := True;
+      Continue;
+    end;
+    if Pos('}', Line) > 0 then
+      FoundKey := False;
+    P := Pos('"value"', Line);
+    if P > 0 then
+    begin
+      Delete(Line, 1, P + 6);
+      P := Pos(':', Line);
+      if P > 0 then
+      begin
+        Delete(Line, 1, P);
+        Line := Trim(Line);
+        if (Length(Line) > 0) and (Line[1] = '"') then
+        begin
+          StartPos := 2;
+          OutStr := '';
+          Esc := False;
+          for P := StartPos to Length(Line) do
+          begin
+            Ch := Line[P];
+            if Esc then
+            begin
+              OutStr := OutStr + Ch;
+              Esc := False;
+            end
+            else if Ch = '\' then
+              Esc := True
+            else if Ch = '"' then
+              Break
+            else
+              OutStr := OutStr + Ch;
+          end;
+          Result := OutStr;
+          Exit;
+        end;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+function DetectDefaultMusicDir: String;
+var
+  ParamVal: String;
+  ResultCode: Integer;
+  Output: TExecOutput;
+begin
+  ParamVal := ExpandConstant('{param:MUSICDIR|}');
+  if ParamVal <> '' then
+  begin
+    Result := ParamVal;
+    Exit;
+  end;
+
+  if EnsureTempExe then
+  begin
+    if ExecAndCaptureOutput(TempExePath, 'config show --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      if (ResultCode = 0) and (not Output.Error) then
+      begin
+        Result := JsonConfigEntryValue(Output.StdOut, 'player.music_dir');
+        if Result <> '' then
+          Exit;
+      end;
+    end;
+  end;
+
+  Result := AddBackslash(GetEnv('USERPROFILE')) + 'Music';
+end;
+
+procedure PopulateDacPage;
+var
+  I, SelectedIdx, AutoIdx, PrevIdx, ResultCode: Integer;
+  Output: TExecOutput;
+  RawLine, CleanName, LabelText: String;
+  IsAuto: Boolean;
+begin
+  DacPage.CheckListBox.Items.Clear;
+  SetArrayLength(DacNames, 1);
+  DacNames[0] := '';
+  DacPage.Add('Automatic (recommended)');
+  AutoIdx := 0;
+  PrevIdx := -1;
+
+  if EnsureTempExe then
+  begin
+    if ExecAndCaptureOutput(TempExePath, 'devices --names', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      if (ResultCode = 0) and (not Output.Error) then
+      begin
+        for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        begin
+          RawLine := Trim(Output.StdOut[I]);
+          if RawLine = '' then
+            Continue;
+          IsAuto := False;
+          CleanName := RawLine;
+          if (Length(RawLine) >= 2) and (Copy(RawLine, 1, 2) = '* ') then
+          begin
+            IsAuto := True;
+            CleanName := Trim(Copy(RawLine, 3, Length(RawLine) - 2));
+          end;
+          if CleanName = '' then
+            Continue;
+          LabelText := CleanName;
+          if IsAuto then
+            LabelText := CleanName + ' (auto-selected)';
+          SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
+          DacNames[GetArrayLength(DacNames) - 1] := CleanName;
+          DacPage.Add(LabelText);
+          if IsAuto then
+            AutoIdx := GetArrayLength(DacNames) - 1;
+          if (ChosenDevice <> '') and (CompareText(CleanName, ChosenDevice) = 0) then
+            PrevIdx := GetArrayLength(DacNames) - 1;
+        end;
+      end;
+    end;
+  end;
+
+  if PrevIdx >= 0 then
+    SelectedIdx := PrevIdx
+  else if DeviceUnsetRequested then
+    SelectedIdx := 0
+  else
+    SelectedIdx := AutoIdx;
+
+  if GetArrayLength(DacNames) = 1 then
+    DacPage.SubCaptionLabel.Caption :=
+      'No DAC found. Plug it in and switch it on, then press Back and Next to refresh. You can also continue with Automatic.'
+  else
+    DacPage.SubCaptionLabel.Caption :=
+      'Choose your output DAC, or leave Automatic selected:';
+
+  DacPage.SelectedValueIndex := SelectedIdx;
+  DacPage.CheckListBox.Refresh;
+end;
+
+procedure InitializeWizard;
+begin
+  TempExeExtracted := False;
+  ChosenMusicDir := ExpandConstant('{param:MUSICDIR|}');
+  ChosenDevice := ExpandConstant('{param:DEVICE|}');
+  DeviceUnsetRequested := False;
+
+  MusicDirPage := CreateInputDirPage(
+    wpSelectDir,
+    'Music Folder',
+    'Where is your FLAC music library?',
+    'Select the folder containing your FLAC files (Audiophile Player only reads this folder and never modifies your music files):',
+    False,
+    'Music'
+  );
+  MusicDirPage.Add('');
+  MusicDirPage.Values[0] := DetectDefaultMusicDir;
+
+  DacPage := CreateInputOptionPage(
+    MusicDirPage.ID,
+    'Output DAC',
+    'Which audio device should Audiophile Player use?',
+    'Choose your output DAC, or leave Automatic selected:',
+    True,
+    False
+  );
+  PopulateDacPage;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (DacPage <> nil) and (CurPageID = DacPage.ID) then
+    PopulateDacPage;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Dir: String;
+  Idx: Integer;
+begin
+  Result := True;
+  if (MusicDirPage <> nil) and (CurPageID = MusicDirPage.ID) then
+  begin
+    Dir := Trim(MusicDirPage.Values[0]);
+    if (Dir <> '') and (not DirExists(Dir)) then
+    begin
+      if MsgBox(
+        'The folder "' + Dir + '" does not exist yet.' + #13#10#13#10 + 'Use it anyway?',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDNO then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+    ChosenMusicDir := Dir;
+  end
+  else if (DacPage <> nil) and (CurPageID = DacPage.ID) then
+  begin
+    Idx := DacPage.SelectedValueIndex;
+    if (Idx > 0) and (Idx < GetArrayLength(DacNames)) then
+    begin
+      ChosenDevice := DacNames[Idx];
+      DeviceUnsetRequested := False;
+    end
+    else
+    begin
+      ChosenDevice := '';
+      DeviceUnsetRequested := True;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingExe: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  ExistingExe := ExpandConstant('{app}\audiophile-player.exe');
+  if FileExists(ExistingExe) then
+  begin
+    ExecAsOriginalUser(ExistingExe, 'stop --when now', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
+function HasMusicDir: Boolean;
+begin
+  Result := Trim(ChosenMusicDir) <> '';
+end;
+
+function MusicDirArg(Param: String): String;
+begin
+  Result := QuoteCliArg(Trim(ChosenMusicDir));
+end;
+
+function HasDevice: Boolean;
+begin
+  Result := Trim(ChosenDevice) <> '';
+end;
+
+function DeviceArg(Param: String): String;
+begin
+  Result := QuoteCliArg(Trim(ChosenDevice));
+end;
+
+function ShouldUnsetDevice: Boolean;
+begin
+  Result := (not WizardSilent) and DeviceUnsetRequested;
+end;
+
+function ShouldEnableAutostart: Boolean;
+begin
+  if WizardSilent then
+    Result := ExpandConstant('{param:AUTOSTART|0}') = '1'
+  else
+    Result := WizardIsTaskSelected('autostart');
+end;

@@ -1051,8 +1051,101 @@ pub fn run_random_music_player(
     startup_argv: Vec<String>,
     controller: &'static ShutdownController,
 ) -> Result<(), CliError> {
+    run_random_music_player_inner(
+        config_path,
+        music_dir_override,
+        device_filter,
+        output_transport_override,
+        max_rate_override,
+        optimization,
+        optimization_explicit,
+        http_port,
+        upsampler_policy,
+        quantizer_override,
+        rew_override,
+        upnp_override,
+        capture_disabled,
+        trace_wavert,
+        ultimate_override,
+        startup_argv,
+        controller,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_random_music_player_for_tray(
+    config_path: Option<PathBuf>,
+    music_dir_override: Option<PathBuf>,
+    device_filter: Option<String>,
+    output_transport_override: Option<audiophile_player_core::config::OutputTransport>,
+    max_rate_override: Option<u32>,
+    optimization: OptimizationLevel,
+    optimization_explicit: bool,
+    http_port: Option<u16>,
+    upsampler_policy: UpsamplerPolicy,
+    quantizer_override: QuantizerCliOverride,
+    rew_override: Option<ConvolutionConfig>,
+    upnp_override: UpnpCliOverride,
+    capture_disabled: bool,
+    trace_wavert: bool,
+    ultimate_override: UltimateCliOverride,
+    startup_argv: Vec<String>,
+    controller: &'static ShutdownController,
+    tray_ready: std::sync::mpsc::SyncSender<crate::tray::TrayInit>,
+) -> Result<(), CliError> {
+    run_random_music_player_inner(
+        config_path,
+        music_dir_override,
+        device_filter,
+        output_transport_override,
+        max_rate_override,
+        optimization,
+        optimization_explicit,
+        http_port,
+        upsampler_policy,
+        quantizer_override,
+        rew_override,
+        upnp_override,
+        capture_disabled,
+        trace_wavert,
+        ultimate_override,
+        startup_argv,
+        controller,
+        Some(tray_ready),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_random_music_player_inner(
+    config_path: Option<PathBuf>,
+    music_dir_override: Option<PathBuf>,
+    device_filter: Option<String>,
+    output_transport_override: Option<audiophile_player_core::config::OutputTransport>,
+    max_rate_override: Option<u32>,
+    optimization: OptimizationLevel,
+    optimization_explicit: bool,
+    http_port: Option<u16>,
+    upsampler_policy: UpsamplerPolicy,
+    quantizer_override: QuantizerCliOverride,
+    rew_override: Option<ConvolutionConfig>,
+    upnp_override: UpnpCliOverride,
+    capture_disabled: bool,
+    trace_wavert: bool,
+    ultimate_override: UltimateCliOverride,
+    startup_argv: Vec<String>,
+    controller: &'static ShutdownController,
+    mut tray_ready: Option<std::sync::mpsc::SyncSender<crate::tray::TrayInit>>,
+) -> Result<(), CliError> {
     // Enforce single running engine instance (`Local\AudiophilePlayer.Engine`, exit code 5).
-    let _instance_guard = SingleInstanceGuard::acquire()?;
+    // In tray mode, a second launch opens the running Web UI and exits 0 instead.
+    let _instance_guard = match SingleInstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(err) if tray_ready.is_some() && err.code == crate::exit_codes::EXIT_INSTANCE_STATE => {
+            return crate::lifecycle::run_open_cli(false);
+        }
+        Err(err) => return Err(err),
+    };
 
     let loaded_cfg =
         PlayerConfig::discover_and_load(config_path.as_deref()).map_err(CliError::config)?;
@@ -1280,6 +1373,13 @@ pub fn run_random_music_player(
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let mut run_state_guard = RunStateGuard::write(run_state_file_path(), &run_state);
+
+    if let Some(tx) = tray_ready.take() {
+        let _ = tx.send(crate::tray::TrayInit {
+            shared: Arc::clone(&shared),
+            url: http_url.clone(),
+        });
+    }
 
     // Review #5 Finding #21: explicit UPnP port/bind failures abort cleanly (and RunStateGuard
     // removes run.json); default zero-config UPnP bind failure logs a warning and continues!
@@ -5720,8 +5820,17 @@ mod tests {
         }
         let flac_bytes = flac_cur.into_inner();
 
-        // 3. Spawn simulated foobar2000 HTTP audio server serving `/track1.wav` and `/track2.flac`.
-        let media_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // 3. Spawn simulated foobar2000 HTTP audio server serving `/track1.wav` and `/track2.flac`
+        // on the primary LAN IPv4 so production SSRF blocking (loopback/link-local denied) stays
+        // exercised end-to-end.
+        let media_ip = audiophile_player_upnp::ssdp::detect_local_ipv4();
+        if media_ip.is_loopback() || media_ip.is_link_local() {
+            eprintln!(
+                "skipping simulated_foobar2000_upnp_session: no non-loopback LAN IPv4 available"
+            );
+            return;
+        }
+        let media_listener = TcpListener::bind((media_ip, 0)).unwrap();
         let media_port = media_listener.local_addr().unwrap().port();
         let media_srv = thread::spawn(move || {
             for _ in 0..2 {
@@ -5825,7 +5934,7 @@ mod tests {
             "SetAVTransportURI",
             &format!(
                 "<InstanceID>0</InstanceID>\
-                 <CurrentURI>http://127.0.0.1:{media_port}/track1.wav</CurrentURI>\
+                 <CurrentURI>http://{media_ip}:{media_port}/track1.wav</CurrentURI>\
                  <CurrentURIMetaData></CurrentURIMetaData>"
             ),
         );
@@ -5833,7 +5942,7 @@ mod tests {
             "SetNextAVTransportURI",
             &format!(
                 "<InstanceID>0</InstanceID>\
-                 <NextURI>http://127.0.0.1:{media_port}/track2.flac</NextURI>\
+                 <NextURI>http://{media_ip}:{media_port}/track2.flac</NextURI>\
                  <NextURIMetaData></NextURIMetaData>"
             ),
         );

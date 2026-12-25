@@ -49,7 +49,7 @@ This file is the authoritative runbook for AI assistants helping a user install,
 
 - **Inspect full CLI contract dynamically:** `audiophile-player help --json` (schema `ap.cli_spec/1`) or `docs/CLI.md`.
 - **First three calls, always:** `audiophile-player help --json` (`ap.cli_spec/1`), `audiophile-player doctor --json` (`ap.doctor/1`), `audiophile-player devices --json` (`ap.devices/1`). Over MCP: `option_describe` / `ap://cli/spec`, `doctor`, `devices_list`. The `ap-setup` prompt guides first-time setup (others: `ap-ultimate-on`, `ap-scan-library`).
-- **Prefer the built-in MCP server** when your host supports MCP: `audiophile-player mcp` (stdio JSON-RPC 2.0, 23 tools, never opens the DAC itself). The repository ships `.agents/mcp_config.json` and `.vscode/mcp.json` for a source build. Register it elsewhere like this:
+- **Prefer the built-in MCP server** when your host supports MCP: `audiophile-player mcp` (stdio JSON-RPC 2.0, 23 tools, never opens the DAC itself). A Windows system-tray mode (`--tray`) exists for human desktop users; AI agents should continue using the CLI and MCP server. The repository ships `.agents/mcp_config.json` and `.vscode/mcp.json` for a source build. Register it elsewhere like this:
 
   | Client | Registration |
   |---|---|

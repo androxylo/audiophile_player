@@ -4,6 +4,15 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## Unreleased (target v0.6.0) — Windows Installer, Tray Mode & Web UI Hardening
+
+| | |
+|---|---|
+| 🪟 **Windows Inno Setup installer & static CRT** | Added `installer/audiophile-player.iss` (per-machine install, music folder & DAC wizard pages, **Private-only** firewall rule, zero bundled kernel driver, silent switches `/MUSICDIR=`, `/DEVICE=`, `/AUTOSTART=1`), embedded Win32 icon/version/manifest (`consoleAllocationPolicy=detached`), and static MSVC CRT (`+crt-static`, no `VCRUNTIME140.dll`). Portable zip, `bootstrap.ps1`, and `cargo install` stay supported permanently. |
+| 🔔 **System tray mode (`--tray`)** | Added native Win32 tray host with zero extra crates (Open player, Pause/Resume, Next track, Start with Windows via `--tray-autostart on|off`, Show log folder, Quit), Explorer auto-tray detection, `TaskbarCreated` recovery, `WM_QUERYENDSESSION`/`WM_ENDSESSION` clean DAC release, second-launch Web UI handoff, `MessageBoxW` error dialogs, and rotating `player.log` (1 MiB × 3). |
+| 🩺 **Installer & network diagnostics** | Added `devices --names` (`* ` prefix on auto-selected DAC) and `doctor` checks for Windows network profile (warns on Public), Private-only firewall rule, tray autostart target, and `setup`/`zip` install kinds. |
+| 🌐 **Authenticated SPA Web UI & UPnP hardening** | Replaced legacy server-rendered HTML with an embedded dark-only SPA using single-use 60 s login nonces, ephemeral `HttpOnly; SameSite=Strict` cookies, CSRF header validation, `GET /api/v1/browse`, SSRF destination blocking on UPnP/HTTP streams, and `Next` advertisement in `CurrentTransportActions`. |
+
 ## v0.5.1 — Crates.io Keywords, Refreshed Crate READMEs & Doc Fixes
 
 | | |

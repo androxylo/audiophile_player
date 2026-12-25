@@ -204,6 +204,8 @@ sequenceDiagram
 - Gapless works with controllers that send "next track" ahead of time.
 - Streams always use −3 dB headroom and the long Gaussian filters in place of the 4M class (see [why](ULTIMATE_MODE.md#how-the-filter-is-chosen)).
 - Rename it with `config set upnp.friendly_name "Living Room"`; pin it to one network card with `upnp.bind_ip`; turn it off with `config set upnp.enabled false` (or `--no-upnp`).
+- **Windows Firewall & Public Wi-Fi:** Setup creates an inbound firewall rule strictly for **Private** networks (Public and remote access are never enabled). If a phone or tablet on the same Wi-Fi cannot discover the renderer, check `audiophile-player doctor` — if Windows marked your home network as **Public**, switch that trusted network to **Private** in Windows **Settings → Network & internet**.
+- **Tray mode logs & uninstall:** When running from the system tray, logs are written to `%LOCALAPPDATA%\audiophile-player\logs\player.log` (1 MiB × 3 rotation; accessible from the tray menu's **Show log folder** item). Uninstalling via Settings → Apps removes the program, shortcuts, and firewall rule while keeping your music folder and `%APPDATA%\audiophile-player`.
 
 ---
 

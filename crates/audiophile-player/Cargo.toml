@@ -15,7 +15,7 @@ readme = "README.md"
 keywords = ["audio", "audiophile", "dsp", "fft", "signal-processing"]
 categories = ["multimedia::audio", "command-line-utilities"]
 rust-version.workspace = true
-include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/assets/**", "/build.rs", "/audiophile-player.manifest", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
 # --- end crates.io metadata ---
 
 [features]
@@ -28,6 +28,9 @@ path = "src/main.rs"
 
 [dependencies]
 audiophile-player-engine.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"

@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod prefetch;
 pub mod scanner;
 pub mod signals;
+pub mod tray;
 pub mod ultimate;
 
 use std::process::ExitCode;
@@ -98,13 +99,21 @@ pub fn run_cli_main() -> ExitCode {
         } => finish_cli(lifecycle::run_restart_cli(flags, after_track, as_json)),
         RunMode::Filters(cmd) => finish_cli(filters_cmd::run_filters_cli(cmd)),
         RunMode::Mcp => finish_cli(mcp::run_mcp_stdio()),
+        RunMode::TrayAutostart { enable } => finish_cli(tray::run_tray_autostart_cli(enable)),
         other => {
-            let controller = match signals::install_signal_handlers() {
-                Ok(ctrl) => ctrl,
-                Err(err) => {
-                    let cli_err = CliError::general(format!("startup error: {err}"));
-                    eprint!("{}", cli_err.format_stderr());
-                    return cli_err.exit_code();
+            let is_tray_launch = matches!(&other, RunMode::PlayRandom { tray: true, .. })
+                || (matches!(&other, RunMode::PlayRandom { .. })
+                    && tray::should_auto_enable_tray_now(raw_argv.len()));
+            let controller = if is_tray_launch {
+                signals::install_signal_handlers().unwrap_or_else(|_| signals::global_controller())
+            } else {
+                match signals::install_signal_handlers() {
+                    Ok(ctrl) => ctrl,
+                    Err(err) => {
+                        let cli_err = CliError::general(format!("startup error: {err}"));
+                        eprint!("{}", cli_err.format_stderr());
+                        return cli_err.exit_code();
+                    }
                 }
             };
 
@@ -129,25 +138,53 @@ pub fn run_cli_main() -> ExitCode {
                     capture_disabled,
                     trace_wavert,
                     ultimate_override,
-                } => engine::run_random_music_player(
-                    config_path,
-                    music_dir,
-                    device_filter,
-                    output_transport,
-                    max_rate_hz,
-                    optimization,
-                    optimization_explicit,
-                    http_port,
-                    upsampler_policy,
-                    quantizer_override,
-                    rew_override,
-                    upnp_override,
-                    capture_disabled,
-                    trace_wavert,
-                    ultimate_override,
-                    raw_argv,
-                    controller,
-                ),
+                    tray: _,
+                } => {
+                    if is_tray_launch {
+                        tray::run_tray_host(controller, move |ready_tx, _notifier| {
+                            engine::run_random_music_player_for_tray(
+                                config_path,
+                                music_dir,
+                                device_filter,
+                                output_transport,
+                                max_rate_hz,
+                                optimization,
+                                optimization_explicit,
+                                http_port,
+                                upsampler_policy,
+                                quantizer_override,
+                                rew_override,
+                                upnp_override,
+                                capture_disabled,
+                                trace_wavert,
+                                ultimate_override,
+                                raw_argv,
+                                controller,
+                                ready_tx,
+                            )
+                        })
+                    } else {
+                        engine::run_random_music_player(
+                            config_path,
+                            music_dir,
+                            device_filter,
+                            output_transport,
+                            max_rate_hz,
+                            optimization,
+                            optimization_explicit,
+                            http_port,
+                            upsampler_policy,
+                            quantizer_override,
+                            rew_override,
+                            upnp_override,
+                            capture_disabled,
+                            trace_wavert,
+                            ultimate_override,
+                            raw_argv,
+                            controller,
+                        )
+                    }
+                }
                 RunMode::Scan {
                     folder,
                     report,

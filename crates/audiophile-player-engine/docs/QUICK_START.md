@@ -29,7 +29,27 @@ flowchart TB
 > [!TIP]
 > **Already have Rust?** Skip the installer: `cargo install audiophile-player --locked` (details in [A5](#a5-from-cratesio-rust-developers); Windows 10/11 x64, MSVC toolchain, Rust 1.88+).
 
-**Contents:** [Before you start](#before-you-start) · [Path A: do it yourself](#path-a-do-it-yourself) · [First run](#first-run) · [Path B: let a free AI do it](#path-b-let-a-free-ai-do-it) · [Controlling the player through MCP](#controlling-the-player-through-mcp) · [Everyday commands without AI](#everyday-commands-without-ai) · [Updating](#updating) · [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
+**Contents:** [Installed with Setup](#installed-with-setup-windows-1011-x64) · [Before you start](#before-you-start) · [Path A: do it yourself (no Setup exe)](#path-a-do-it-yourself) · [First run](#first-run) · [Path B: let a free AI do it](#path-b-let-a-free-ai-do-it) · [Controlling the player through MCP](#controlling-the-player-through-mcp) · [Everyday commands without AI](#everyday-commands-without-ai) · [Updating](#updating) · [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
+
+---
+
+## Installed with Setup (Windows 10/11 x64)
+
+Starting with **v0.6.0**, releases ship `audiophile-player-setup-vX.Y.Z-win-x64.exe` alongside the permanent no-Setup options (portable zip, `bootstrap.ps1`, and `cargo install`).
+
+1. **Download and run** `audiophile-player-setup-vX.Y.Z-win-x64.exe` from [Releases](https://github.com/androxylo/audiophile_player/releases). Because the installer is not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
+2. **Choose your music folder** (defaults to `%USERPROFILE%\Music`; strictly read-only) and **your DAC** (or leave **Automatic** selected).
+3. Optional: tick **Desktop shortcut** or **Start with Windows** (both off by default). The opt-in kernel driver is **never** included in Setup.
+4. On completion, **Audiophile Player** starts in the **Windows system tray** with no console window and opens the Web UI in your browser.
+   - **Left-click / double-click** the tray icon (or click the Start Menu entry again) to open the Web UI.
+   - **Right-click** the tray icon for **Open player**, **Pause / Resume**, **Next track**, **Start with Windows**, **Show log folder**, and **Quit** (releases the DAC immediately).
+   - **Changing folder or DAC:** re-run Setup (it stops the running player cleanly and keeps your config) or use `audiophile-player config set`.
+   - **Logs:** `%LOCALAPPDATA%\audiophile-player\logs\player.log` (rotates at 1 MiB, keeps 3 files).
+   - **Firewall:** Setup creates an inbound rule for **Private** networks only. Public/remote access is intentionally never allowed.
+   - **Uninstall:** Settings → Apps → Audiophile Player (or the Start Menu uninstaller). Your music folder and `%APPDATA%\audiophile-player` are kept.
+
+> [!NOTE]
+> Prefer **no Setup exe**? The portable zip, `bootstrap.ps1` source build / `-Binary` path, and `cargo install audiophile-player --locked` below remain supported permanently.
 
 ---
 

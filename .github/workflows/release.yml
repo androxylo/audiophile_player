@@ -39,6 +39,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       app_zip_name: ${{ steps.pkg.outputs.app_zip_name }}
+      setup_exe_name: ${{ steps.pkg.outputs.setup_exe_name }}
       drv_zip_name: ${{ steps.pkg.outputs.drv_zip_name }}
       built_binaries: ${{ steps.pkg.outputs.built_binaries }}
     steps:
@@ -91,11 +92,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Force scripts\bootstrap.ps1 dist\bootstrap.ps1
 
-      - name: Build verified Windows x64 app zip (no kernel driver) + opt-in Tidal driver zip
+      - name: Build verified Windows x64 app zip, Setup installer (no kernel driver) + opt-in Tidal driver zip
         id: pkg
         if: ${{ github.event_name == 'push' || inputs.build_binary }}
         shell: pwsh
+        env:
+          REL_VER: ${{ steps.meta.outputs.version }}
         run: |
+          $ver = $env:REL_VER
           powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -WithoutDriver
           if ($LASTEXITCODE -ne 0) { throw "App release packaging failed with $LASTEXITCODE" }
 
@@ -107,14 +111,112 @@ jobs:
           if (-not $appZip) { throw "App release zip missing in dist\" }
           if (-not $drvZip) { throw "Driver release zip missing in dist\" }
 
+          # Stage the exact app zip allowlist contents for Inno Setup.
+          $stageParent = Join-Path $PWD "dist\stage"
+          if (Test-Path -LiteralPath $stageParent) { Remove-Item -Recurse -Force -LiteralPath $stageParent }
+          Expand-Archive -LiteralPath $appZip.FullName -DestinationPath $stageParent -Force
+          $stageRoot = Join-Path $stageParent $appZip.BaseName
+          $stagedExe = Join-Path $stageRoot "audiophile-player.exe"
+          if (-not (Test-Path -LiteralPath $stagedExe)) { throw "Staged exe missing at $stagedExe" }
+
+          # Verify embedded VersionInfo matches Cargo.toml and CRT is statically linked (no VCRUNTIME140.dll).
+          $vi = (Get-Item -LiteralPath $stagedExe).VersionInfo
+          if ($vi.ProductVersion -ne $ver -or $vi.FileVersion -ne $ver) {
+            throw "Exe VersionInfo mismatch: ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)' expected '$ver'"
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
+              Select-Object -First 1
+            if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
+            $deps = (& $dumpbin.FullName /dependents $stagedExe) -join "`n"
+            if ($deps -match '(?i)vcruntime140') {
+              throw "Staged exe dynamically links VCRUNTIME140.dll; static CRT (+crt-static) failed!`n$deps"
+            }
+          }
+
+          # Require preinstalled Inno Setup 6.3+ (never download at build time).
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $isccPath = if ($isccCmd) { $isccCmd.Source }
+                      elseif (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+                      else { $null }
+          if (-not $isccPath) { throw "Inno Setup compiler (ISCC.exe >= 6.3) not found on runner." }
+          $isccVer = [version]((Get-Item -LiteralPath $isccPath).VersionInfo.FileVersion -replace '[^0-9.]', '')
+          if ($isccVer -lt [version]"6.3.0.0") {
+            throw "Inno Setup compiler version $isccVer is older than required 6.3."
+          }
+          Write-Host "Using Inno Setup $isccVer at $isccPath"
+
+          $env:AP_VERSION = $ver
+          $env:AP_STAGE_DIR = $stageRoot
+          & $isccPath /Q installer\audiophile-player.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with $LASTEXITCODE" }
+
+          $setupExe = Get-Item -LiteralPath "dist\audiophile-player-setup-v$ver-win-x64.exe"
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path $setupExe.FullName).Hash.ToLowerInvariant()
+          "$setupHash  $($setupExe.Name)" | Set-Content -Encoding ASCII -NoNewline "$($setupExe.FullName).sha256"
+
+          # Silent install -> upgrade-in-place -> uninstall smoke test.
+          $smokeMusic = Join-Path $env:RUNNER_TEMP "ap-smoke-music"
+          New-Item -ItemType Directory -Force -Path $smokeMusic | Out-Null
+          $installLog = Join-Path $PWD "dist\install-smoke.log"
+          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$installLog", "/MUSICDIR=$smokeMusic")
+          $p1 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Silent install failed with $($p1.ExitCode)" }
+
+          $installedExe = Join-Path $env:ProgramFiles "Audiophile Player\audiophile-player.exe"
+          if (-not (Test-Path -LiteralPath $installedExe)) { throw "Installed exe missing: $installedExe" }
+          $verJson = (& $installedExe --version --json) | ConvertFrom-Json
+          if ($verJson.version -ne $ver) { throw "Installed --version mismatch: $($verJson.version) != $ver" }
+
+          $fwRule = Get-NetFirewallRule -DisplayName "Audiophile Player" -ErrorAction Stop
+          if ($fwRule.Profile.ToString() -ne "Private") {
+            throw "Expected Private-only firewall rule, got Profile='$($fwRule.Profile)'"
+          }
+          $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D2873042-3D63-4A0B-B004-76820367986C}_is1"
+          if (-not (Test-Path -LiteralPath $uninstKey)) { throw "Uninstall registry key missing: $uninstKey" }
+
+          $cfgJson = (& $installedExe config show --json) | ConvertFrom-Json
+          $musicEntry = $cfgJson.entries | Where-Object { $_.key -eq "player.music_dir" } | Select-Object -First 1
+          if (-not $musicEntry -or $musicEntry.value -ne $smokeMusic) {
+            throw "Expected config player.music_dir='$smokeMusic', got '$($musicEntry.value)'"
+          }
+
+          # Upgrade-in-place smoke test (install same version twice).
+          $p2 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Silent upgrade-in-place failed with $($p2.ExitCode)" }
+
+          # Silent uninstall and confirm clean removal while preserving %APPDATA%\audiophile-player.
+          $unins = Join-Path $env:ProgramFiles "Audiophile Player\unins000.exe"
+          $p3 = Start-Process -FilePath $unins -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Silent uninstall failed with $($p3.ExitCode)" }
+          for ($w = 0; $w -lt 20; $w++) {
+            if (-not (Test-Path -LiteralPath $installedExe)) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath $installedExe) { throw "Installed exe still exists after uninstall: $installedExe" }
+          if (Get-NetFirewallRule -DisplayName "Audiophile Player" -ErrorAction SilentlyContinue) {
+            throw "Firewall rule still exists after uninstall"
+          }
+          if (Test-Path -LiteralPath $uninstKey) { throw "Uninstall registry key still exists after uninstall" }
+          $appDataCfg = Join-Path $env:APPDATA "audiophile-player\config.toml"
+          if (-not (Test-Path -LiteralPath $appDataCfg)) { throw "Uninstall removed user config: $appDataCfg" }
+
+          # Clean temporary staging directories before uploading dist/.
+          Remove-Item -Recurse -Force -LiteralPath $stageParent
+          Remove-Item -Force -LiteralPath $installLog -ErrorAction SilentlyContinue
+
           $shaLines = New-Object System.Collections.Generic.List[string]
-          foreach ($f in @($appZip, $drvZip, (Get-Item dist\bootstrap.ps1))) {
+          foreach ($f in @($setupExe, $appZip, $drvZip, (Get-Item dist\bootstrap.ps1))) {
             $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
             $shaLines.Add("$h  $($f.Name)")
           }
           Set-Content -LiteralPath dist\SHA256SUMS -Value ($shaLines -join "`n") -Encoding ASCII
 
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "app_zip_name=$($appZip.Name)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "setup_exe_name=$($setupExe.Name)"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "drv_zip_name=$($drvZip.Name)"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "built_binaries=true"
 
@@ -146,6 +248,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            dist/${{ needs.build-and-test.outputs.setup_exe_name }}
             dist/${{ needs.build-and-test.outputs.app_zip_name }}
             dist/${{ needs.build-and-test.outputs.drv_zip_name }}
             dist/bootstrap.ps1
@@ -156,6 +259,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ needs.build-and-test.outputs.tag }}
           REL_VER: ${{ needs.build-and-test.outputs.version }}
+          SETUP_EXE_NAME: ${{ needs.build-and-test.outputs.setup_exe_name }}
           APP_ZIP_NAME: ${{ needs.build-and-test.outputs.app_zip_name }}
           DRV_ZIP_NAME: ${{ needs.build-and-test.outputs.drv_zip_name }}
         run: |
@@ -163,10 +267,13 @@ jobs:
           $ver = $env:REL_VER
           $assets = @("dist\bootstrap.ps1")
           if (Test-Path "dist\SHA256SUMS") {
+            $setupPath = Join-Path "dist" $env:SETUP_EXE_NAME
             $appPath = Join-Path "dist" $env:APP_ZIP_NAME
             $drvPath = Join-Path "dist" $env:DRV_ZIP_NAME
             $assets += @(
               "dist\SHA256SUMS",
+              $setupPath,
+              ($setupPath + ".sha256"),
               $appPath,
               ($appPath + ".sha256"),
               $drvPath,
@@ -177,12 +284,18 @@ jobs:
           $noteLines = @(
             "## Install (Windows 10/11 x64)",
             "",
-            "**Recommended — build from source** (transparent, verifiable; download then run):",
+            "**Download and run [audiophile-player-setup-v$ver-win-x64.exe](https://github.com/androxylo/audiophile_player/releases/download/$tag/audiophile-player-setup-v$ver-win-x64.exe)**.",
+            "Windows may say ""Windows protected your PC"" because the installer is not code-signed yet: click **More info -> Run anyway**.",
+            "No kernel driver is bundled, and the firewall rule allows **Private** networks only.",
+            "",
+            "## Advanced / portable / no-Setup install",
+            "",
+            "**Build from source** (transparent, verifiable; download then run):",
             '```powershell',
             '$s = Join-Path $env:TEMP "audiophile-player-bootstrap.ps1"; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s',
             '```',
             "",
-            "**Opt-in verified prebuilt binary** (no compiler, no admin prompt, zero kernel `.sys` files):",
+            "**Portable verified prebuilt binary** (no Setup exe, no compiler, no admin prompt, zero kernel `.sys` files):",
             '```powershell',
             '$s = Join-Path $env:TEMP "audiophile-player-bootstrap.ps1"; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Binary',
             '```',
@@ -191,14 +304,15 @@ jobs:
             "",
             "| Asset | Contents |",
             "|---|---|",
-            "| ``bootstrap.ps1`` | Windows installer (builds from source by default; ``-Binary`` verifies SHA-256 + GitHub provenance attestation) |",
-            "| ``audiophile-player-v$ver-win-x64.zip`` | Standalone Windows x64 player, docs, shortcuts, and third-party notices (no kernel driver) |",
+            "| ``audiophile-player-setup-v$ver-win-x64.exe`` | Windows 10/11 x64 per-machine Setup installer (tray icon, Start Menu shortcut, Private-only firewall rule, zero kernel `.sys` files) |",
+            "| ``audiophile-player-v$ver-win-x64.zip`` | Standalone portable Windows x64 zip (no Setup exe, docs, scripts, third-party notices, zero kernel `.sys` files) |",
+            "| ``bootstrap.ps1`` | Windows installer script (builds from source by default; ``-Binary`` verifies SHA-256 + GitHub provenance attestation) |",
             "| ``audiophile-player-driver-v$ver-win-x64.zip`` | **Opt-in** unsigned ACX 1.1 virtual render driver for Tidal Desktop Exclusive Mode (Windows 11 22H2+ x64 only; requires Secure Boot OFF + Test Mode ON — read [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in) first) |",
             "| ``SHA256SUMS`` | SHA-256 checksums for all downloadable assets (also individually attested via GitHub Build Provenance) |",
             "",
             "Verify provenance with GitHub CLI:",
             '```powershell',
-            "gh attestation verify audiophile-player-v$ver-win-x64.zip -R androxylo/audiophile_player",
+            "gh attestation verify audiophile-player-setup-v$ver-win-x64.exe -R androxylo/audiophile_player",
             '```',
             "",
             "Full setup guide: [Quick Start](https://github.com/androxylo/audiophile_player/blob/$tag/docs/QUICK_START.md) · [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md) · [What's New](https://github.com/androxylo/audiophile_player/blob/$tag/docs/WHATS_NEW.md)"

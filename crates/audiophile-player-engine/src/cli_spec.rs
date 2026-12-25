@@ -236,6 +236,7 @@ pub const MAX_RATE_VALUES: &[&str] = &[
 ];
 pub const FILTER_MODE_VALUES: &[&str] = &["auto", "suggested", "mine"];
 pub const WHEN_VALUES: &[&str] = &["after-track", "now"];
+pub const ON_OFF_VALUES: &[&str] = &["on", "off"];
 
 pub static COMMANDS: &[CmdSpec] = &[
     CmdSpec {
@@ -977,6 +978,40 @@ pub static OPTIONS: &[OptSpec] = &[
             "audiophile-player stop --when after-track",
         ],
         since: "0.2.0",
+    },
+    OptSpec {
+        name: "--tray",
+        short: None,
+        value: ValueKind::Flag,
+        default: Some("auto on Explorer launch"),
+        config_key: None,
+        scope: &[Cmd::Play],
+        group: Group::General,
+        restart: Restart::Always,
+        summary: "Run in Windows system-tray mode with rotating log file (no console window)",
+        details: "Shows a notification-area icon with Open player, Pause/Resume, Next track, Start with Windows, Show log folder, and Quit. Redirects output to %LOCALAPPDATA%\\audiophile-player\\logs\\player.log (1 MiB x 3). Launching a second `--tray` instance opens the existing Web UI and exits 0. Enabled automatically when started from Explorer or a shortcut with no arguments.",
+        examples: &["audiophile-player --tray"],
+        since: "0.6.0",
+    },
+    OptSpec {
+        name: "--tray-autostart",
+        short: None,
+        value: ValueKind::Enum {
+            placeholder: "STATE",
+            values: ON_OFF_VALUES,
+        },
+        default: None,
+        config_key: None,
+        scope: &[Cmd::Play],
+        group: Group::General,
+        restart: Restart::NotApplicable,
+        summary: "Enable or disable Start with Windows (`HKCU\\...\\Run\\AudiophilePlayer`) and exit",
+        details: "Writes `\"<exe>\" --tray` to `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\AudiophilePlayer` for `on`, or removes it for `off`, then exits 0 without touching audio hardware. Used by the installer and tray menu.",
+        examples: &[
+            "audiophile-player --tray-autostart on",
+            "audiophile-player --tray-autostart off",
+        ],
+        since: "0.6.0",
     },
     OptSpec {
         name: "--names",

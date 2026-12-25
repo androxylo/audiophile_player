@@ -98,6 +98,8 @@
 |---|---|---|---|---|---|
 | `--config PATH` | — | `auto-discover` | play, scan, filters, doctor, config, restart | restart | Explicit TOML config file path (default: auto-discover) |
 | `--when MODE` | — | `after-track (restart) / now (stop)` | stop, restart | n/a | Shutdown timing for `stop` / `restart`: after-track \| now |
+| `--tray` | — | `auto on Explorer launch` | play | restart | Run in Windows system-tray mode with rotating log file (no console window) |
+| `--tray-autostart STATE` | — | — | play | n/a | Enable or disable Start with Windows (`HKCU\...\Run\AudiophilePlayer`) and exit |
 | `--json` | — | `false` | help, doctor, devices, config, status, open, stop, restart, play | n/a | Emit one machine-readable JSON document to stdout |
 | `--markdown` | — | `false` | help | n/a | Generate docs/CLI.md Markdown reference from cli_spec.rs |
 | `--effective` | — | `false` | config | n/a | Include default values in `config show` (not just file overrides) |
