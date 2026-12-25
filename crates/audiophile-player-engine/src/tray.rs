@@ -21,6 +21,9 @@ use crate::exit_codes::{
 pub const AUTOSTART_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Value name under [`AUTOSTART_REG_SUBKEY`].
 pub const AUTOSTART_REG_VALUE_NAME: &str = "AudiophilePlayer";
+/// Environment variable set by detached/programmatic spawns (`restart`, MCP `player_start`)
+/// so a zero-arg detached child stays in CLI mode instead of auto-entering tray mode.
+pub const NO_AUTO_TRAY_ENV: &str = "AP_NO_AUTO_TRAY";
 /// Maximum tooltip length supported by `NOTIFYICONDATAW.szTip` (excluding null terminator).
 pub const MAX_TRAY_TOOLTIP_UTF16: usize = 127;
 /// Rotate `player.log` once it reaches 1 MiB.
@@ -102,6 +105,36 @@ pub fn should_auto_enable_tray(
         return false;
     }
     console_procs == 0 || (console_procs == 1 && !stdio_is_redirected)
+}
+
+/// True when `AP_NO_AUTO_TRAY` explicitly suppresses zero-arg auto-tray detection.
+pub fn env_disables_auto_tray(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.eq_ignore_ascii_case("0") && !s.eq_ignore_ascii_case("false"))
+}
+
+/// Full pure auto-tray rule including the [`NO_AUTO_TRAY_ENV`] opt-out used by detached spawns.
+pub fn should_auto_enable_tray_with_env(
+    raw_arg_count: usize,
+    console_procs: u32,
+    stdio_is_redirected: bool,
+    no_auto_tray_env: Option<&str>,
+) -> bool {
+    if env_disables_auto_tray(no_auto_tray_env) {
+        return false;
+    }
+    should_auto_enable_tray(raw_arg_count, console_procs, stdio_is_redirected)
+}
+
+/// Pure debounce rule preventing a double-click on the tray icon (UP -> DBLCLK -> UP) from
+/// opening multiple browser tabs.
+pub fn should_debounce_tray_open(
+    last_open: Option<std::time::Instant>,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> bool {
+    last_open.is_some_and(|prev| now.saturating_duration_since(prev) < window)
 }
 
 /// Build the `HKCU\...\Run` command line for `--tray` autostart.
@@ -210,11 +243,14 @@ pub struct TrayInit {
     pub url: String,
 }
 
-/// Notify handle allowing the engine worker thread to wake the tray message loop on exit.
+/// Notify handle allowing the engine worker thread to wake the tray message loop on exit
+/// and letting `WM_ENDSESSION` wait on real engine teardown completion.
 #[derive(Clone, Default)]
 pub struct TrayWindowNotifier {
     #[cfg(windows)]
     hwnd_raw: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    engine_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    engine_done_signal: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl TrayWindowNotifier {
@@ -222,29 +258,69 @@ impl TrayWindowNotifier {
         Self::default()
     }
 
+    pub fn is_engine_done(&self) -> bool {
+        self.engine_done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait up to `timeout` for the engine worker thread to exit and run `notify_engine_done`.
+    pub fn wait_for_engine_done(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cv) = &*self.engine_done_signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_hwnd(&self, hwnd: *mut std::ffi::c_void) {
         self.hwnd_raw
             .store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(windows)]
-    pub fn notify_engine_done(&self) {
-        let raw = self.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst);
-        if raw != 0 {
+        // Close the race where the engine thread exited after sending TrayInit but before the
+        // main thread finished CreateWindowExW and published the HWND.
+        if !hwnd.is_null() && self.is_engine_done() {
             unsafe {
-                win32::PostMessageW(
-                    raw as *mut std::ffi::c_void,
-                    win32::WM_APP_ENGINE_DONE,
-                    0,
-                    0,
-                );
+                win32::PostMessageW(hwnd, win32::WM_APP_ENGINE_DONE, 0, 0);
             }
         }
     }
 
-    #[cfg(not(windows))]
-    pub fn notify_engine_done(&self) {}
+    pub fn notify_engine_done(&self) {
+        self.engine_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let (lock, cv) = &*self.engine_done_signal;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(std::sync::atomic::Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    win32::PostMessageW(
+                        raw as *mut std::ffi::c_void,
+                        win32::WM_APP_ENGINE_DONE,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Drop guard guaranteeing `notify_engine_done()` runs even if the engine thread unwinds.
+struct EngineDoneGuard(TrayWindowNotifier);
+
+impl Drop for EngineDoneGuard {
+    fn drop(&mut self) {
+        self.0.notify_engine_done();
+    }
 }
 
 /// Handle `audiophile-player --tray-autostart on|off`.
@@ -297,8 +373,14 @@ pub fn set_autostart_enabled(_enabled: bool) -> Result<(), CliError> {
 /// Detect whether launching with zero CLI args should auto-enter tray mode.
 #[cfg(windows)]
 pub fn should_auto_enable_tray_now(raw_arg_count: usize) -> bool {
+    let no_auto = std::env::var(NO_AUTO_TRAY_ENV).ok();
     let (console_procs, redirected) = win32::probe_console_launch();
-    should_auto_enable_tray(raw_arg_count, console_procs, redirected)
+    should_auto_enable_tray_with_env(
+        raw_arg_count,
+        console_procs,
+        redirected,
+        no_auto.as_deref(),
+    )
 }
 
 #[cfg(not(windows))]
@@ -307,8 +389,9 @@ pub fn should_auto_enable_tray_now(_raw_arg_count: usize) -> bool {
 }
 
 /// Run the full Windows tray host: detach any orphan console (Win 10 / <24H2), redirect stdout
-/// and stderr to rotating `player.log`, spawn the playback engine on a worker thread, open the
-/// Web UI once ready, and drive the Win32 notification icon loop on the main thread.
+/// and stderr to `player.log` (rotating only after single-instance ownership is confirmed),
+/// spawn the playback engine on a worker thread, open the Web UI once ready, and drive the Win32
+/// notification icon loop on the main thread.
 #[cfg(windows)]
 pub fn run_tray_host(
     controller: &'static crate::signals::ShutdownController,
@@ -321,7 +404,12 @@ pub fn run_tray_host(
 ) -> Result<(), CliError> {
     win32::detach_orphan_console_if_owned();
     let log_path = tray_log_file_path();
-    let _log_guard = log_path.as_deref().and_then(win32::redirect_stdio_to_log);
+    // Append without rotating before SingleInstanceGuard is acquired so a second tray launch
+    // (which only opens the running Web UI and exits) never renames the live instance's log.
+    let log_manager = log_path
+        .as_deref()
+        .and_then(win32::StdioLogManager::open_append)
+        .map(|m| std::sync::Arc::new(std::sync::Mutex::new(m)));
     if let Some(ref lp) = log_path {
         let _ = win32::append_log_line(
             lp,
@@ -339,9 +427,8 @@ pub fn run_tray_host(
     let engine_handle = std::thread::Builder::new()
         .name("ap-engine-main".to_string())
         .spawn(move || {
-            let res = engine_entry(ready_tx, notifier_bg.clone());
-            notifier_bg.notify_engine_done();
-            res
+            let _done_guard = EngineDoneGuard(notifier_bg.clone());
+            engine_entry(ready_tx, notifier_bg)
         })
         .map_err(|e| {
             let err = CliError::general(format!("failed spawning engine thread: {e}"));
@@ -370,12 +457,29 @@ pub fn run_tray_host(
         }
     };
 
+    // SingleInstanceGuard is now held by the engine thread; safe to rotate if player.log >= 1 MiB.
+    if let Some(ref mgr) = log_manager {
+        if let Ok(mut guard) = mgr.lock() {
+            guard.rotate_if_needed();
+        }
+    }
+
     // Run Win32 tray icon + hidden window message loop until Quit, stop, or session end.
-    let loop_res = win32::run_message_loop(init, controller, notifier, log_path.clone());
+    let loop_res = win32::run_message_loop(
+        init,
+        controller,
+        notifier.clone(),
+        log_path.clone(),
+        log_manager.clone(),
+    );
     if let Err(ref err) = loop_res {
         if let Some(ref lp) = log_path {
             let _ = win32::append_log_line(lp, &format!("[tray error] {}", err.message));
         }
+        controller.trigger(crate::signals::ShutdownSignal::ApiShutdown);
+    } else if !notifier.is_engine_done() {
+        // Defense-in-depth: if the message loop exited for any reason while the engine is still
+        // alive, trigger graceful shutdown so we never leave a headless process holding the DAC.
         controller.trigger(crate::signals::ShutdownSignal::ApiShutdown);
     }
 
@@ -383,6 +487,9 @@ pub fn run_tray_host(
         Ok(r) => r,
         Err(_) => Err(CliError::general("engine thread panicked")),
     };
+    // Drop log_manager only after engine_handle.join() so retired stdio handles are never closed
+    // while the engine thread might still be writing.
+    drop(log_manager);
     if let Err(ref err) = engine_res {
         if let Some(ref lp) = log_path {
             let _ = win32::append_log_line(lp, &format!("[tray error] {}", err.message));
@@ -407,6 +514,7 @@ pub fn run_tray_host(
 
 #[cfg(windows)]
 mod win32 {
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -414,16 +522,15 @@ mod win32 {
     use std::os::windows::io::IntoRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use audiophile_player_control::state::{ControlCommand, SharedControl};
 
     use super::{
         AUTOSTART_REG_SUBKEY, AUTOSTART_REG_VALUE_NAME, LOG_MAX_FILES, LOG_ROTATE_MAX_BYTES,
         TrayInit, TrayWindowNotifier, format_tray_error_dialog, rotate_log_if_needed,
-        tray_menu_state_from_snapshot,
+        should_debounce_tray_open, tray_menu_state_from_snapshot,
     };
     use crate::exit_codes::CliError;
     use crate::signals::{ShutdownController, ShutdownSignal};
@@ -474,8 +581,13 @@ mod win32 {
     const TIMER_MENU_ID: usize = 2;
     const TOOLTIP_POLL_MS: u32 = 5_000;
     const MENU_POLL_MS: u32 = 1_000;
+    const LOG_ROTATE_CHECK_EVERY_TICKS: u32 = 12; // ~60 s at 5 s tooltip poll
 
     const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
     const MB_OK: u32 = 0x0000_0000;
     const MB_ICONERROR: u32 = 0x0000_0010;
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
@@ -611,6 +723,17 @@ mod win32 {
         fn GetWindowLongPtrW(h_wnd: *mut c_void, n_index: i32) -> isize;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+        fn LoadImageW(
+            h_inst: *mut c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut c_void;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetDoubleClickTime() -> u32;
         fn CreatePopupMenu() -> *mut c_void;
         fn DestroyMenu(h_menu: *mut c_void) -> i32;
         fn AppendMenuW(
@@ -754,37 +877,76 @@ mod win32 {
         }
     }
 
-    pub struct StdioLogGuard {
-        handle: *mut c_void,
+    pub struct StdioLogManager {
+        path: PathBuf,
+        current_handle: *mut c_void,
+        retired_handles: Vec<*mut c_void>,
     }
 
-    impl Drop for StdioLogGuard {
+    // Handles are only mutated behind Mutex and closed after the engine thread joins.
+    unsafe impl Send for StdioLogManager {}
+
+    impl Drop for StdioLogManager {
         fn drop(&mut self) {
             unsafe {
-                if !self.handle.is_null() {
-                    CloseHandle(self.handle);
-                    self.handle = ptr::null_mut();
+                if !self.current_handle.is_null() {
+                    CloseHandle(self.current_handle);
+                    self.current_handle = ptr::null_mut();
+                }
+                for h in self.retired_handles.drain(..) {
+                    if !h.is_null() {
+                        CloseHandle(h);
+                    }
                 }
             }
         }
     }
 
-    pub fn redirect_stdio_to_log(log_path: &Path) -> Option<StdioLogGuard> {
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
+    impl StdioLogManager {
+        /// Open `log_path` in append mode without rotating and bind stdout/stderr to it.
+        pub fn open_append(log_path: &Path) -> Option<Self> {
+            if let Some(parent) = log_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+                .ok()?;
+            let raw = file.into_raw_handle();
+            unsafe {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, raw);
+                let _ = SetStdHandle(STD_ERROR_HANDLE, raw);
+            }
+            Some(Self {
+                path: log_path.to_path_buf(),
+                current_handle: raw,
+                retired_handles: Vec::new(),
+            })
         }
-        rotate_log_if_needed(log_path, LOG_ROTATE_MAX_BYTES, LOG_MAX_FILES);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .ok()?;
-        let raw = file.into_raw_handle();
-        unsafe {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, raw);
-            let _ = SetStdHandle(STD_ERROR_HANDLE, raw);
+
+        /// Rotate `player.log` if it has reached `LOG_ROTATE_MAX_BYTES`, reopen a fresh log file
+        /// for stdout/stderr, and retire the previous handle safely until shutdown.
+        pub fn rotate_if_needed(&mut self) {
+            let Ok(meta) = fs::metadata(&self.path) else {
+                return;
+            };
+            if meta.len() < LOG_ROTATE_MAX_BYTES {
+                return;
+            }
+            rotate_log_if_needed(&self.path, LOG_ROTATE_MAX_BYTES, LOG_MAX_FILES);
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                let new_raw = file.into_raw_handle();
+                unsafe {
+                    let _ = SetStdHandle(STD_OUTPUT_HANDLE, new_raw);
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, new_raw);
+                }
+                if !self.current_handle.is_null() {
+                    self.retired_handles.push(self.current_handle);
+                }
+                self.current_handle = new_raw;
+            }
         }
-        Some(StdioLogGuard { handle: raw })
     }
 
     pub fn append_log_line(log_path: &Path, line: &str) -> std::io::Result<()> {
@@ -977,19 +1139,35 @@ mod win32 {
         }
     }
 
-    struct TrayContext {
+    struct TrayContext<'a> {
         shared: Arc<SharedControl>,
         url: String,
-        controller: &'static ShutdownController,
+        controller: &'a ShutdownController,
+        notifier: TrayWindowNotifier,
         log_path: Option<PathBuf>,
+        log_manager: Option<Arc<Mutex<StdioLogManager>>>,
         h_icon: *mut c_void,
+        owns_icon: bool,
         taskbar_created_msg: u32,
-        active_menu: *mut c_void,
-        quit_requested: AtomicBool,
-        last_tooltip: String,
+        headless_test: bool,
+        active_menu: Cell<*mut c_void>,
+        last_tooltip: RefCell<String>,
+        last_open_at: Cell<Option<Instant>>,
+        log_check_ticks: Cell<u32>,
     }
 
-    impl TrayContext {
+    impl Drop for TrayContext<'_> {
+        fn drop(&mut self) {
+            if self.owns_icon && !self.h_icon.is_null() {
+                unsafe {
+                    let _ = DestroyIcon(self.h_icon);
+                }
+                self.h_icon = ptr::null_mut();
+            }
+        }
+    }
+
+    impl TrayContext<'_> {
         fn notify_data(&self, hwnd: *mut c_void, flags: u32, tip: &str) -> NOTIFYICONDATAW {
             let mut nid = NOTIFYICONDATAW {
                 cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1012,27 +1190,35 @@ mod win32 {
             nid
         }
 
-        fn add_icon(&mut self, hwnd: *mut c_void) {
+        fn add_icon(&self, hwnd: *mut c_void) {
+            if self.headless_test {
+                return;
+            }
             let snap = self.shared.snapshot();
             let state = tray_menu_state_from_snapshot(&snap, reg_read_autostart().is_some());
             let nid = self.notify_data(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP, &state.tooltip);
-            self.last_tooltip = state.tooltip;
+            *self.last_tooltip.borrow_mut() = state.tooltip;
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
             }
         }
 
-        fn update_tooltip(&mut self, hwnd: *mut c_void) {
+        fn update_tooltip(&self, hwnd: *mut c_void) {
+            if self.headless_test {
+                return;
+            }
             let snap = self.shared.snapshot();
             let state = tray_menu_state_from_snapshot(&snap, reg_read_autostart().is_some());
-            if state.tooltip != self.last_tooltip {
+            let changed = self.last_tooltip.borrow().as_str() != state.tooltip.as_str();
+            if changed {
                 let nid = self.notify_data(hwnd, NIF_TIP, &state.tooltip);
-                self.last_tooltip = state.tooltip;
+                *self.last_tooltip.borrow_mut() = state.tooltip;
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 }
             }
-            if !self.active_menu.is_null() {
+            let active_menu = self.active_menu.get();
+            if !active_menu.is_null() {
                 let mut label = wide_z(state.toggle_label);
                 let info = MENUITEMINFOW {
                     cb_size: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -1049,19 +1235,50 @@ mod win32 {
                     hbmp_item: ptr::null_mut(),
                 };
                 unsafe {
-                    let _ = SetMenuItemInfoW(self.active_menu, IDM_TOGGLE_PLAY as u32, 0, &info);
+                    let _ = SetMenuItemInfoW(active_menu, IDM_TOGGLE_PLAY as u32, 0, &info);
                 }
             }
         }
 
+        fn maybe_rotate_log(&self) {
+            let ticks = self.log_check_ticks.get().wrapping_add(1);
+            if ticks >= LOG_ROTATE_CHECK_EVERY_TICKS {
+                self.log_check_ticks.set(0);
+                if let Some(ref mgr) = self.log_manager {
+                    if let Ok(mut guard) = mgr.try_lock() {
+                        guard.rotate_if_needed();
+                    }
+                }
+            } else {
+                self.log_check_ticks.set(ticks);
+            }
+        }
+
+        fn open_ui_debounced(&self) {
+            if self.headless_test {
+                return;
+            }
+            let now = Instant::now();
+            let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(300, 1500);
+            let window = Duration::from_millis(u64::from(dbl_ms));
+            if should_debounce_tray_open(self.last_open_at.get(), now, window) {
+                return;
+            }
+            self.last_open_at.set(Some(now));
+            open_ui_in_process(&self.shared, &self.url, self.log_path.as_deref());
+        }
+
         fn remove_icon(&self, hwnd: *mut c_void) {
+            if self.headless_test {
+                return;
+            }
             let nid = self.notify_data(hwnd, 0, "");
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
         }
 
-        fn show_context_menu(&mut self, hwnd: *mut c_void) {
+        fn show_context_menu(&self, hwnd: *mut c_void) {
             let snap = self.shared.snapshot();
             let autostart_on = reg_read_autostart().is_some();
             let state = tray_menu_state_from_snapshot(&snap, autostart_on);
@@ -1106,7 +1323,7 @@ mod win32 {
             unsafe {
                 let _ = GetCursorPos(&mut pt);
                 let _ = SetForegroundWindow(hwnd);
-                self.active_menu = menu;
+                self.active_menu.set(menu);
                 let _ = SetTimer(hwnd, TIMER_MENU_ID, MENU_POLL_MS, None);
             }
             let cmd = unsafe {
@@ -1122,13 +1339,16 @@ mod win32 {
             };
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_MENU_ID);
-                self.active_menu = ptr::null_mut();
+                self.active_menu.set(ptr::null_mut());
                 let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
                 let _ = DestroyMenu(menu);
             }
 
             match cmd {
-                IDM_OPEN => open_ui_in_process(&self.shared, &self.url, self.log_path.as_deref()),
+                IDM_OPEN => {
+                    self.last_open_at.set(Some(Instant::now()));
+                    open_ui_in_process(&self.shared, &self.url, self.log_path.as_deref());
+                }
                 IDM_TOGGLE_PLAY => {
                     let latest = self.shared.snapshot();
                     let next_cmd = if latest.is_playing {
@@ -1157,7 +1377,6 @@ mod win32 {
                     }
                 }
                 IDM_QUIT => {
-                    self.quit_requested.store(true, Ordering::SeqCst);
                     self.controller.trigger(ShutdownSignal::ApiShutdown);
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -1174,8 +1393,10 @@ mod win32 {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext };
-        if let Some(ctx) = unsafe { ctx_ptr.as_mut() } {
+        // Shared immutable reference avoids aliasing UB if TrackPopupMenu pumps WM_TIMER
+        // re-entrantly while show_context_menu is on the stack.
+        let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext<'_> };
+        if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
             if msg == ctx.taskbar_created_msg && ctx.taskbar_created_msg != 0 {
                 ctx.add_icon(hwnd);
                 return 0;
@@ -1185,7 +1406,7 @@ mod win32 {
                     let event = (l_param & 0xffff) as u32;
                     match event {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                            open_ui_in_process(&ctx.shared, &ctx.url, ctx.log_path.as_deref());
+                            ctx.open_ui_debounced();
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
                             ctx.show_context_menu(hwnd);
@@ -1194,28 +1415,41 @@ mod win32 {
                     }
                     return 0;
                 }
-                WM_TIMER if w_param == TIMER_TOOLTIP_ID || w_param == TIMER_MENU_ID => {
+                WM_TIMER if w_param == TIMER_TOOLTIP_ID => {
+                    ctx.update_tooltip(hwnd);
+                    ctx.maybe_rotate_log();
+                    return 0;
+                }
+                WM_TIMER if w_param == TIMER_MENU_ID => {
                     ctx.update_tooltip(hwnd);
                     return 0;
                 }
-                WM_APP_ENGINE_DONE | WM_CLOSE => {
+                WM_APP_ENGINE_DONE => {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                WM_CLOSE => {
+                    ctx.controller.trigger(ShutdownSignal::ApiShutdown);
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
                     return 0;
                 }
                 WM_QUERYENDSESSION => {
-                    ctx.quit_requested.store(true, Ordering::SeqCst);
-                    ctx.controller.trigger(ShutdownSignal::Shutdown);
+                    // Allow logoff/shutdown without stopping playback yet; another app may cancel
+                    // the session end. Actual stop + teardown wait happen in WM_ENDSESSION.
                     return 1;
                 }
                 WM_ENDSESSION => {
                     if w_param != 0 {
                         ctx.controller.trigger(ShutdownSignal::Shutdown);
-                        let _ = ctx
-                            .controller
-                            .wait_for_cleanup_complete(Duration::from_secs(4));
+                        let _ = ctx.notifier.wait_for_engine_done(Duration::from_secs(4));
                         ctx.remove_icon(hwnd);
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
                     }
                     return 0;
                 }
@@ -1236,9 +1470,30 @@ mod win32 {
 
     pub fn run_message_loop(
         init: TrayInit,
-        controller: &'static ShutdownController,
+        controller: &ShutdownController,
         notifier: TrayWindowNotifier,
         log_path: Option<PathBuf>,
+        log_manager: Option<Arc<Mutex<StdioLogManager>>>,
+    ) -> Result<(), CliError> {
+        run_message_loop_inner(
+            init,
+            controller,
+            notifier,
+            log_path,
+            log_manager,
+            false,
+            None,
+        )
+    }
+
+    fn run_message_loop_inner(
+        init: TrayInit,
+        controller: &ShutdownController,
+        notifier: TrayWindowNotifier,
+        log_path: Option<PathBuf>,
+        log_manager: Option<Arc<Mutex<StdioLogManager>>>,
+        headless_test: bool,
+        on_hwnd_ready: Option<Box<dyn FnOnce(*mut c_void)>>,
     ) -> Result<(), CliError> {
         let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
         let class_name = wide_z("AudiophilePlayerTrayWindow");
@@ -1282,42 +1537,68 @@ mod win32 {
             return Err(CliError::general("failed creating hidden tray window"));
         }
 
-        let embedded_icon = unsafe { LoadIconW(h_inst, 1usize as *const u16) };
-        let h_icon = if !embedded_icon.is_null() {
-            embedded_icon
+        let (h_icon, owns_icon) = if headless_test {
+            (ptr::null_mut(), false)
         } else {
-            unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+            let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+            let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+            let small_icon = unsafe {
+                LoadImageW(
+                    h_inst,
+                    1usize as *const u16,
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_DEFAULTCOLOR,
+                )
+            };
+            if !small_icon.is_null() {
+                (small_icon, true)
+            } else {
+                let fallback = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+                (fallback, false)
+            }
         };
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(wide_z("TaskbarCreated").as_ptr()) };
 
-        let mut ctx = Box::new(TrayContext {
+        let ctx = Box::new(TrayContext {
             shared: init.shared,
             url: init.url,
             controller,
+            notifier: notifier.clone(),
             log_path,
+            log_manager,
             h_icon,
+            owns_icon,
             taskbar_created_msg,
-            active_menu: ptr::null_mut(),
-            quit_requested: AtomicBool::new(false),
-            last_tooltip: String::new(),
+            headless_test,
+            active_menu: Cell::new(ptr::null_mut()),
+            last_tooltip: RefCell::new(String::new()),
+            last_open_at: Cell::new(None),
+            log_check_ticks: Cell::new(0),
         });
 
         unsafe {
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_USERDATA,
-                (&mut *ctx as *mut TrayContext) as isize,
+                (&*ctx as *const TrayContext<'_>) as isize,
             );
         }
         notifier.set_hwnd(hwnd);
         ctx.add_icon(hwnd);
-        unsafe {
-            let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, TOOLTIP_POLL_MS, None);
+        if !headless_test {
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, TOOLTIP_POLL_MS, None);
+            }
+            // Open the authenticated Web UI on initial tray launch.
+            ctx.last_open_at.set(Some(Instant::now()));
+            open_ui_in_process(&ctx.shared, &ctx.url, ctx.log_path.as_deref());
         }
-
-        // Open the authenticated Web UI on initial tray launch.
-        open_ui_in_process(&ctx.shared, &ctx.url, ctx.log_path.as_deref());
+        if let Some(cb) = on_hwnd_ready {
+            cb(hwnd);
+        }
 
         let mut msg = MSG {
             h_wnd: ptr::null_mut(),
@@ -1340,6 +1621,107 @@ mod win32 {
 
         notifier.set_hwnd(ptr::null_mut());
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod win32_lifecycle_tests {
+        use super::*;
+
+        fn dummy_init() -> TrayInit {
+            TrayInit {
+                shared: SharedControl::new(
+                    PathBuf::from(r"C:\Music"),
+                    "Test DAC".to_string(),
+                ),
+                url: "http://127.0.0.1:8085".to_string(),
+            }
+        }
+
+        #[test]
+        fn engine_exit_before_set_hwnd_exits_loop_immediately() {
+            let controller = ShutdownController::new();
+            let notifier = TrayWindowNotifier::new();
+            // Simulate engine thread returning error right after sending TrayInit, BEFORE
+            // run_message_loop calls CreateWindowExW / set_hwnd.
+            notifier.notify_engine_done();
+            let t0 = Instant::now();
+            let res = run_message_loop_inner(
+                dummy_init(),
+                &controller,
+                notifier,
+                None,
+                None,
+                true,
+                None,
+            );
+            assert!(res.is_ok());
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "message loop must exit immediately when engine already finished"
+            );
+        }
+
+        #[test]
+        fn wm_close_triggers_shutdown_and_exits_loop() {
+            let controller = ShutdownController::new();
+            let notifier = TrayWindowNotifier::new();
+            let res = run_message_loop_inner(
+                dummy_init(),
+                &controller,
+                notifier,
+                None,
+                None,
+                true,
+                Some(Box::new(|hwnd| unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                })),
+            );
+            assert!(res.is_ok());
+            assert_eq!(
+                controller.current_signal(),
+                Some(ShutdownSignal::ApiShutdown),
+                "WM_CLOSE must trigger graceful engine shutdown"
+            );
+        }
+
+        #[test]
+        fn wm_queryendsession_does_not_stop_and_wm_endsession_waits_on_engine_done() {
+            let controller = ShutdownController::new();
+            let notifier = TrayWindowNotifier::new();
+            let notifier_bg = notifier.clone();
+            let t0 = Instant::now();
+            let res = run_message_loop_inner(
+                dummy_init(),
+                &controller,
+                notifier,
+                None,
+                None,
+                true,
+                Some(Box::new(move |hwnd| {
+                    // Post WM_QUERYENDSESSION first (should NOT trigger shutdown), then
+                    // WM_ENDSESSION(wParam=1) and signal engine_done after 80 ms on a thread.
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_QUERYENDSESSION, 0, 0);
+                        let _ = PostMessageW(hwnd, WM_ENDSESSION, 1, 0);
+                    }
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(80));
+                        notifier_bg.notify_engine_done();
+                    });
+                })),
+            );
+            let elapsed = t0.elapsed();
+            assert!(res.is_ok());
+            assert_eq!(
+                controller.current_signal(),
+                Some(ShutdownSignal::Shutdown),
+                "WM_ENDSESSION(wParam=1) must trigger ShutdownSignal::Shutdown"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "WM_ENDSESSION must return as soon as engine finishes instead of stalling 4s (took {elapsed:?})"
+            );
+        }
     }
 
     #[cfg(all(test, target_arch = "x86_64"))]
@@ -1426,6 +1808,41 @@ mod tests {
         assert!(!should_auto_enable_tray(0, 2, false));
         assert!(!should_auto_enable_tray(1, 0, false));
         assert!(!should_auto_enable_tray(1, 1, false));
+
+        // Detached/programmatic spawns set AP_NO_AUTO_TRAY=1 and must stay in CLI mode even
+        // when argv is empty and console_procs == 0.
+        assert!(!should_auto_enable_tray_with_env(0, 0, false, Some("1")));
+        assert!(!should_auto_enable_tray_with_env(0, 1, false, Some("true")));
+        assert!(should_auto_enable_tray_with_env(0, 0, false, None));
+        assert!(should_auto_enable_tray_with_env(0, 0, false, Some("0")));
+        assert!(should_auto_enable_tray_with_env(
+            0,
+            0,
+            false,
+            Some("false")
+        ));
+    }
+
+    #[test]
+    fn tray_open_debounce_suppresses_double_click_burst() {
+        let t0 = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(500);
+        assert!(!should_debounce_tray_open(None, t0, window));
+        assert!(should_debounce_tray_open(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(120),
+            window
+        ));
+        assert!(should_debounce_tray_open(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(499),
+            window
+        ));
+        assert!(!should_debounce_tray_open(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(500),
+            window
+        ));
     }
 
     #[test]

@@ -12,6 +12,8 @@
 ;   - Firewall rule allows inbound traffic strictly on Private network profiles (no Public/remote access).
 ;   - Per-user config and autostart are written as the original (non-elevated) user.
 ;   - Uninstalling preserves the user's music library and %APPDATA%\audiophile-player.
+;   - Note: Over-the-shoulder (different-account) UAC elevation is not supported for per-user
+;     uninstall cleanup ([UninstallRun] has no runasoriginaluser flag in Inno Setup).
 
 #if VER < 0x06030000
   #error "Inno Setup 6.3.0 or newer is required (ExecAndCaptureOutput)."
@@ -102,8 +104,14 @@ var
   DacNames: TArrayOfString;
   TempExeExtracted: Boolean;
   TempExePath: String;
+  ParamMusicDir: String;
+  ParamDevice: String;
+  ExistingMusicDir: String;
+  ExistingDevice: String;
   ChosenMusicDir: String;
   ChosenDevice: String;
+  SavedConfigIdx: Integer;
+  DeviceWriteRequested: Boolean;
   DeviceUnsetRequested: Boolean;
 
 function EnsureTempExe: Boolean;
@@ -129,6 +137,87 @@ begin
   if (Length(Esc) > 0) and (Esc[Length(Esc)] = '\') then
     Esc := Esc + '\';
   Result := '"' + Esc + '"';
+end;
+
+function RunTempExeCapture(const Args: String; var Lines: TArrayOfString): Boolean;
+var
+  OutFile: String;
+  ResultCode: Integer;
+  Output: TExecOutput;
+begin
+  Result := False;
+  SetArrayLength(Lines, 0);
+  if not EnsureTempExe then
+    Exit;
+
+  // Prefer ExecAsOriginalUser so config/profile reads match the non-elevated user who launched
+  // Setup (falling back to ExecAndCaptureOutput if the original user cannot access {tmp}).
+  OutFile := ExpandConstant('{tmp}\ap-setup-probe.out');
+  DeleteFile(OutFile);
+  try
+    if ExecAsOriginalUser(
+      ExpandConstant('{cmd}'),
+      '/D /C ""' + TempExePath + '" ' + Args + ' > "' + OutFile + '""',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
+      begin
+        DeleteFile(OutFile);
+        Result := True;
+        Exit;
+      end;
+    end;
+  except
+  end;
+  DeleteFile(OutFile);
+
+  try
+    if ExecAndCaptureOutput(TempExePath, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      if (ResultCode = 0) and (not Output.Error) then
+      begin
+        Lines := Output.StdOut;
+        Result := True;
+      end;
+    end;
+  except
+  end;
+end;
+
+function DetectOriginalUserProfile: String;
+var
+  OutFile: String;
+  ResultCode: Integer;
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  OutFile := ExpandConstant('{tmp}\ap-userprofile.out');
+  DeleteFile(OutFile);
+  try
+    if ExecAsOriginalUser(
+      ExpandConstant('{cmd}'),
+      '/D /C echo %USERPROFILE%> "' + OutFile + '"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
+      begin
+        if GetArrayLength(Lines) > 0 then
+          Result := Trim(Lines[0]);
+      end;
+    end;
+  except
+  end;
+  DeleteFile(OutFile);
+  if (Result = '') or (Result = '%USERPROFILE%') then
+    Result := GetEnv('USERPROFILE');
 end;
 
 function JsonConfigEntryValue(const Lines: TArrayOfString; const EntryKey: String): String;
@@ -191,43 +280,40 @@ begin
   end;
 end;
 
-function DetectDefaultMusicDir: String;
+procedure LoadExistingConfig;
 var
-  ParamVal: String;
-  ResultCode: Integer;
-  Output: TExecOutput;
+  Lines: TArrayOfString;
 begin
-  ParamVal := ExpandConstant('{param:MUSICDIR|}');
-  if ParamVal <> '' then
+  ExistingMusicDir := '';
+  ExistingDevice := '';
+  if RunTempExeCapture('config show --json', Lines) then
   begin
-    Result := ParamVal;
+    ExistingMusicDir := Trim(JsonConfigEntryValue(Lines, 'player.music_dir'));
+    ExistingDevice := Trim(JsonConfigEntryValue(Lines, 'player.device'));
+  end;
+end;
+
+function DetectDefaultMusicDir: String;
+begin
+  if ParamMusicDir <> '' then
+  begin
+    Result := ParamMusicDir;
     Exit;
   end;
-
-  if EnsureTempExe then
+  if ExistingMusicDir <> '' then
   begin
-    try
-      if ExecAndCaptureOutput(TempExePath, 'config show --json', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
-      begin
-        if (ResultCode = 0) and (not Output.Error) then
-        begin
-          Result := JsonConfigEntryValue(Output.StdOut, 'player.music_dir');
-          if Result <> '' then
-            Exit;
-        end;
-      end;
-    except
-    end;
+    Result := ExistingMusicDir;
+    Exit;
   end;
-
-  Result := AddBackslash(GetEnv('USERPROFILE')) + 'Music';
+  Result := AddBackslash(DetectOriginalUserProfile) + 'Music';
 end;
 
 procedure PopulateDacPage;
 var
-  I, SelectedIdx, AutoIdx, PrevIdx, ResultCode: Integer;
-  Output: TExecOutput;
-  RawLine, CleanName, LabelText: String;
+  I, SelectedIdx, AutoIdx, ExactMatchIdx, SubstrMatchIdx: Integer;
+  ExactSavedIdx, SubstrSavedIdx: Integer;
+  Lines: TArrayOfString;
+  RawLine, CleanName, LabelText, TargetDevice: String;
   IsAuto: Boolean;
 begin
   DacPage.CheckListBox.Items.Clear;
@@ -235,50 +321,83 @@ begin
   DacNames[0] := '';
   DacPage.Add('Automatic (recommended)');
   AutoIdx := 0;
-  PrevIdx := -1;
+  ExactMatchIdx := -1;
+  SubstrMatchIdx := -1;
+  ExactSavedIdx := -1;
+  SubstrSavedIdx := -1;
+  SavedConfigIdx := -1;
 
-  if EnsureTempExe then
+  if ChosenDevice <> '' then
+    TargetDevice := ChosenDevice
+  else if ParamDevice <> '' then
+    TargetDevice := ParamDevice
+  else
+    TargetDevice := ExistingDevice;
+
+  if RunTempExeCapture('devices --names', Lines) then
   begin
-    try
-      if ExecAndCaptureOutput(TempExePath, 'devices --names', '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      RawLine := Trim(Lines[I]);
+      if RawLine = '' then
+        Continue;
+      IsAuto := False;
+      CleanName := RawLine;
+      if (Length(RawLine) >= 2) and (Copy(RawLine, 1, 2) = '* ') then
       begin
-        if (ResultCode = 0) and (not Output.Error) then
-        begin
-          for I := 0 to GetArrayLength(Output.StdOut) - 1 do
-          begin
-            RawLine := Trim(Output.StdOut[I]);
-            if RawLine = '' then
-              Continue;
-            IsAuto := False;
-            CleanName := RawLine;
-            if (Length(RawLine) >= 2) and (Copy(RawLine, 1, 2) = '* ') then
-            begin
-              IsAuto := True;
-              CleanName := Trim(Copy(RawLine, 3, Length(RawLine) - 2));
-            end;
-            if CleanName = '' then
-              Continue;
-            LabelText := CleanName;
-            if IsAuto then
-              LabelText := CleanName + ' (auto-selected)';
-            SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
-            DacNames[GetArrayLength(DacNames) - 1] := CleanName;
-            DacPage.Add(LabelText);
-            if IsAuto then
-              AutoIdx := GetArrayLength(DacNames) - 1;
-            if (ChosenDevice <> '') and (CompareText(CleanName, ChosenDevice) = 0) then
-              PrevIdx := GetArrayLength(DacNames) - 1;
-          end;
-        end;
+        IsAuto := True;
+        CleanName := Trim(Copy(RawLine, 3, Length(RawLine) - 2));
       end;
-    except
+      if CleanName = '' then
+        Continue;
+      LabelText := CleanName;
+      if IsAuto then
+        LabelText := CleanName + ' (auto-selected)';
+      SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
+      DacNames[GetArrayLength(DacNames) - 1] := CleanName;
+      DacPage.Add(LabelText);
+      if IsAuto then
+        AutoIdx := GetArrayLength(DacNames) - 1;
+      if TargetDevice <> '' then
+      begin
+        if CompareText(CleanName, TargetDevice) = 0 then
+          ExactMatchIdx := GetArrayLength(DacNames) - 1
+        else if (SubstrMatchIdx < 0) and (Pos(Lowercase(TargetDevice), Lowercase(CleanName)) > 0) then
+          SubstrMatchIdx := GetArrayLength(DacNames) - 1;
+      end;
+      if ExistingDevice <> '' then
+      begin
+        if CompareText(CleanName, ExistingDevice) = 0 then
+          ExactSavedIdx := GetArrayLength(DacNames) - 1
+        else if (SubstrSavedIdx < 0) and (Pos(Lowercase(ExistingDevice), Lowercase(CleanName)) > 0) then
+          SubstrSavedIdx := GetArrayLength(DacNames) - 1;
+      end;
     end;
   end;
 
-  if PrevIdx >= 0 then
-    SelectedIdx := PrevIdx
-  else if DeviceUnsetRequested then
+  if ExactSavedIdx >= 0 then
+    SavedConfigIdx := ExactSavedIdx
+  else if SubstrSavedIdx >= 0 then
+    SavedConfigIdx := SubstrSavedIdx;
+
+  // If the user already has a saved DAC in config.toml that is currently disconnected/powered off,
+  // keep it selectable and preselected so upgrading with the DAC off never erases their choice.
+  if (ExistingDevice <> '') and (SavedConfigIdx < 0) then
+  begin
+    SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
+    SavedConfigIdx := GetArrayLength(DacNames) - 1;
+    DacNames[SavedConfigIdx] := ExistingDevice;
+    DacPage.Add(ExistingDevice + ' (currently configured, not connected)');
+    if (TargetDevice <> '') and (CompareText(TargetDevice, ExistingDevice) = 0) then
+      ExactMatchIdx := SavedConfigIdx;
+  end;
+
+  if DeviceUnsetRequested then
     SelectedIdx := 0
+  else if ExactMatchIdx >= 0 then
+    SelectedIdx := ExactMatchIdx
+  else if SubstrMatchIdx >= 0 then
+    SelectedIdx := SubstrMatchIdx
   else
     SelectedIdx := AutoIdx;
 
@@ -296,9 +415,16 @@ end;
 procedure InitializeWizard;
 begin
   TempExeExtracted := False;
-  ChosenMusicDir := ExpandConstant('{param:MUSICDIR|}');
-  ChosenDevice := ExpandConstant('{param:DEVICE|}');
+  ParamMusicDir := Trim(ExpandConstant('{param:MUSICDIR|}'));
+  ParamDevice := Trim(ExpandConstant('{param:DEVICE|}'));
+  ChosenMusicDir := ParamMusicDir;
+  ChosenDevice := ParamDevice;
+  SavedConfigIdx := -1;
+  DeviceWriteRequested := False;
   DeviceUnsetRequested := False;
+
+  if not WizardSilent then
+    LoadExistingConfig;
 
   MusicDirPage := CreateInputDirPage(
     wpSelectDir,
@@ -319,12 +445,13 @@ begin
     True,
     False
   );
-  PopulateDacPage;
+  if not WizardSilent then
+    PopulateDacPage;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (DacPage <> nil) and (CurPageID = DacPage.ID) then
+  if (not WizardSilent) and (DacPage <> nil) and (CurPageID = DacPage.ID) then
     PopulateDacPage;
 end;
 
@@ -334,6 +461,11 @@ var
   Idx: Integer;
 begin
   Result := True;
+  // On silent installs/upgrades, Inno simulates Next clicks; never let wizard page defaults
+  // overwrite saved config values unless explicit /MUSICDIR= or /DEVICE= parameters were passed.
+  if WizardSilent then
+    Exit;
+
   if (MusicDirPage <> nil) and (CurPageID = MusicDirPage.ID) then
   begin
     Dir := Trim(MusicDirPage.Values[0]);
@@ -354,15 +486,26 @@ begin
   else if (DacPage <> nil) and (CurPageID = DacPage.ID) then
   begin
     Idx := DacPage.SelectedValueIndex;
-    if (Idx > 0) and (Idx < GetArrayLength(DacNames)) then
+    if (ExistingDevice <> '') and (Idx = SavedConfigIdx) then
+    begin
+      // User kept their existing configured DAC untouched; preserve exact config value.
+      ChosenDevice := '';
+      DeviceWriteRequested := False;
+      DeviceUnsetRequested := False;
+    end
+    else if (Idx > 0) and (Idx < GetArrayLength(DacNames)) then
     begin
       ChosenDevice := DacNames[Idx];
+      DeviceWriteRequested := True;
       DeviceUnsetRequested := False;
     end
     else
     begin
       ChosenDevice := '';
-      DeviceUnsetRequested := True;
+      DeviceWriteRequested := False;
+      // Only run `config unset device` if a saved device existed and the user actively switched
+      // it back to Automatic.
+      DeviceUnsetRequested := (ExistingDevice <> '');
     end;
   end;
 end;
@@ -382,22 +525,34 @@ end;
 
 function HasMusicDir: Boolean;
 begin
-  Result := Trim(ChosenMusicDir) <> '';
+  if WizardSilent then
+    Result := ParamMusicDir <> ''
+  else
+    Result := (Trim(ChosenMusicDir) <> '') and ((ExistingMusicDir = '') or (CompareText(Trim(ChosenMusicDir), ExistingMusicDir) <> 0));
 end;
 
 function MusicDirArg(Param: String): String;
 begin
-  Result := QuoteCliArg(Trim(ChosenMusicDir));
+  if WizardSilent then
+    Result := QuoteCliArg(ParamMusicDir)
+  else
+    Result := QuoteCliArg(Trim(ChosenMusicDir));
 end;
 
 function HasDevice: Boolean;
 begin
-  Result := Trim(ChosenDevice) <> '';
+  if WizardSilent then
+    Result := ParamDevice <> ''
+  else
+    Result := DeviceWriteRequested and (Trim(ChosenDevice) <> '');
 end;
 
 function DeviceArg(Param: String): String;
 begin
-  Result := QuoteCliArg(Trim(ChosenDevice));
+  if WizardSilent then
+    Result := QuoteCliArg(ParamDevice)
+  else
+    Result := QuoteCliArg(Trim(ChosenDevice));
 end;
 
 function ShouldUnsetDevice: Boolean;

@@ -176,7 +176,7 @@ fn evaluate_firewall_rules(
     }
     let cur_key = normalize_win_path_key(current_exe);
     let mut matches_exe = false;
-    let mut exposes_public = false;
+    let mut public_profile: Option<String> = None;
     let mut first_prog = String::new();
     let mut first_profile = String::new();
     for (enabled, profile, prog) in rules {
@@ -190,15 +190,18 @@ fn evaluate_firewall_rules(
             first_profile = profile.clone();
         }
         let lower_prof = profile.to_ascii_lowercase();
-        if *enabled && (lower_prof.contains("public") || lower_prof.contains("any")) {
-            exposes_public = true;
+        if *enabled
+            && (lower_prof.contains("public") || lower_prof.contains("any"))
+            && public_profile.is_none()
+        {
+            public_profile = Some(profile.clone());
         }
     }
-    if exposes_public {
+    if let Some(offending_profile) = public_profile {
         return DoctorCheck::fail(
             "firewall_rule",
             "warn",
-            format!("rule 'Audiophile Player' allows profile '{first_profile}'"),
+            format!("rule 'Audiophile Player' allows profile '{offending_profile}'"),
             "Firewall rule unexpectedly allows Public/Any network profile",
             if install_kind == "setup" {
                 "Re-run Audiophile Player Setup to reset the firewall rule to Private only"
@@ -270,7 +273,59 @@ fn evaluate_autostart_status(
 }
 
 #[cfg(windows)]
-fn query_windows_network_and_firewall() -> (Vec<String>, Vec<(bool, String, String)>) {
+enum WindowsNetQuery {
+    Ok {
+        profiles: Vec<String>,
+        rules: Vec<(bool, String, String)>,
+    },
+    TimedOut,
+}
+
+#[cfg(windows)]
+const DOCTOR_POWERSHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn run_command_stdout_with_timeout(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            let bytes = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Ok(Some(bytes));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Do NOT join `stdout_handle` here: if a grandchild process inherited the pipe
+            // write handle, joining would block past the timeout until the grandchild exits.
+            drop(stdout_handle);
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_network_and_firewall() -> WindowsNetQuery {
     let script = concat!(
         "Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { 'PROF|' + $_.NetworkCategory }; ",
         "Get-NetFirewallRule -DisplayName 'Audiophile Player' -ErrorAction SilentlyContinue | ForEach-Object { ",
@@ -279,12 +334,12 @@ fn query_windows_network_and_firewall() -> (Vec<String>, Vec<(bool, String, Stri
     );
     let mut profiles = Vec::new();
     let mut rules = Vec::new();
-    if let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-    {
-        if !out.stdout.is_empty() {
-            let text = String::from_utf8_lossy(&out.stdout);
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    match run_command_stdout_with_timeout(&mut cmd, DOCTOR_POWERSHELL_TIMEOUT) {
+        Ok(None) => return WindowsNetQuery::TimedOut,
+        Ok(Some(stdout)) if !stdout.is_empty() => {
+            let text = String::from_utf8_lossy(&stdout);
             for line in text.lines() {
                 if let Some(prof) = line.trim().strip_prefix("PROF|") {
                     profiles.push(prof.to_string());
@@ -299,8 +354,9 @@ fn query_windows_network_and_firewall() -> (Vec<String>, Vec<(bool, String, Stri
                 }
             }
         }
+        _ => {}
     }
-    (profiles, rules)
+    WindowsNetQuery::Ok { profiles, rules }
 }
 
 #[derive(Debug, Clone)]
@@ -947,10 +1003,35 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
     let cur_exe = std::env::current_exe().ok();
     #[cfg(windows)]
     {
-        let (profiles, fw_rules) = query_windows_network_and_firewall();
-        checks.push(evaluate_network_profiles(&profiles));
-        if let Some(ref exe) = cur_exe {
-            checks.push(evaluate_firewall_rules(&fw_rules, exe, install_kind));
+        match query_windows_network_and_firewall() {
+            WindowsNetQuery::Ok { profiles, rules } => {
+                checks.push(evaluate_network_profiles(&profiles));
+                if let Some(ref exe) = cur_exe {
+                    checks.push(evaluate_firewall_rules(&rules, exe, install_kind));
+                }
+            }
+            WindowsNetQuery::TimedOut => {
+                checks.push(DoctorCheck::fail(
+                    "network_profile",
+                    "warn",
+                    format!(
+                        "query timed out after {} s",
+                        DOCTOR_POWERSHELL_TIMEOUT.as_secs()
+                    ),
+                    "Windows network profile query (PowerShell/WMI) timed out",
+                    "Check Windows Management Instrumentation (Winmgmt) health and retry `audiophile-player doctor`",
+                ));
+                checks.push(DoctorCheck::fail(
+                    "firewall_rule",
+                    "warn",
+                    format!(
+                        "query timed out after {} s",
+                        DOCTOR_POWERSHELL_TIMEOUT.as_secs()
+                    ),
+                    "Windows firewall rule query (PowerShell/WMI) timed out",
+                    "Check Windows Firewall / WMI health and retry `audiophile-player doctor`",
+                ));
+            }
         }
     }
     let autostart_entry = crate::tray::read_autostart_entry();
@@ -1438,6 +1519,53 @@ mod tests {
         );
         assert!(!public_fw.ok);
 
+        // Disabled matching rule must warn (does not count as enabled match).
+        let disabled_match = evaluate_firewall_rules(
+            &[(false, "Private".to_string(), exe.display().to_string())],
+            exe,
+            "setup",
+        );
+        assert!(!disabled_match.ok);
+        assert_eq!(disabled_match.severity, "warn");
+
+        // Profile "Any" must warn as public/unrestricted exposure.
+        let any_fw = evaluate_firewall_rules(
+            &[(true, "Any".to_string(), exe.display().to_string())],
+            exe,
+            "setup",
+        );
+        assert!(!any_fw.ok);
+        assert!(any_fw.detail.contains("Any"));
+
+        // Multiple rules: one disabled old rule + one enabled matching Private rule passes;
+        // adding an enabled Public rule fails even when another Private rule matches.
+        let multi_ok = evaluate_firewall_rules(
+            &[
+                (
+                    false,
+                    "Public".to_string(),
+                    r"C:\Old\audiophile-player.exe".to_string(),
+                ),
+                (true, "Private".to_string(), exe.display().to_string()),
+            ],
+            exe,
+            "setup",
+        );
+        assert!(multi_ok.ok);
+        let multi_bad = evaluate_firewall_rules(
+            &[
+                (true, "Private".to_string(), exe.display().to_string()),
+                (
+                    true,
+                    "Public".to_string(),
+                    r"C:\Old\audiophile-player.exe".to_string(),
+                ),
+            ],
+            exe,
+            "setup",
+        );
+        assert!(!multi_bad.ok);
+
         assert!(evaluate_autostart_status(None, Some(exe), |_| true).ok);
         let ok_auto = evaluate_autostart_status(
             Some(r#""C:\Program Files\Audiophile Player\audiophile-player.exe" --tray"#),
@@ -1460,6 +1588,35 @@ mod tests {
                 r"C:\repo\target\release\audiophile-player.exe"
             ))),
             "source"
+        );
+    }
+
+    #[test]
+    fn run_command_stdout_with_timeout_kills_slow_child() {
+        #[cfg(windows)]
+        let mut slow_cmd = {
+            let mut c = Command::new("ping");
+            // Wait ~5 seconds; timeout below must kill it promptly.
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut slow_cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+
+        let t0 = std::time::Instant::now();
+        let res = run_command_stdout_with_timeout(
+            &mut slow_cmd,
+            std::time::Duration::from_millis(150),
+        )
+        .expect("spawn must succeed");
+        assert!(res.is_none(), "slow command must time out and be killed");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "timeout must not wait for full 5s child"
         );
     }
 }

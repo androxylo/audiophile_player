@@ -893,10 +893,15 @@ pub fn stop_running_instance(after_track: bool) -> Result<JsonValue, CliError> {
     if !api_accepted {
         // Fallback: signal Local\AudiophilePlayer.Shutdown event directly.
         if !signal_named_shutdown_event() {
-            return Err(CliError::general(format!(
-                "could not send graceful shutdown to PID {} via HTTP or named event",
-                rs.pid
-            )));
+            // EN14: if neither HTTP nor the named shutdown event is reachable, run.json is
+            // stale (e.g. reused PID) or the engine is already gone -> exit code 5 (instance state).
+            return Err(CliError::instance(
+                format!(
+                    "could not reach Audiophile Player (PID {}) via HTTP or named shutdown event",
+                    rs.pid
+                ),
+                "run `audiophile-player status` to check if the player is still running",
+            ));
         }
     }
 
@@ -956,17 +961,14 @@ pub fn run_stop_cli(after_track: bool, as_json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Spawn a detached `audiophile-player` engine process with `args` and wait until `run.json` +
-/// `/api/v1/status` are ready (up to `ready_timeout`).
-pub fn spawn_detached_player(
-    args: &[String],
-    ready_timeout: Duration,
-) -> Result<RunStateFile, CliError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| CliError::general(format!("could not locate current executable: {e}")))?;
-
-    let mut cmd = Command::new(&exe);
+/// Build the `Command` used by [`spawn_detached_player`].
+///
+/// Explicitly sets `AP_NO_AUTO_TRAY=1` so detached programmatic spawns (`restart`, MCP
+/// `player_start {}`) stay in CLI mode even when `args` is empty and the child has no console.
+fn build_detached_player_command(exe: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(exe);
     cmd.args(args)
+        .env(crate::tray::NO_AUTO_TRAY_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -978,6 +980,20 @@ pub fn spawn_detached_player(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
+
+    cmd
+}
+
+/// Spawn a detached `audiophile-player` engine process with `args` and wait until `run.json` +
+/// `/api/v1/status` are ready (up to `ready_timeout`).
+pub fn spawn_detached_player(
+    args: &[String],
+    ready_timeout: Duration,
+) -> Result<RunStateFile, CliError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::general(format!("could not locate current executable: {e}")))?;
+
+    let mut cmd = build_detached_player_command(&exe, args);
 
     let child = cmd
         .spawn()
@@ -1419,5 +1435,28 @@ mod tests {
         assert_eq!(format_mm_ss(3661.2), "1:01:01");
         assert_eq!(format_mm_ss(-5.0), "00:00");
         assert_eq!(format_mm_ss(f64::NAN), "00:00");
+    }
+
+    #[test]
+    fn detached_spawn_sets_no_auto_tray_env_so_zero_arg_children_stay_cli() {
+        let cmd = build_detached_player_command(Path::new("audiophile-player.exe"), &[]);
+        let no_tray_val = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == crate::tray::NO_AUTO_TRAY_ENV).then_some(v))
+            .flatten()
+            .and_then(|v| v.to_str());
+        assert_eq!(no_tray_val, Some("1"));
+        assert!(!crate::tray::should_auto_enable_tray_with_env(
+            cmd.get_args().len(),
+            0,
+            false,
+            no_tray_val,
+        ));
+        assert!(!crate::tray::should_auto_enable_tray_with_env(
+            cmd.get_args().len(),
+            1,
+            false,
+            no_tray_val,
+        ));
     }
 }

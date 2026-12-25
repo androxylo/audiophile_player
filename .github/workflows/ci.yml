@@ -9,6 +9,7 @@ on:
     paths:
       - 'crates/**'
       - 'tests/**'
+      - 'installer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/ci.yml'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'crates/**'
       - 'tests/**'
+      - 'installer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/ci.yml'
@@ -29,12 +31,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Run full workspace test suite with verify feature
         shell: pwsh
@@ -54,9 +56,38 @@ jobs:
           cargo package --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Compile-check Inno Setup installer script
+        shell: pwsh
+        run: |
+          cargo build --locked --bin audiophile-player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toml = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Missing version in Cargo.toml" }
+          $ver = $Matches[1]
+          $stage = Join-Path $env:RUNNER_TEMP "ap-iss-check"
+          if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "assets"), (Join-Path $stage "docs") | Out-Null
+          Copy-Item -Force target\debug\audiophile-player.exe (Join-Path $stage "audiophile-player.exe")
+          Copy-Item -Force audiophile-player.example.toml (Join-Path $stage "audiophile-player.example.toml")
+          Copy-Item -Force LICENSE (Join-Path $stage "LICENSE")
+          Set-Content -LiteralPath (Join-Path $stage "THIRD-PARTY-LICENSES.txt") -Value "CI compile-check placeholder" -Encoding ASCII
+          Copy-Item -Force assets\audiophile-player.ico (Join-Path $stage "assets\audiophile-player.ico")
+          Copy-Item -Recurse -Force docs\* (Join-Path $stage "docs")
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found on windows-latest runner" }
+          $env:AP_VERSION = $ver
+          $env:AP_STAGE_DIR = $stage
+          & $iscc /Q installer\audiophile-player.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC compile-check failed with $LASTEXITCODE" }
+          Remove-Item -Recurse -Force -LiteralPath $stage
+
       - name: Upload null-test YAML reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-null-test-reports
           path: target/null-test/*.yaml

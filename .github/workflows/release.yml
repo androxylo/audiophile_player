@@ -44,13 +44,13 @@ jobs:
       built_binaries: ${{ steps.pkg.outputs.built_binaries }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Run workspace unit tests
         shell: pwsh
@@ -125,16 +125,17 @@ jobs:
             throw "Exe VersionInfo mismatch: ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)' expected '$ver'"
           }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path -LiteralPath $vswhere) {
-            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
-              Select-Object -First 1
-            if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
-            $deps = (& $dumpbin.FullName /dependents $stagedExe) -join "`n"
-            if ($deps -match '(?i)vcruntime140') {
-              throw "Staged exe dynamically links VCRUNTIME140.dll; static CRT (+crt-static) failed!`n$deps"
-            }
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere; cannot verify static CRT (+crt-static) linkage!"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
+          $deps = (& $dumpbin.FullName /dependents $stagedExe) -join "`n"
+          if ($deps -match '(?i)vcruntime140') {
+            throw "Staged exe dynamically links VCRUNTIME140.dll; static CRT (+crt-static) failed!`n$deps"
           }
 
           # Require preinstalled Inno Setup 6.3+ (never download at build time).
@@ -223,11 +224,24 @@ jobs:
             throw "Expected config player.music_dir='$smokeMusic', got '$($musicEntry.value)'"
           }
 
-          # Upgrade-in-place smoke test (install same version twice).
-          $p2 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
+          # Upgrade-in-place smoke test: persist a custom DAC first, then run silent upgrade WITHOUT
+          # /MUSICDIR= or /DEVICE= and confirm both player.music_dir and player.device survive untouched.
+          & $installedExe config set device "Saved Smoke DAC"
+          if ($LASTEXITCODE -ne 0) { throw "Failed setting pre-upgrade device" }
+          $upgradeArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=$installLog")
+          $p2 = Start-Process -FilePath $setupExe.FullName -ArgumentList $upgradeArgs -Wait -PassThru
           if ($p2.ExitCode -ne 0) {
             Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
             throw "Silent upgrade-in-place failed with $($p2.ExitCode)"
+          }
+          $cfgAfter = (& $installedExe config show --json) | ConvertFrom-Json
+          $musicAfter = $cfgAfter.entries | Where-Object { $_.key -eq "player.music_dir" } | Select-Object -First 1
+          $devAfter = $cfgAfter.entries | Where-Object { $_.key -eq "player.device" } | Select-Object -First 1
+          if (-not $musicAfter -or $musicAfter.value -ne $smokeMusic) {
+            throw "Silent upgrade clobbered player.music_dir: got '$($musicAfter.value)'"
+          }
+          if (-not $devAfter -or $devAfter.value -ne "Saved Smoke DAC") {
+            throw "Silent upgrade clobbered player.device: got '$($devAfter.value)'"
           }
 
           # Silent uninstall and confirm clean removal while preserving %APPDATA%\audiophile-player.
@@ -263,7 +277,7 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "built_binaries=true"
 
       - name: Upload packaged release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dist
           path: dist/
@@ -280,14 +294,14 @@ jobs:
       attestations: write
     steps:
       - name: Download packaged release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-dist
           path: dist
 
-      - name: Attest build provenance
+      - name: Attest build provenance (full release)
         if: ${{ needs.build-and-test.outputs.built_binaries == 'true' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/${{ needs.build-and-test.outputs.setup_exe_name }}
@@ -295,18 +309,26 @@ jobs:
             dist/${{ needs.build-and-test.outputs.drv_zip_name }}
             dist/bootstrap.ps1
 
+      - name: Attest build provenance (bootstrap.ps1 only)
+        if: ${{ needs.build-and-test.outputs.built_binaries != 'true' }}
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/bootstrap.ps1
+
       - name: Create or update GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ needs.build-and-test.outputs.tag }}
           REL_VER: ${{ needs.build-and-test.outputs.version }}
+          BUILT_BINARIES: ${{ needs.build-and-test.outputs.built_binaries }}
           SETUP_EXE_NAME: ${{ needs.build-and-test.outputs.setup_exe_name }}
           APP_ZIP_NAME: ${{ needs.build-and-test.outputs.app_zip_name }}
           DRV_ZIP_NAME: ${{ needs.build-and-test.outputs.drv_zip_name }}
         run: |
           $tag = $env:REL_TAG
           $ver = $env:REL_VER
+          $repo = $env:GITHUB_REPOSITORY
           $assets = @("dist\bootstrap.ps1")
           if (Test-Path "dist\SHA256SUMS") {
             $setupPath = Join-Path "dist" $env:SETUP_EXE_NAME
@@ -321,6 +343,16 @@ jobs:
               $drvPath,
               ($drvPath + ".sha256")
             )
+          } elseif ($env:BUILT_BINARIES -ne "true") {
+            # OD8: when updating bootstrap.ps1 without rebuilding binaries, keep SHA256SUMS in sync.
+            gh release download $tag --repo $repo --pattern "SHA256SUMS" --dir dist --clobber 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path "dist\SHA256SUMS")) {
+              $bootHash = (Get-FileHash -Algorithm SHA256 -Path "dist\bootstrap.ps1").Hash.ToLowerInvariant()
+              $existingLines = Get-Content -LiteralPath "dist\SHA256SUMS" | Where-Object { $_ -notmatch '\s+bootstrap\.ps1$' }
+              $updatedLines = @($existingLines) + @("$bootHash  bootstrap.ps1")
+              Set-Content -LiteralPath "dist\SHA256SUMS" -Value ($updatedLines -join "`n") -Encoding ASCII
+              $assets += "dist\SHA256SUMS"
+            }
           }
 
           $noteLines = @(
@@ -362,7 +394,6 @@ jobs:
           $notesFile = "dist\RELEASE_NOTES.md"
           Set-Content -LiteralPath $notesFile -Value ($noteLines -join "`n") -Encoding UTF8
 
-          $repo = $env:GITHUB_REPOSITORY
           gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag --repo $repo @assets --clobber
@@ -386,12 +417,12 @@ jobs:
       id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Authenticate to crates.io (trusted publishing)
         id: crates-io-auth

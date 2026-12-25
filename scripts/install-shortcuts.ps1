@@ -35,8 +35,8 @@ foreach ($targetDir in @($desktopDir, $startDir)) {
     $sc.Arguments        = $argsStr
     $sc.WorkingDirectory = $repoRoot
     $sc.IconLocation     = "$iconPath,0"
-    $sc.Description      = 'Audiophile Player (WDM-KS WaveRT Zero-Mixer + Web Control UI)'
-    $sc.WindowStyle      = 7  # Minimized/hidden launcher shim; player console itself opens normally
+    $sc.Description      = 'Audiophile Player (Exclusive Bit-Perfect Playback + Web Control UI)'
+    $sc.WindowStyle      = 7  # Minimized/hidden launcher shim; player starts in Windows system-tray mode
     $sc.Save()
     Write-Output "Created shortcut: $lnkPath"
 }
