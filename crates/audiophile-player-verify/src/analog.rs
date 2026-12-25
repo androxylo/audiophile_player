@@ -3,10 +3,11 @@
 
 //! **L12 · Optional Manual Analog Loopback Analyzer** (`PIPELINE_TESTS_REVIEW.md` §3 L12).
 //!
-//! Reads a DAC -> ADC loopback WAV capture (`--analog <capture.wav>`), aligns it against an
-//! expected Layer A reference signal by FFT cross-correlation, fits scalar gain and a short
-//! least-squares FIR for the DAC + ADC analog path, and reports residual RMS, THD+N, and
-//! twin-tone IMD (`19 + 20 kHz` and `997 + 1,170 Hz`). Diagnostic report only (no pass/fail).
+//! Reads a DAC -> ADC loopback WAV capture (`--analog <capture.wav>`), aligns it against a
+//! same-rate reference signal (`--file <reference.flac>`) by FFT cross-correlation, fits scalar
+//! gain and a short least-squares FIR for the DAC + ADC analog path, and reports residual RMS,
+//! THD+N, and twin-tone IMD (`19 + 20 kHz` and `997 + 1,170 Hz`). Diagnostic report only (no
+//! pass/fail).
 
 use std::fs::File;
 use std::io::Read;
@@ -324,22 +325,78 @@ fn measure_twin_tone_imd_db(signal: &[f64], fs_hz: f64, f1: f64, f2: f64) -> Opt
     })
 }
 
-/// Analyze a DAC->ADC analog loopback capture against the expected Layer A reference signal.
+/// Checked L12 analog loopback analysis: rejects sample-rate mismatches and zero-overlap captures
+/// before computing cross-correlation, gain/FIR fit, THD+N, and IMD.
+pub fn try_analyze_analog_loopback(
+    reference: &[f64],
+    reference_rate_hz: u32,
+    capture: &[f64],
+    capture_rate_hz: u32,
+) -> Result<AnalogLoopbackReport, String> {
+    if reference_rate_hz == 0 || capture_rate_hz == 0 {
+        return Err(format!(
+            "invalid analog loopback sample rate (reference={reference_rate_hz} Hz, capture={capture_rate_hz} Hz)"
+        ));
+    }
+    if reference_rate_hz != capture_rate_hz {
+        return Err(format!(
+            "analog loopback sample-rate mismatch: capture is {capture_rate_hz} Hz but reference is {reference_rate_hz} Hz (capture at the reference sample rate or resample first)"
+        ));
+    }
+    if reference.is_empty() || capture.is_empty() {
+        return Err("analog loopback analysis requires non-empty reference and capture audio".to_string());
+    }
+    let lag = find_alignment_lag(reference, capture);
+    let (r_slice, _) = aligned_slices(reference, capture, lag);
+    if r_slice.is_empty() {
+        return Err(format!(
+            "no overlapping samples between reference (len={}) and capture (len={}) at aligned lag {lag}",
+            reference.len(),
+            capture.len()
+        ));
+    }
+    Ok(analyze_analog_loopback_with_lag(
+        reference,
+        capture,
+        capture_rate_hz,
+        lag,
+    ))
+}
+
+fn aligned_slices<'a>(
+    reference: &'a [f64],
+    capture: &'a [f64],
+    lag: isize,
+) -> (&'a [f64], &'a [f64]) {
+    if lag >= 0 {
+        let u = (lag as usize).min(capture.len());
+        let len = reference.len().min(capture.len().saturating_sub(u));
+        (&reference[..len], &capture[u..u + len])
+    } else {
+        let u = ((-lag) as usize).min(reference.len());
+        let len = reference.len().saturating_sub(u).min(capture.len());
+        (&reference[u..u + len], &capture[..len])
+    }
+}
+
+/// Analyze a DAC->ADC analog loopback capture against a same-rate reference signal.
+/// Safely clamps out-of-range correlation lags without panicking.
 pub fn analyze_analog_loopback(
     reference: &[f64],
     capture: &[f64],
     sample_rate_hz: u32,
 ) -> AnalogLoopbackReport {
     let lag = find_alignment_lag(reference, capture);
-    let (r_slice, c_slice) = if lag >= 0 {
-        let u = lag as usize;
-        let len = reference.len().min(capture.len().saturating_sub(u));
-        (&reference[..len], &capture[u..u + len])
-    } else {
-        let u = (-lag) as usize;
-        let len = reference.len().saturating_sub(u).min(capture.len());
-        (&reference[u..u + len], &capture[..len])
-    };
+    analyze_analog_loopback_with_lag(reference, capture, sample_rate_hz, lag)
+}
+
+fn analyze_analog_loopback_with_lag(
+    reference: &[f64],
+    capture: &[f64],
+    sample_rate_hz: u32,
+    lag: isize,
+) -> AnalogLoopbackReport {
+    let (r_slice, c_slice) = aligned_slices(reference, capture, lag);
 
     let n = r_slice.len();
     let mut num = 0.0_f64;
@@ -440,5 +497,30 @@ mod tests {
         assert!(rep.thd_plus_n_db < -80.0, "got {}", rep.thd_plus_n_db);
         let imd = rep.imd_997_1170_db.expect("expected 997+1170 Hz IMD");
         assert!(imd < -70.0 && imd > -115.0, "unexpected IMD {imd:.2} dB");
+    }
+
+    #[test]
+    fn l12_analog_rejects_rate_mismatch_and_handles_short_capture_without_panic() {
+        let reference = vec![0.1_f64; 16_384];
+        let capture = vec![0.1_f64; 16_384];
+
+        // Rate mismatch rejected cleanly.
+        let err = try_analyze_analog_loopback(&reference, 44_100, &capture, 96_000)
+            .expect_err("mismatched sample rates must be rejected");
+        assert!(err.contains("mismatch"), "{err}");
+
+        // Short capture vs long reference where correlation peak lands past capture.len() must NEVER panic.
+        let mut long_ref = vec![0.0_f64; 32_768];
+        long_ref[20_000] = 1.0;
+        let mut short_cap = vec![0.0_f64; 256];
+        short_cap[10] = 1.0;
+        let rep = analyze_analog_loopback(&long_ref, &short_cap, 48_000);
+        assert_eq!(rep.sample_rate_hz, 48_000);
+
+        // Extreme positive and negative synthetic lags directly into aligned_slices never panic.
+        let (r1, c1) = aligned_slices(&long_ref, &short_cap, 10_000);
+        assert!(r1.is_empty() && c1.is_empty());
+        let (r2, c2) = aligned_slices(&short_cap, &long_ref, -10_000);
+        assert!(r2.is_empty() && c2.is_empty());
     }
 }

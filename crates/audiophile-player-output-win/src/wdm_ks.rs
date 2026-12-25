@@ -2160,7 +2160,12 @@ impl WaveRtLoopController {
 
         if stop_requested {
             if !self.stopping_fade_done {
-                let written = pump.fill_fade_out_slice(&mut cyclic_slice[range]);
+                let written = pump.fill_fade_out_slice(&mut cyclic_slice[range.clone()]);
+                if let Some(err) = pump.take_error() {
+                    cyclic_slice[range].fill(0);
+                    self.half_audio_frames[write_half] = 0;
+                    return Err(err);
+                }
                 self.half_audio_frames[write_half] = written;
                 self.stopping_fade_done = true;
                 self.trailing_silent_halves = 0;

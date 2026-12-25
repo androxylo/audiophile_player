@@ -114,7 +114,15 @@ fn login_and_get_cookie(addr: std::net::SocketAddr, shared: &SharedControl) -> (
         set_cookie.contains("Path=/"),
         "missing Path=/: {set_cookie}"
     );
+    assert!(
+        set_cookie.contains("Max-Age="),
+        "missing Max-Age: {set_cookie}"
+    );
     let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
+    assert!(
+        cookie_pair.starts_with(&format!("ap_session_{port}=")),
+        "session cookie must be port-scoped (ap_session_{port}=...), got: {cookie_pair}"
+    );
     (cookie_pair, nonce)
 }
 
@@ -622,11 +630,15 @@ fn cookie_post_requires_origin_and_sec_fetch_site_and_blocks_csrf() {
     );
     assert_error_envelope(&dup_cookie, "HTTP/1.1 401 Unauthorized", "unauthorized");
 
-    // Duplicate Cookie headers, forged ap_session, and empty ap_session must all fail closed.
+    // Duplicate Cookie headers, unscoped ap_session, wrong-port cookie, forged, and empty must fail closed.
+    let raw_token = cookie.split_once('=').unwrap().1;
+    let other_port = port.wrapping_add(1);
     for bad_cookie_hdr in [
         format!("Cookie: {cookie}\r\nCookie: other=1"),
-        "Cookie: ap_session=forgeddeadbeef".to_string(),
-        "Cookie: ap_session=".to_string(),
+        format!("Cookie: ap_session={raw_token}"),
+        format!("Cookie: ap_session_{other_port}={raw_token}"),
+        format!("Cookie: ap_session_{port}=forgeddeadbeef"),
+        format!("Cookie: ap_session_{port}="),
     ] {
         let resp = http_request(
             server.addr(),
@@ -1812,6 +1824,132 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
             }
         }
     }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shutdown_rejects_malformed_json_and_non_string_when() {
+    let dir = make_temp_music_dir("shutdown_bad_json");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+
+    // Truncated JSON, non-string `when`, and non-object JSON must all return 400 and NEVER shut down.
+    for bad_body in [
+        r#"{"when":"after_track""#,
+        r#"{"when":1}"#,
+        r#"{"when":true}"#,
+        r#"["after_track"]"#,
+    ] {
+        let resp = bearer_req(addr, "POST", "/api/v1/shutdown", TEST_TOKEN, bad_body);
+        assert_error_envelope(&resp, "HTTP/1.1 400 Bad Request", "bad_request");
+        assert!(
+            !shared.is_shutdown() && !shared.is_shutdown_after_track(),
+            "malformed shutdown body {bad_body:?} must not trigger shutdown"
+        );
+    }
+
+    // Valid JSON `{"when":"after_track"}` is accepted without immediate shutdown while playing.
+    shared.set_playing(
+        audiophile_player_control::state::PlayModeLabel::Random,
+        "Track A".to_string(),
+        "24/96".to_string(),
+    );
+    let ok_resp = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/shutdown",
+        TEST_TOKEN,
+        r#"{"when":"after_track"}"#,
+    );
+    assert!(ok_resp.starts_with("HTTP/1.1 202 Accepted"), "got: {ok_resp}");
+    let json = parse_json_body(&ok_resp);
+    assert_eq!(json.get("when").and_then(JsonValue::as_str), Some("after_track"));
+    assert_eq!(json.get("immediate").and_then(JsonValue::as_bool), Some(false));
+    assert!(shared.is_shutdown_after_track());
+    assert!(!shared.is_shutdown());
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seek_does_not_discard_queued_pause_or_play_command() {
+    let dir = make_temp_music_dir("seek_vs_pause");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.set_playing(
+        audiophile_player_control::state::PlayModeLabel::Random,
+        "Track A".to_string(),
+        "24/96".to_string(),
+    );
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+
+    // Queue Pause, then issue POST /api/v1/seek before the engine drains Pause: must return 409
+    // and keep Pause intact!
+    let pause_resp = bearer_req(addr, "POST", "/api/v1/pause", TEST_TOKEN, "");
+    assert!(pause_resp.starts_with("HTTP/1.1 200 OK"));
+    let seek_resp = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":12.5}"#);
+    assert_error_envelope(&seek_resp, "HTTP/1.1 409 Conflict", "not_playing");
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Pause));
+
+    // Also verify SharedControl::submit_command itself never discards a queued Pause or PlayFile.
+    shared.submit_command(ControlCommand::PlayFile(dir.join("01.flac")));
+    shared.submit_command(ControlCommand::SeekMs(5_000));
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::PlayFile(dir.join("01.flac")))
+    );
+    assert_eq!(shared.take_pending_command(), None);
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn evicted_session_closes_open_sse_stream() {
+    let dir = make_temp_music_dir("sse_evict");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+    let (cookie1, _) = login_and_get_cookie(addr, &shared);
+
+    // Open an SSE stream using session 1.
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let req = format!(
+        "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    sse_stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = [0u8; 4096];
+    let n = sse_stream.read(&mut buf).unwrap();
+    let initial = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        initial.starts_with("HTTP/1.1 200 OK"),
+        "expected SSE 200 OK, got: {initial}"
+    );
+
+    // Mint 16 fresh sessions to evict session 1 (MAX_ACTIVE_SESSIONS = 16).
+    for _ in 0..16 {
+        let nonce = shared.issue_login_nonce().unwrap();
+        let _ = shared.consume_login_nonce_and_create_session(&nonce).unwrap();
+    }
+
+    // The server must close the SSE socket promptly once session 1 is evicted.
+    let mut drained = Vec::new();
+    let read_res = sse_stream.read_to_end(&mut drained);
+    assert!(
+        read_res.is_ok(),
+        "SSE stream authenticated by evicted session must close cleanly, got: {read_res:?}"
+    );
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);

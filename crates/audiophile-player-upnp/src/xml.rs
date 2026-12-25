@@ -273,9 +273,12 @@ pub fn parse_didl_lite(didl_xml: &str) -> DidlTrackMetadata {
     }
 }
 
+/// Maximum representable UPnP duration (`99:59:59`, 359,999 seconds) accepted by
+/// `parse_upnp_duration` and formatted by `format_upnp_duration` (SR11).
+pub const MAX_UPNP_DURATION_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
+
 /// Format seconds as UPnP `HH:MM:SS` (e.g. `00:03:45`).
 pub fn format_upnp_duration(seconds: f64) -> String {
-    const MAX_UPNP_DURATION_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
     if !seconds.is_finite() || seconds <= 0.0 {
         return "00:00:00".to_string();
     }
@@ -289,43 +292,60 @@ pub fn format_upnp_duration(seconds: f64) -> String {
     format!("{hrs:02}:{mins:02}:{secs:02}")
 }
 
-/// Parse UPnP duration (`H:MM:SS[.fff]` or `MM:SS`) into seconds.
+fn parse_unsigned_digits(part: &str) -> Option<u64> {
+    if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn parse_unsigned_seconds(part: &str) -> Option<f64> {
+    if part.is_empty() || part.len() > 16 {
+        return None;
+    }
+    // Accept only plain decimal `SS` or `SS.fff` (no scientific notation like `1e300`, signs,
+    // `inf`, or `NaN` — SR11).
+    let mut dot_seen = false;
+    let mut digit_seen = false;
+    for b in part.bytes() {
+        if b.is_ascii_digit() {
+            digit_seen = true;
+        } else if b == b'.' && !dot_seen {
+            dot_seen = true;
+        } else {
+            return None;
+        }
+    }
+    if !digit_seen {
+        return None;
+    }
+    let v = part.parse::<f64>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+/// Parse UPnP duration (`H:MM:SS[.fff]` or `MM:SS[.fff]`) into seconds, rejecting scientific
+/// notation (`1e300:00:00`), non-finite values, and durations exceeding `99:59:59` (SR11).
 pub fn parse_upnp_duration(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NOT_IMPLEMENTED") {
         return None;
     }
     let parts: Vec<&str> = trimmed.split(':').collect();
-    match parts.as_slice() {
+    let total = match parts.as_slice() {
         [h, m, s] => {
-            let hh = h.parse::<f64>().ok()?;
-            let mm = m.parse::<f64>().ok()?;
-            let ss = s.parse::<f64>().ok()?;
-            if hh.is_finite()
-                && mm.is_finite()
-                && ss.is_finite()
-                && hh >= 0.0
-                && mm >= 0.0
-                && ss >= 0.0
-            {
-                let total = hh * 3600.0 + mm * 60.0 + ss;
-                total.is_finite().then_some(total)
-            } else {
-                None
-            }
+            let hh = parse_unsigned_digits(h)? as f64;
+            let mm = parse_unsigned_digits(m)? as f64;
+            let ss = parse_unsigned_seconds(s)?;
+            hh * 3600.0 + mm * 60.0 + ss
         }
         [m, s] => {
-            let mm = m.parse::<f64>().ok()?;
-            let ss = s.parse::<f64>().ok()?;
-            if mm.is_finite() && ss.is_finite() && mm >= 0.0 && ss >= 0.0 {
-                let total = mm * 60.0 + ss;
-                total.is_finite().then_some(total)
-            } else {
-                None
-            }
+            let mm = parse_unsigned_digits(m)? as f64;
+            let ss = parse_unsigned_seconds(s)?;
+            mm * 60.0 + ss
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (total.is_finite() && total >= 0.0 && total <= MAX_UPNP_DURATION_SECS as f64).then_some(total)
 }
 
 /// Generate a deterministic, RFC-4122-shaped UPnP UDN (`uuid:...`) for this host & friendly name

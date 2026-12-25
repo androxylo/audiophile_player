@@ -5,6 +5,7 @@
 //! the `audiophile-player` audio engine.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -60,10 +61,19 @@ pub struct UpnpTrackDescriptor {
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u16>,
     pub bits_per_sample: Option<u16>,
+    pub blocked_self_ip: Option<IpAddr>,
 }
 
 impl UpnpTrackDescriptor {
     pub fn from_uri_and_metadata(uri: String, raw_metadata: String) -> Self {
+        Self::from_uri_metadata_and_self_ip(uri, raw_metadata, None)
+    }
+
+    pub fn from_uri_metadata_and_self_ip(
+        uri: String,
+        raw_metadata: String,
+        blocked_self_ip: Option<IpAddr>,
+    ) -> Self {
         let didl = parse_didl_lite(&raw_metadata);
         Self {
             uri,
@@ -76,6 +86,7 @@ impl UpnpTrackDescriptor {
             sample_rate_hz: didl.sample_rate_hz,
             channels: didl.channels,
             bits_per_sample: didl.bits_per_sample,
+            blocked_self_ip,
         }
     }
 
@@ -103,6 +114,7 @@ impl UpnpTrackDescriptor {
             seek_offset_s,
             prefetched_next_gen: None,
             transport_gen: None,
+            blocked_self_ip: self.blocked_self_ip,
         }
     }
 
@@ -118,6 +130,7 @@ impl UpnpTrackDescriptor {
             seek_offset_s: None,
             prefetched_next_gen: Some(next_gen),
             transport_gen: None,
+            blocked_self_ip: self.blocked_self_ip,
         }
     }
 }
@@ -249,6 +262,17 @@ impl UpnpRendererState {
 
     /// Handle UPnP `AVTransport::SetAVTransportURI`.
     pub fn set_av_transport_uri(&self, uri: String, metadata: String) {
+        self.set_av_transport_uri_with_self_ip(uri, metadata, None);
+    }
+
+    /// Handle UPnP `AVTransport::SetAVTransportURI`, optionally pinning `blocked_self_ip` when
+    /// requested by a remote LAN control point (SR15 self-LAN SSRF protection).
+    pub fn set_av_transport_uri_with_self_ip(
+        &self,
+        uri: String,
+        metadata: String,
+        blocked_self_ip: Option<IpAddr>,
+    ) {
         let trimmed_uri = uri.trim().to_string();
 
         {
@@ -272,7 +296,11 @@ impl UpnpRendererState {
                     self.control.submit_command(ControlCommand::PauseUpnp);
                 }
             } else {
-                let desc = UpnpTrackDescriptor::from_uri_and_metadata(trimmed_uri, metadata);
+                let desc = UpnpTrackDescriptor::from_uri_metadata_and_self_ip(
+                    trimmed_uri,
+                    metadata,
+                    blocked_self_ip,
+                );
                 let was_playing = matches!(
                     st.transport_state,
                     TransportState::Playing | TransportState::Transitioning
@@ -296,6 +324,17 @@ impl UpnpRendererState {
 
     /// Handle UPnP `AVTransport::SetNextAVTransportURI` (gapless next-track queue).
     pub fn set_next_av_transport_uri(&self, uri: String, metadata: String) {
+        self.set_next_av_transport_uri_with_self_ip(uri, metadata, None);
+    }
+
+    /// Handle UPnP `AVTransport::SetNextAVTransportURI` with optional `blocked_self_ip` for remote
+    /// LAN peers.
+    pub fn set_next_av_transport_uri_with_self_ip(
+        &self,
+        uri: String,
+        metadata: String,
+        blocked_self_ip: Option<IpAddr>,
+    ) {
         let trimmed = uri.trim().to_string();
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,7 +345,11 @@ impl UpnpRendererState {
                 let next_gen = st.next_gen_seq;
                 st.next = Some((
                     next_gen,
-                    UpnpTrackDescriptor::from_uri_and_metadata(trimmed, metadata),
+                    UpnpTrackDescriptor::from_uri_metadata_and_self_ip(
+                        trimmed,
+                        metadata,
+                        blocked_self_ip,
+                    ),
                 ));
             }
         }
@@ -383,6 +426,10 @@ impl UpnpRendererState {
     }
 
     fn seek_inner(&self, target_s: f64) -> Result<Option<UpnpPlayRequest>, (u16, &'static str)> {
+        let max_seek = crate::xml::MAX_UPNP_DURATION_SECS as f64;
+        if !target_s.is_finite() || target_s < 0.0 || target_s > max_seek {
+            return Err((711, "Illegal seek target"));
+        }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cur) = st.current.as_ref() else {
             return Err((701, "Transition not available"));

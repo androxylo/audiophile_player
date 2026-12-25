@@ -47,6 +47,9 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REDIRECTS: usize = 5;
 /// TCP connect timeout per candidate address.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total wall-clock deadline for the TLS handshake (prevents dripping-byte handshake stalls).
+#[cfg(windows)]
+const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 /// Per-read socket poll slice so cooperative cancellation aborts stalled streams promptly.
 const HTTP_READ_POLL_SLICE: Duration = Duration::from_millis(250);
 /// Maximum continuous stall waiting for data from the HTTP server before erroring.
@@ -299,20 +302,51 @@ pub enum StreamTargetPolicy {
     /// `fe80::/10`), multicast, broadcast, and IPv4-mapped/compatible equivalents.
     #[default]
     BlockLoopbackAndLinkLocal,
+    /// Same as [`Self::BlockLoopbackAndLinkLocal`], and additionally rejects the renderer host's
+    /// own LAN interface address (preventing a remote LAN UPnP control point from reaching
+    /// `0.0.0.0`-bound local services via the host's own IP, bypassing Windows Firewall).
+    BlockLoopbackLinkLocalAndSelf(IpAddr),
     /// Permits loopback addresses (for localhost test harnesses or explicit opt-in callers).
     /// Still rejects unspecified, link-local, multicast, and broadcast addresses.
     AllowLoopback,
 }
 
+fn canonicalize_ip_for_match(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let segs = v6.segments();
+            if segs[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
+                return IpAddr::V4(std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                ));
+            }
+            IpAddr::V6(v6)
+        }
+    }
+}
+
 /// Return `true` if `ip` is disallowed as an HTTP audio stream destination under `policy`.
 pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
+    let blocks_loopback = !matches!(policy, StreamTargetPolicy::AllowLoopback);
+    if let StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip) = policy {
+        if canonicalize_ip_for_match(ip) == canonicalize_ip_for_match(self_ip) {
+            return true;
+        }
+    }
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             let is_unspecified = oct[0] == 0;
             let is_bad =
                 is_unspecified || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast();
-            is_bad || (v4.is_loopback() && policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+            is_bad || (v4.is_loopback() && blocks_loopback)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -331,7 +365,7 @@ pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
             }
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_bad = v6.is_unspecified() || is_link_local || v6.is_multicast();
-            is_bad || (v6.is_loopback() && policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+            is_bad || (v6.is_loopback() && blocks_loopback)
         }
     }
 }
@@ -339,6 +373,15 @@ pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
 /// Zero-I/O lexical check rejecting loopback, `localhost` / `*.localhost`, unspecified, link-local,
 /// multicast, and broadcast stream hosts (including IPv6 brackets and IPv4-mapped forms).
 pub fn validate_stream_host_lexical(host: &str) -> Result<(), String> {
+    validate_stream_host_lexical_with_policy(host, StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+}
+
+/// Zero-I/O lexical check enforcing [`StreamTargetPolicy`] (including optional self-LAN IP
+/// blocking for remote UPnP peers).
+pub fn validate_stream_host_lexical_with_policy(
+    host: &str,
+    policy: StreamTargetPolicy,
+) -> Result<(), String> {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -349,18 +392,17 @@ pub fn validate_stream_host_lexical(host: &str) -> Result<(), String> {
         return Err("empty HTTP stream host".to_string());
     }
     let lower = no_dot.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
+    if !matches!(policy, StreamTargetPolicy::AllowLoopback)
+        && (lower == "localhost" || lower.ends_with(".localhost"))
+    {
         return Err(format!("disallowed loopback stream host '{host}'"));
     }
     if let Ok(ip) = no_dot.parse::<IpAddr>() {
-        if is_blocked_stream_ip(ip, StreamTargetPolicy::BlockLoopbackAndLinkLocal) {
+        if is_blocked_stream_ip(ip, policy) {
             return Err(format!("disallowed HTTP stream destination address '{ip}'"));
         }
     } else if let Some(v4) = parse_non_canonical_ipv4(no_dot) {
-        if is_blocked_stream_ip(
-            IpAddr::V4(v4),
-            StreamTargetPolicy::BlockLoopbackAndLinkLocal,
-        ) {
+        if is_blocked_stream_ip(IpAddr::V4(v4), policy) {
             return Err(format!("disallowed HTTP stream destination address '{v4}'"));
         }
     }
@@ -630,14 +672,17 @@ impl HttpBodyReader {
                 return Ok(false);
             }
         }
-        // Verify resumed response supplies the exact remaining byte count when declared.
-        if let Some(cl) = parsed.content_length {
+        // Verify resumed response supplies the exact remaining byte count when declared,
+        // and adopt `parsed.framing` (SR6: prevents chunked 206 resume from splicing chunk-size
+        // lines into PCM/audio bytes).
+        if let BodyFraming::ContentLength(cl) = parsed.framing {
             if cl != remaining {
                 return Ok(false);
             }
         }
         self.stream = parsed.stream;
         self.buffered = parsed.leftover;
+        self.framing = parsed.framing;
         Ok(true)
     }
 
@@ -692,121 +737,131 @@ impl Read for HttpBodyReader {
             return Err(io::Error::new(ErrorKind::Other, "HTTP stream cancelled"));
         }
 
-        match &mut self.framing {
-            BodyFraming::UntilEof => self.read_raw_socket(buf),
-            BodyFraming::ContentLength(rem) => {
-                let remaining = *rem;
-                if remaining == 0 {
-                    return Ok(0);
-                }
-                let want = (buf.len() as u64).min(remaining) as usize;
-                let read_res = self.read_raw_socket(&mut buf[..want]);
-                let recoverable_drop = match &read_res {
-                    Ok(0) => true,
-                    Err(e) if !self.cancel.load(Ordering::Acquire) => matches!(
-                        e.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::TimedOut
-                            | ErrorKind::UnexpectedEof
-                    ),
-                    _ => false,
-                };
-                if recoverable_drop {
-                    // Review #5 #9 & Review #6 #15: premature EOF or mid-stream socket drop
-                    // (RST/abort/pipe/stall timeout) before declared Content-Length attempts a
-                    // single verified Range resume when supported; otherwise fails loudly.
-                    if self.try_resume_content_length(remaining)? {
-                        let n2 = self.read_raw_socket(&mut buf[..want])?;
-                        if n2 == 0 {
-                            return Err(io::Error::new(
-                                ErrorKind::UnexpectedEof,
-                                format!(
-                                    "HTTP stream truncated after resume: {remaining} declared bytes remaining"
-                                ),
-                            ));
-                        }
-                        if let BodyFraming::ContentLength(r) = &mut self.framing {
-                            *r = r.saturating_sub(n2 as u64);
-                        }
-                        self.bytes_consumed = self.bytes_consumed.saturating_add(n2 as u64);
-                        return Ok(n2);
-                    }
-                    return match read_res {
-                        Err(e) => Err(e),
-                        Ok(_) => Err(io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            format!("HTTP stream truncated: {remaining} declared bytes remaining"),
-                        )),
-                    };
-                }
-                let n = read_res?;
-                if let BodyFraming::ContentLength(r) = &mut self.framing {
-                    *r = r.saturating_sub(n as u64);
-                }
-                self.bytes_consumed = self.bytes_consumed.saturating_add(n as u64);
-                Ok(n)
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(ErrorKind::Other, "HTTP stream cancelled"));
             }
-            BodyFraming::Chunked {
-                remaining_in_chunk,
-                need_chunk_crlf,
-                finished,
-            } => {
-                if *finished {
-                    return Ok(0);
-                }
-                let mut cur_rem = *remaining_in_chunk;
-                let mut cur_crlf = *need_chunk_crlf;
-
-                if cur_rem == 0 {
-                    if cur_crlf {
-                        // Consume trailing CRLF after the previous chunk payload.
-                        let _ = self.read_raw_line(64)?;
-                    }
-                    let size_line = self.read_raw_line(256)?;
-                    let hex_part = size_line.split(';').next().unwrap_or("").trim();
-                    let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-                        io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("invalid HTTP chunk size '{hex_part}'"),
-                        )
-                    })?;
-                    if chunk_len == 0 {
-                        // Drain optional trailer headers until blank line.
-                        for _ in 0..32 {
-                            match self.read_raw_line(1024) {
-                                Ok(t) if t.is_empty() => break,
-                                Ok(_) => continue,
-                                Err(_) => break,
-                            }
-                        }
-                        self.framing = BodyFraming::Chunked {
-                            remaining_in_chunk: 0,
-                            need_chunk_crlf: false,
-                            finished: true,
-                        };
+            match &mut self.framing {
+                BodyFraming::UntilEof => return self.read_raw_socket(buf),
+                BodyFraming::ContentLength(rem) => {
+                    let remaining = *rem;
+                    if remaining == 0 {
                         return Ok(0);
                     }
-                    cur_rem = chunk_len;
-                    cur_crlf = true;
+                    let want = (buf.len() as u64).min(remaining) as usize;
+                    let read_res = self.read_raw_socket(&mut buf[..want]);
+                    let recoverable_drop = match &read_res {
+                        Ok(0) => true,
+                        Err(e) if !self.cancel.load(Ordering::Acquire) => matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::TimedOut
+                                | ErrorKind::UnexpectedEof
+                        ),
+                        _ => false,
+                    };
+                    if recoverable_drop {
+                        // Review #5 #9, Review #6 #15, & SR6: premature EOF or mid-stream socket
+                        // drop before declared Content-Length attempts a single verified Range
+                        // resume when supported (adopting the resumed framing, including chunked
+                        // 206); otherwise fails loudly.
+                        if self.try_resume_content_length(remaining)? {
+                            continue;
+                        }
+                        return match read_res {
+                            Err(e) => Err(e),
+                            Ok(_) => Err(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                format!(
+                                    "HTTP stream truncated: {remaining} declared bytes remaining"
+                                ),
+                            )),
+                        };
+                    }
+                    let n = read_res?;
+                    if let BodyFraming::ContentLength(r) = &mut self.framing {
+                        *r = r.saturating_sub(n as u64);
+                    }
+                    self.bytes_consumed = self.bytes_consumed.saturating_add(n as u64);
+                    return Ok(n);
                 }
+                BodyFraming::Chunked {
+                    remaining_in_chunk,
+                    need_chunk_crlf,
+                    finished,
+                } => {
+                    if *finished {
+                        return Ok(0);
+                    }
+                    let mut cur_rem = *remaining_in_chunk;
+                    let mut cur_crlf = *need_chunk_crlf;
 
-                let want = buf.len().min(cur_rem);
-                let n = self.read_raw_socket(&mut buf[..want])?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "unexpected EOF inside HTTP chunk payload",
-                    ));
+                    if cur_rem == 0 {
+                        if cur_crlf {
+                            // Consume and verify trailing CRLF after the previous chunk payload.
+                            let trailing = self.read_raw_line(64)?;
+                            if !trailing.is_empty() {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidData,
+                                    "unexpected trailing bytes after HTTP chunk payload",
+                                ));
+                            }
+                        }
+                        let size_line = self.read_raw_line(256)?;
+                        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                        if hex_part.is_empty()
+                            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!("invalid HTTP chunk size '{hex_part}'"),
+                            ));
+                        }
+                        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+                            io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!("invalid HTTP chunk size '{hex_part}'"),
+                            )
+                        })?;
+                        if chunk_len == 0 {
+                            // Drain optional trailer headers until blank line.
+                            for _ in 0..32 {
+                                match self.read_raw_line(1024) {
+                                    Ok(t) if t.is_empty() => break,
+                                    Ok(_) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            self.framing = BodyFraming::Chunked {
+                                remaining_in_chunk: 0,
+                                need_chunk_crlf: false,
+                                finished: true,
+                            };
+                            return Ok(0);
+                        }
+                        cur_rem = chunk_len;
+                        cur_crlf = true;
+                    }
+
+                    let want = buf.len().min(cur_rem);
+                    let n = self.read_raw_socket(&mut buf[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside HTTP chunk payload",
+                        ));
+                    }
+                    cur_rem -= n;
+                    self.bytes_consumed = self.bytes_consumed.saturating_add(n as u64);
+                    self.framing = BodyFraming::Chunked {
+                        remaining_in_chunk: cur_rem,
+                        need_chunk_crlf: cur_crlf,
+                        finished: false,
+                    };
+                    return Ok(n);
                 }
-                cur_rem -= n;
-                self.framing = BodyFraming::Chunked {
-                    remaining_in_chunk: cur_rem,
-                    need_chunk_crlf: cur_crlf,
-                    finished: false,
-                };
-                Ok(n)
             }
         }
     }
@@ -870,17 +925,30 @@ fn wrap_tls(
     cancel: &AtomicBool,
     #[cfg(test)] tls_test_store: Option<&schannel::cert_store::CertStore>,
 ) -> Result<StreamTransport, String> {
+    wrap_tls_with_deadline(
+        tcp,
+        host,
+        cancel,
+        TLS_HANDSHAKE_DEADLINE,
+        #[cfg(test)]
+        tls_test_store,
+    )
+}
+
+#[cfg(windows)]
+fn wrap_tls_with_deadline(
+    tcp: TcpStream,
+    host: &str,
+    cancel: &AtomicBool,
+    handshake_timeout: Duration,
+    #[cfg(test)] tls_test_store: Option<&schannel::cert_store::CertStore>,
+) -> Result<StreamTransport, String> {
     use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
-    use schannel::tls_stream;
+    use schannel::tls_stream::{self, HandshakeError};
 
     if cancel.load(Ordering::Acquire) {
         return Err("HTTP stream cancelled".to_string());
     }
-    // Use a full connect timeout during the TLS handshake (Windows reports socket timeouts as
-    // ErrorKind::TimedOut rather than WouldBlock, which MidHandshakeTlsStream treats as fatal),
-    // then drop back to HTTP_READ_POLL_SLICE for responsive cooperative cancellation during reads.
-    let _ = tcp.set_read_timeout(Some(HTTP_CONNECT_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(HTTP_CONNECT_TIMEOUT));
 
     let cred = SchannelCred::builder()
         .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
@@ -895,12 +963,49 @@ fn wrap_tls(
         builder.cert_store(store.clone());
     }
 
-    let tls = builder
-        .connect(cred, tcp)
-        .map_err(|e| format!("TLS handshake failed for '{host}': {e}"))?;
+    // Drive the SChannel handshake on a non-blocking socket so `WouldBlock` yields
+    // `MidHandshake` cleanly while we enforce BOTH cooperative `cancel` and a strict total
+    // wall-clock deadline (preventing dripping-byte handshake stalls).
+    tcp.set_nonblocking(true)
+        .map_err(|e| format!("failed switching TCP socket to nonblocking for TLS handshake: {e}"))?;
+
+    let deadline = Instant::now() + handshake_timeout;
+    let mut state = builder.connect(cred, tcp);
+    let tls = loop {
+        match state {
+            Ok(tls) => break tls,
+            Err(HandshakeError::Failure(e)) => {
+                return Err(format!("TLS handshake failed for '{host}': {e}"));
+            }
+            Err(HandshakeError::Interrupted(mid)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("HTTP stream cancelled".to_string());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "TLS handshake timed out after {} ms for '{host}'",
+                        handshake_timeout.as_millis()
+                    ));
+                }
+                let sleep_dur = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(15));
+                std::thread::sleep(sleep_dur);
+                if cancel.load(Ordering::Acquire) {
+                    return Err("HTTP stream cancelled".to_string());
+                }
+                state = mid.handshake();
+            }
+        }
+    };
+
     if cancel.load(Ordering::Acquire) {
         return Err("HTTP stream cancelled".to_string());
     }
+    tls.get_ref()
+        .set_nonblocking(false)
+        .map_err(|e| format!("failed restoring blocking mode after TLS handshake: {e}"))?;
     let _ = tls.get_ref().set_read_timeout(Some(HTTP_READ_POLL_SLICE));
     let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
     Ok(StreamTransport::Tls(Box::new(tls)))
@@ -921,8 +1026,8 @@ fn connect_tcp_with_timeout(
     policy: StreamTargetPolicy,
     cancel: &AtomicBool,
 ) -> Result<TcpStream, String> {
-    if policy == StreamTargetPolicy::BlockLoopbackAndLinkLocal {
-        validate_stream_host_lexical(host)?;
+    if !matches!(policy, StreamTargetPolicy::AllowLoopback) {
+        validate_stream_host_lexical_with_policy(host, policy)?;
     }
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -2709,6 +2814,103 @@ mod tls_tests {
         assert_eq!(resumed, payload);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn schannel_dripping_tls_handshake_cancels_promptly_and_enforces_deadline() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Case 1: dripping peer sends 1 byte every 200 ms; setting `cancel` aborts within ~1 s.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                // Valid TLS 1.2 ServerHello record header byte, dripped slowly to defeat per-read timers.
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if s.write_all(&[0x16]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let err = HttpBodyReader::connect_inner(
+            &format!("https://127.0.0.1:{port}/drip"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::clone(&cancel),
+            None,
+        )
+        .err()
+        .expect("dripping TLS handshake must abort on cancel");
+        let elapsed = started.elapsed();
+        stop_srv.store(true, Ordering::Release);
+        let _ = canceller.join();
+        let _ = srv.join();
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "dripping TLS handshake took too long to cancel: {elapsed:?}"
+        );
+
+        // Case 2: uncancelled dripping peer hits overall handshake deadline.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let stop_srv2 = Arc::new(AtomicBool::new(false));
+        let stop_srv2_bg = Arc::clone(&stop_srv2);
+        let srv2 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener2.accept() {
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                while !stop_srv2_bg.load(Ordering::Acquire) {
+                    if s.write_all(&[0x16]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        });
+
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        let started2 = Instant::now();
+        let err2 = super::wrap_tls_with_deadline(
+            tcp,
+            "127.0.0.1",
+            &AtomicBool::new(false),
+            Duration::from_millis(350),
+            None,
+        )
+        .err()
+        .expect("dripping TLS handshake must hit total deadline");
+        let elapsed2 = started2.elapsed();
+        stop_srv2.store(true, Ordering::Release);
+        let _ = srv2.join();
+        assert!(
+            err2.contains("timed out") || err2.contains("TLS handshake failed"),
+            "unexpected deadline error: {err2}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "dripping TLS handshake exceeded deadline: {elapsed2:?}"
+        );
     }
 }
 

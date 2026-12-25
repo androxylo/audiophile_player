@@ -8,6 +8,7 @@
 //! other exclusive players (such as Audirvana) can use the DAC while paused.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -47,6 +48,9 @@ pub struct UpnpPlayRequest {
     /// engine callbacks (`TrackStart`, `EndOfQueue`, `FatalError`) from a stopped/superseded
     /// stream can never clobber a newer `SetAVTransportURI` / `Play` / `Stop` transition.
     pub transport_gen: Option<u64>,
+    /// When set (remote LAN UPnP control point), blocks connecting to this local host interface
+    /// IP at stream-open/redirect time so remote peers cannot SSRF local `0.0.0.0`-bound services.
+    pub blocked_self_ip: Option<IpAddr>,
 }
 
 impl Eq for UpnpPlayRequest {}
@@ -359,7 +363,7 @@ impl SharedControl {
                 st.log.push("Command: Resume");
             }
         }
-        let trip_sink_stop = !matches!(cmd, ControlCommand::Resume);
+        let mut trip_sink_stop = !matches!(cmd, ControlCommand::Resume);
         match cmd {
             // `Next` and `Previous` are relative commands: append them behind any pending `Play*`
             // or earlier relative clicks so rapid clicks step cleanly and never drop a
@@ -370,7 +374,31 @@ impl SharedControl {
                     st.pending_commands.push_back(cmd);
                 }
             }
-            // Absolute commands (`Play*`, `SeekMs`, `Pause`, `Resume`) supersede earlier unconsumed commands.
+            // `SeekMs` must NEVER discard a queued `Pause`/`PauseUpnp` or `Play*` transition
+            // (a slider drag arriving while a pause fade-out or track switch is pending would
+            // otherwise drop the pause/switch). Replace only earlier `SeekMs` commands.
+            ControlCommand::SeekMs(ms) => {
+                let has_pause_or_play = st.pending_commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        ControlCommand::Pause
+                            | ControlCommand::PauseUpnp
+                            | ControlCommand::PlayFile(_)
+                            | ControlCommand::PlaySequential(_)
+                            | ControlCommand::PlayRandom(_)
+                            | ControlCommand::PlayUpnp(_)
+                            | ControlCommand::PlayStreamCapture(_)
+                    )
+                });
+                if has_pause_or_play {
+                    trip_sink_stop = false;
+                } else {
+                    st.pending_commands
+                        .retain(|c| !matches!(c, ControlCommand::SeekMs(_)));
+                    st.pending_commands.push_back(ControlCommand::SeekMs(ms));
+                }
+            }
+            // Absolute commands (`Play*`, `Pause`, `Resume`) supersede earlier unconsumed commands.
             other => {
                 st.pending_commands.clear();
                 st.pending_commands.push_back(other);
@@ -384,6 +412,23 @@ impl SharedControl {
         st.state_seq = st.state_seq.wrapping_add(1);
         self.cv.notify_all();
         self.state_cv.notify_all();
+    }
+
+    /// Returns `true` if a `Pause*` or `Play*` transition is already queued for the engine.
+    pub fn has_pending_pause_or_play(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_commands.iter().any(|c| {
+            matches!(
+                c,
+                ControlCommand::Pause
+                    | ControlCommand::PauseUpnp
+                    | ControlCommand::PlayFile(_)
+                    | ControlCommand::PlaySequential(_)
+                    | ControlCommand::PlayRandom(_)
+                    | ControlCommand::PlayUpnp(_)
+                    | ControlCommand::PlayStreamCapture(_)
+            )
+        })
     }
 
     /// Take the next queued command in FIFO order without blocking.
@@ -491,10 +536,16 @@ impl SharedControl {
         };
         st.login_nonces.remove(idx);
         let session = generate_random_hex_32()?;
+        let mut evicted = false;
         while st.session_tokens.len() >= MAX_ACTIVE_SESSIONS {
             st.session_tokens.pop_front();
+            evicted = true;
         }
         st.session_tokens.push_back(session.clone());
+        if evicted {
+            st.state_seq = st.state_seq.wrapping_add(1);
+            self.state_cv.notify_all();
+        }
         Ok(Some(session))
     }
 
@@ -850,7 +901,7 @@ fn opt_rounded_secs(v: Option<f64>) -> JsonValue {
 
 /// Generate a cryptographically random 256-bit (64-lowercase-hex-char) secret token.
 /// Fails closed if the OS CSPRNG is unavailable.
-pub(crate) fn generate_random_hex_32() -> Result<String, String> {
+pub fn generate_random_hex_32() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     fill_random_bytes(&mut bytes)?;
     let mut hex = String::with_capacity(64);

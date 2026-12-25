@@ -72,6 +72,31 @@ impl PlaybackStats {
             self.wake_interval_histogram_ms[bin].saturating_add(1);
     }
 
+    /// Merge counters and wake-interval histograms from an earlier playback segment (for example
+    /// an event-mode segment that timed out before its first hardware wake and fell back to push
+    /// mode) so no frames, underruns, or wake intervals are ever silently dropped.
+    pub fn merge_from(&mut self, prior: &PlaybackStats) {
+        self.frames_played = self.frames_played.saturating_add(prior.frames_played);
+        self.notifications = self.notifications.saturating_add(prior.notifications);
+        self.underrun_halves = self.underrun_halves.saturating_add(prior.underrun_halves);
+        self.partial_underrun_halves = self
+            .partial_underrun_halves
+            .saturating_add(prior.partial_underrun_halves);
+        self.coalesced_wakes = self.coalesced_wakes.saturating_add(prior.coalesced_wakes);
+        self.spurious_wakes = self.spurious_wakes.saturating_add(prior.spurious_wakes);
+        self.rescue_writes = self.rescue_writes.saturating_add(prior.rescue_writes);
+        if prior.max_wake_interval_ns > self.max_wake_interval_ns {
+            self.max_wake_interval_ns = prior.max_wake_interval_ns;
+        }
+        for (dst, &src) in self
+            .wake_interval_histogram_ms
+            .iter_mut()
+            .zip(prior.wake_interval_histogram_ms.iter())
+        {
+            *dst = dst.saturating_add(src);
+        }
+    }
+
     /// Returns `true` if any audible/timing anomaly counter fired during this playback segment.
     pub fn has_timing_anomalies(&self) -> bool {
         self.underrun_halves > 0

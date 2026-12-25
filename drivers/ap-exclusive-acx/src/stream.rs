@@ -337,13 +337,19 @@ impl RenderStream {
     unsafe fn free_rt_packets(&self, packets: PACX_RTPACKET, packet_count: ULONG) {
         let (pkts_to_free, count_to_free, bases) = unsafe {
             let mut g = self.lock();
-            let p = if !packets.is_null() {
+            // Double-free guard: once `allocated_packets` has been cleared, any subsequent call
+            // (e.g. ACX calling EvtAcxStreamFreeRtPackets after cleanup/destroy, or destroy after
+            // EvtAcxStreamFreeRtPackets) must be a no-op rather than dereferencing freed pointers.
+            if g.allocated_packets.is_null() {
+                return;
+            }
+            let p = if !packets.is_null() && packets == g.allocated_packets {
                 packets
             } else {
                 g.allocated_packets
             };
-            let c = if !packets.is_null() {
-                packet_count
+            let c = if !packets.is_null() && packets == g.allocated_packets {
+                packet_count.min(g.allocated_packet_count)
             } else {
                 g.allocated_packet_count
             };
@@ -528,7 +534,14 @@ impl RenderStream {
     }
 
     unsafe fn on_timer_tick(&self) {
-        let (cur, data_ptr, packet_size, meta) = unsafe {
+        // OD5 fix: keep `self.lock()` held across `ring::push_packet_bytes` and zeroing
+        // `data_ptr` so a concurrent `free_rt_packets` (including at DISPATCH_LEVEL when
+        // `wdf_timer_stop(timer, 0)` cannot wait) can never free the RT packet buffer while
+        // this DPC is reading or zeroing `data_ptr`.
+        // Lock order is strictly `RenderStream.lock -> ring::G_STATE.lock` (`ring.rs` never
+        // acquires `RenderStream.lock`). Release `self.lock()` before ACX notification and
+        // timer re-arming.
+        let completed = unsafe {
             let mut g = self.lock();
             if g.state != StreamState::Run || g.packet_count == 0 || g.packet_size == 0 {
                 return;
@@ -536,37 +549,34 @@ impl RenderStream {
             let cur = self.current_packet.load(Ordering::Acquire);
             let idx = (cur as usize) % (g.packet_count as usize);
             let data_ptr = g.packet_data_ptrs[idx];
-            let pkt_size = g.packet_size as usize;
+            let packet_size = g.packet_size as usize;
             let meta = g.slot_meta[idx];
             g.slot_meta[idx].valid = false;
-            (cur, data_ptr, pkt_size, meta)
-        };
 
-        let is_silent = meta.valid && ((meta.flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
-        let is_eos = meta.valid && ((meta.flags & KSSTREAM_EOS_FLAG) != 0);
-        let raw_len = if is_eos && (meta.eos_len as usize) <= packet_size {
-            meta.eos_len as usize
-        } else {
-            packet_size
-        };
-        // Enforce strict frame alignment on EOS truncation (Review #8 A9).
-        let valid_len = align_down(raw_len, (self.block_align as usize).max(1));
+            let is_silent = meta.valid && ((meta.flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
+            let is_eos = meta.valid && ((meta.flags & KSSTREAM_EOS_FLAG) != 0);
+            let raw_len = if is_eos && (meta.eos_len as usize) <= packet_size {
+                meta.eos_len as usize
+            } else {
+                packet_size
+            };
+            // Enforce strict frame alignment on EOS truncation (Review #8 A9).
+            let valid_len = align_down(raw_len, (self.block_align as usize).max(1));
 
-        let adj_ppm = unsafe {
-            ring::push_packet_bytes(data_ptr, valid_len, is_silent, is_eos, packet_size)
-        };
-        self.clock_adj_ppm.store(adj_ppm, Ordering::Release);
+            let adj_ppm =
+                ring::push_packet_bytes(data_ptr, valid_len, is_silent, is_eos, packet_size);
+            self.clock_adj_ppm.store(adj_ppm, Ordering::Release);
 
-        if !data_ptr.is_null() {
-            unsafe {
+            if !data_ptr.is_null() {
                 ptr::write_bytes(data_ptr, 0, packet_size);
             }
-        }
 
-        let completed = cur as u64;
-        self.current_packet.store(cur.wrapping_add(1), Ordering::Release);
-        self.bytes_consumed
-            .fetch_add(packet_size as u64, Ordering::AcqRel);
+            self.current_packet
+                .store(cur.wrapping_add(1), Ordering::Release);
+            self.bytes_consumed
+                .fetch_add(packet_size as u64, Ordering::AcqRel);
+            cur as u64
+        };
 
         let qpc = unsafe { KeQueryPerformanceCounter(ptr::null_mut()).QuadPart as u64 };
         unsafe {
@@ -769,14 +779,15 @@ pub unsafe extern "C" fn evt_circuit_create_stream(
 }
 
 /// Runs BEFORE WDF deletes child objects (the WDFTIMER), safely stopping the timer without
-/// blocking at DISPATCH_LEVEL and freeing any leaked RT packet allocations (Review #8 A4).
+/// blocking at DISPATCH_LEVEL. RT packet allocations are NOT freed here — they are freed either
+/// by ACX's `evt_stream_free_rt_packets` or in `evt_stream_destroy` AFTER WDF child disposal has
+/// flushed any in-flight timer DPCs (OD5 / Review #8 A4).
 unsafe extern "C" fn evt_stream_cleanup(obj: WDFOBJECT) {
     let stream = obj as ACXSTREAM;
     let engine = unsafe { lookup_by_stream(stream) };
     if !engine.is_null() {
         unsafe {
             let _ = (*engine).release_hardware(true);
-            (*engine).free_rt_packets(ptr::null_mut(), 0);
         }
     }
 }

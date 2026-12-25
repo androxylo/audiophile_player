@@ -20,8 +20,8 @@ use audiophile_player_core::http1::{
 
 use crate::gena::{GenaEventHub, GenaService, SubscribeError, is_private_or_loopback};
 use crate::services::{
-    SoapResponse, handle_av_transport, handle_connection_manager, handle_rendering_control,
-    parse_soap_action_name, render_connection_manager_event_xml,
+    SoapResponse, handle_av_transport_with_self_ip, handle_connection_manager,
+    handle_rendering_control, parse_soap_action_name, render_connection_manager_event_xml,
 };
 use crate::ssdp::{SsdpService, detect_local_ipv4};
 use crate::state::UpnpRendererState;
@@ -122,7 +122,9 @@ impl UpnpRendererServer {
 
         let http_handle = thread::Builder::new()
             .name("ap-upnp-http".to_string())
-            .spawn(move || accept_loop(listener, port, state_bg, stop_bg, workers_bg))
+            .spawn(move || {
+                accept_loop(listener, port, advertised_ip, state_bg, stop_bg, workers_bg)
+            })
             .map_err(|e| format!("failed spawning UPnP HTTP server thread: {e}"))?;
 
         let ssdp = if cfg.enable_ssdp {
@@ -255,6 +257,7 @@ fn try_acquire_worker(pool: &Arc<Mutex<WorkerPoolState>>, peer: IpAddr) -> Optio
 fn accept_loop(
     listener: TcpListener,
     bound_port: u16,
+    advertised_ip: Ipv4Addr,
     state: Arc<UpnpRendererState>,
     stop: Arc<AtomicBool>,
     workers: Arc<Mutex<WorkerPoolState>>,
@@ -293,7 +296,7 @@ fn accept_loop(
                     .name("ap-upnp-worker".to_string())
                     .spawn(move || {
                         let _g = guard;
-                        handle_connection(&mut stream, bound_port, &state_w, &stop_w);
+                        handle_connection(&mut stream, bound_port, advertised_ip, &state_w, &stop_w);
                     });
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -388,6 +391,7 @@ fn reply_soap(stream: &mut TcpStream, resp: SoapResponse) {
 fn handle_connection(
     stream: &mut TcpStream,
     bound_port: u16,
+    advertised_ip: Ipv4Addr,
     state: &UpnpRendererState,
     stop: &AtomicBool,
 ) {
@@ -472,10 +476,34 @@ fn handle_connection(
 
     if req.method == "POST" && path.starts_with("/upnp/control/") {
         let body = req.body_lossy();
+        // SR15: when a SOAP request arrives from a remote LAN peer (not loopback and not our own
+        // interface IP), block streaming back to the renderer host's own LAN IP.
+        let blocked_self_ip = match (
+            stream.peer_addr().map(|a| a.ip()),
+            stream.local_addr().map(|a| a.ip()),
+        ) {
+            (Ok(peer_ip), Ok(local_ip))
+                if !peer_ip.is_loopback()
+                    && peer_ip != local_ip
+                    && peer_ip != IpAddr::V4(advertised_ip) =>
+            {
+                Some(if !local_ip.is_unspecified() && !local_ip.is_loopback() {
+                    local_ip
+                } else {
+                    IpAddr::V4(advertised_ip)
+                })
+            }
+            _ => None,
+        };
         let soap_resp = match parse_soap_action_name(req.header("soapaction")) {
             None => Some(SoapResponse::fault(401, "Missing SOAPACTION header")),
             Some(action) => match path {
-                "/upnp/control/AVTransport" => Some(handle_av_transport(&action, &body, state)),
+                "/upnp/control/AVTransport" => Some(handle_av_transport_with_self_ip(
+                    &action,
+                    &body,
+                    state,
+                    blocked_self_ip,
+                )),
                 "/upnp/control/ConnectionManager" => {
                     Some(handle_connection_manager(&action, state))
                 }
@@ -496,11 +524,13 @@ fn handle_connection(
                 return;
             }
             "UNSUBSCRIBE" => {
-                if req
-                    .header("sid")
-                    .is_some_and(|sid| state.gena().unsubscribe(sid))
-                {
-                    let _ = write_http_reply(stream, "200 OK", "text/plain", &[], b"", false);
+                let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
+                if let (Some(sid), Some(ip)) = (req.header("sid"), peer_ip) {
+                    if state.gena().unsubscribe(sid, service, ip) {
+                        let _ = write_http_reply(stream, "200 OK", "text/plain", &[], b"", false);
+                    } else {
+                        reply_412(stream);
+                    }
                 } else {
                     reply_412(stream);
                 }
@@ -526,10 +556,14 @@ fn handle_subscribe(
     req: &HttpRequest,
     state: &UpnpRendererState,
 ) {
+    let Ok(peer_ip) = stream.peer_addr().map(|a| a.ip()) else {
+        reply_412(stream);
+        return;
+    };
     let timeout_hdr = req.header("timeout");
     if let Some(sid) = req.header("sid") {
-        // Subscription renewal.
-        match state.gena().renew(sid, timeout_hdr) {
+        // Subscription renewal (bound to service + peer IP).
+        match state.gena().renew(sid, service, peer_ip, timeout_hdr) {
             Ok(secs) => {
                 let timeout_val = format!("Second-{secs}");
                 let _ = write_http_reply(
@@ -555,11 +589,6 @@ fn handle_subscribe(
         GenaService::AvTransport => state.render_avt_event_xml(),
         GenaService::ConnectionManager => render_connection_manager_event_xml(),
         GenaService::RenderingControl => state.render_rcs_event_xml(),
-    };
-
-    let Ok(peer_ip) = stream.peer_addr().map(|a| a.ip()) else {
-        reply_412(stream);
-        return;
     };
 
     match state

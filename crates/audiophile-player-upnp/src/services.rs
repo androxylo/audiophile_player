@@ -6,7 +6,11 @@
 //! - `ConnectionManager:1` (lossless-only sink MIME types — zero lossy transcoding)
 //! - `RenderingControl:1` (fixed volume 100 / unmuted — zero digital volume control)
 
-use audiophile_player_source::http_stream::ParsedHttpUrl;
+use std::net::IpAddr;
+
+use audiophile_player_source::http_stream::{
+    ParsedHttpUrl, StreamTargetPolicy, validate_stream_host_lexical_with_policy,
+};
 
 use crate::state::UpnpRendererState;
 use crate::xml::{extract_xml_element_text, format_upnp_duration, xml_escape};
@@ -132,6 +136,21 @@ pub fn handle_av_transport(
     body_xml: &str,
     state: &UpnpRendererState,
 ) -> SoapResponse {
+    handle_av_transport_with_self_ip(action, body_xml, state, None)
+}
+
+/// Dispatch an `AVTransport:1` SOAP action, optionally blocking `blocked_self_ip` (the renderer
+/// host's own LAN IP) when the SOAP request came from a remote LAN peer (SR15).
+pub fn handle_av_transport_with_self_ip(
+    action: &str,
+    body_xml: &str,
+    state: &UpnpRendererState,
+    blocked_self_ip: Option<IpAddr>,
+) -> SoapResponse {
+    let policy = match blocked_self_ip {
+        Some(self_ip) => StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip),
+        None => StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+    };
     match action {
         "SetAVTransportURI" => {
             let uri = extract_xml_element_text(body_xml, "CurrentURI").unwrap_or_default();
@@ -146,16 +165,14 @@ pub fn handle_av_transport(
                         );
                     }
                 };
-                if audiophile_player_source::http_stream::validate_stream_host_lexical(&parsed.host)
-                    .is_err()
-                {
+                if validate_stream_host_lexical_with_policy(&parsed.host, policy).is_err() {
                     return SoapResponse::fault(
                         714,
                         "Illegal MIME-type or disallowed stream destination",
                     );
                 }
             }
-            state.set_av_transport_uri(uri, meta);
+            state.set_av_transport_uri_with_self_ip(uri, meta, blocked_self_ip);
             SoapResponse::ok(AVTRANSPORT_SERVICE_TYPE, "SetAVTransportURI", "")
         }
         "SetNextAVTransportURI" => {
@@ -171,16 +188,14 @@ pub fn handle_av_transport(
                         );
                     }
                 };
-                if audiophile_player_source::http_stream::validate_stream_host_lexical(&parsed.host)
-                    .is_err()
-                {
+                if validate_stream_host_lexical_with_policy(&parsed.host, policy).is_err() {
                     return SoapResponse::fault(
                         714,
                         "Illegal MIME-type or disallowed stream destination",
                     );
                 }
             }
-            state.set_next_av_transport_uri(uri, meta);
+            state.set_next_av_transport_uri_with_self_ip(uri, meta, blocked_self_ip);
             SoapResponse::ok(AVTRANSPORT_SERVICE_TYPE, "SetNextAVTransportURI", "")
         }
         "Play" => match state.play() {

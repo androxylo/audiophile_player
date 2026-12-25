@@ -381,21 +381,49 @@ impl WasapiLoopController {
     }
 }
 
+/// Shared Win32 operation names emitted by the WASAPI Exclusive event-mode path and matched by
+/// [`should_fallback_wasapi_event_to_push`].
+pub const OP_WASAPI_INITIALIZE: &str = "IAudioClient::Initialize";
+pub const OP_WASAPI_INITIALIZE_ALIGNED: &str = "IAudioClient::Initialize(aligned)";
+pub const OP_WASAPI_SET_EVENT_HANDLE: &str = "IAudioClient::SetEventHandle";
+pub const OP_WASAPI_WAIT_EVENT: &str = "WaitForSingleObject(WASAPI)";
+pub const OP_WASAPI_CREATE_EVENT: &str = "CreateEventW(WASAPI)";
+
 /// Pure, unit-testable classifier deciding whether a WASAPI Exclusive Event-Driven error should
 /// automatically fall back once to WASAPI Exclusive Push mode (`Review #10 OD4`).
 ///
-/// Never falls back on `DeviceBusy`, `UnsupportedFormat`, or `DeviceNotFound`.
+/// Matches by operation prefix for `IAudioClient::Initialize*` and `CreateEventW*` so aligned
+/// re-initialization (`IAudioClient::Initialize(aligned)`) and `CreateEventW(WASAPI)` are never
+/// missed. Never falls back on `DeviceBusy`, `UnsupportedFormat`, or `DeviceNotFound`.
 pub fn should_fallback_wasapi_event_to_push(err: &OutputError) -> bool {
     match err {
-        OutputError::Win32 { operation, .. } => matches!(
-            *operation,
-            "IAudioClient::Initialize"
-                | "IAudioClient::SetEventHandle"
-                | "WaitForSingleObject(WASAPI)"
-                | "CreateEventW"
-        ),
+        OutputError::Win32 { operation, .. } => {
+            operation.starts_with("IAudioClient::Initialize")
+                || operation.starts_with("CreateEventW")
+                || matches!(*operation, OP_WASAPI_SET_EVENT_HANDLE | OP_WASAPI_WAIT_EVENT)
+        }
         _ => false,
     }
+}
+
+/// Pure classifier gating event-to-push fallback so it triggers ONLY before the first successful
+/// hardware event (`event_notifications == 0`, i.e., init errors or startup event timeout).
+///
+/// A mid-stream timeout after audio has already been playing (`event_notifications > 0`) is a
+/// real hardware stall / dropout (>= 1.5 s) and must NOT silently fall back to push mode and hide
+/// the glitch.
+pub fn should_fallback_wasapi_event_failure(
+    err: &OutputError,
+    event_notifications: usize,
+) -> bool {
+    event_notifications == 0 && should_fallback_wasapi_event_to_push(err)
+}
+
+#[cfg(windows)]
+struct WasapiEventPumpFailure {
+    err: OutputError,
+    notifications: usize,
+    partial_stats: Option<PlaybackStats>,
 }
 
 /// Pure, unit-testable format-negotiation quirk selector (`WDMKS_TIMING_TESTS_REVIEW.md` §5.3 & §5.5).
@@ -590,23 +618,31 @@ impl WasapiExclusiveSink {
             return self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump);
         }
 
-        // Review #10 OD4: if Event-Driven WASAPI Exclusive fails on event-init or hardware event
-        // timeout (excluding busy/unsupported/unplugged), automatically fall back once to WASAPI
-        // Exclusive Push mode (still zero-mixer Exclusive Mode) and log the switch.
+        // Review #10 OD4: if Event-Driven WASAPI Exclusive fails on event-init or startup event
+        // timeout before any hardware event has fired (excluding busy/unsupported/unplugged),
+        // automatically fall back once to WASAPI Exclusive Push mode (still zero-mixer Exclusive
+        // Mode), carry over any partial stats / timeout underrun, and log the switch.
+        // Mid-stream timeouts (`notifications > 0`) return the error loudly rather than hiding a
+        // 1.5 s+ hardware stall.
         match self.run_wasapi_event_pump(sample_rate_hz, wire_format, pump) {
             Ok(stats) => Ok(stats),
-            Err(err)
-                if should_fallback_wasapi_event_to_push(&err)
+            Err(fail)
+                if should_fallback_wasapi_event_failure(&fail.err, fail.notifications)
                     && !self.stop_flag.load(Ordering::SeqCst) =>
             {
                 eprintln!(
-                    "  [wasapi] Event-driven mode failed on '{}' ({err}); falling back to WASAPI Exclusive Push mode",
-                    self.device.friendly_name
+                    "  [wasapi] Event-driven mode failed at startup on '{}' ({}); falling back to WASAPI Exclusive Push mode",
+                    self.device.friendly_name, fail.err
                 );
                 self.delivery_mode = WasapiDeliveryMode::Push;
-                self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump)
+                let mut push_stats =
+                    self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump)?;
+                if let Some(prior) = fail.partial_stats {
+                    push_stats.merge_from(&prior);
+                }
+                Ok(push_stats)
             }
-            Err(err) => Err(err),
+            Err(fail) => Err(fail.err),
         }
     }
 
@@ -616,28 +652,38 @@ impl WasapiExclusiveSink {
         sample_rate_hz: u32,
         wire_format: DacWireFormat,
         pump: &mut dyn WaveRtPumpSource,
-    ) -> Result<PlaybackStats, OutputError> {
+    ) -> Result<PlaybackStats, WasapiEventPumpFailure> {
+        let wrap_init = |err: OutputError| WasapiEventPumpFailure {
+            err,
+            notifications: 0,
+            partial_stats: None,
+        };
         let mmcss = MmcssGuard::enter_pro_audio(self.optimization);
-        let _com = win::ComGuard::init_mta()?;
+        let _com = win::ComGuard::init_mta().map_err(wrap_init)?;
 
-        let mm_device =
-            win::open_endpoint_by_id(&self.device.endpoint_id, &self.device.friendly_name)?;
+        // Declare `event` before `audio_client` so `audio_client` is always released before the
+        // event handle closes on drop.
+        let event = win::OwnedEvent::create_auto_reset().map_err(wrap_init)?;
+        let mm_device = win::open_endpoint_by_id(&self.device.endpoint_id, &self.device.friendly_name)
+            .map_err(wrap_init)?;
         let (audio_client, buffer_frames) = win::initialize_exclusive_event_client(
             &mm_device,
             &self.device.friendly_name,
             sample_rate_hz,
             wire_format,
-        )?;
+        )
+        .map_err(wrap_init)?;
 
-        let event = win::OwnedEvent::create_auto_reset()?;
-        win::audio_client_set_event_handle(&audio_client, event.raw(), &self.device.friendly_name)?;
+        win::audio_client_set_event_handle(&audio_client, event.raw(), &self.device.friendly_name)
+            .map_err(wrap_init)?;
         let render_client =
-            win::audio_client_get_render_client(&audio_client, &self.device.friendly_name)?;
+            win::audio_client_get_render_client(&audio_client, &self.device.friendly_name)
+                .map_err(wrap_init)?;
 
         let bpf = wire_format.bytes_per_frame();
         let period_frames = buffer_frames as usize;
         let period_bytes = period_frames * bpf;
-        let mut controller = WasapiLoopController::new(period_frames, bpf)?;
+        let mut controller = WasapiLoopController::new(period_frames, bpf).map_err(wrap_init)?;
 
         // Pre-fill initial exclusive buffer BEFORE `Start()` (required by MSDN).
         {
@@ -645,7 +691,8 @@ impl WasapiExclusiveSink {
                 &render_client,
                 buffer_frames,
                 &self.device.friendly_name,
-            )?;
+            )
+            .map_err(wrap_init)?;
             let slice = unsafe { core::slice::from_raw_parts_mut(ptr, period_bytes) };
             let prefill_res = controller.prefill(slice, pump);
             let is_silent = matches!(prefill_res, Ok(true)) || prefill_res.is_err();
@@ -659,11 +706,14 @@ impl WasapiExclusiveSink {
                 buffer_frames,
                 flags,
                 &self.device.friendly_name,
-            )?;
-            prefill_res?;
+            )
+            .map_err(wrap_init)?;
+            prefill_res.map_err(wrap_init)?;
         }
 
-        let start_guard = win::WasapiStartGuard::start(&audio_client, &self.device.friendly_name)?;
+        let start_guard =
+            win::WasapiStartGuard::start(&audio_client, &self.device.friendly_name)
+                .map_err(wrap_init)?;
         let mut last_wake = Instant::now();
         let mut notifications: usize = 0;
         let mut pump_error: Option<OutputError> = None;
@@ -679,12 +729,34 @@ impl WasapiExclusiveSink {
         loop {
             let wait_res = unsafe { WaitForSingleObject(event.raw(), 1500) };
             if wait_res != WAIT_OBJECT_0 {
+                let stalled_ns = last_wake.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 drop(start_guard);
-                return Err(OutputError::Win32 {
-                    operation: "WaitForSingleObject(WASAPI)",
-                    code: wait_res,
-                    detail: "timed out waiting for WASAPI Exclusive hardware notification event"
-                        .to_string(),
+                stats.record_wake_interval_ns(stalled_ns);
+                stats.frames_played = controller.frames_played();
+                stats.notifications = notifications;
+                // Count the 1.5 s hardware event timeout itself as an underrun event.
+                stats.underrun_halves = controller
+                    .underrun_periods()
+                    .max(pump.underrun_events())
+                    .saturating_add(1);
+                stats.partial_underrun_halves = controller.partial_underrun_periods();
+                let detail = if notifications == 0 {
+                    "timed out waiting for initial WASAPI Exclusive hardware notification event"
+                        .to_string()
+                } else {
+                    format!(
+                        "mid-stream WASAPI Exclusive hardware notification stall (>1500 ms) after {notifications} notifications ({} frames played)",
+                        stats.frames_played
+                    )
+                };
+                return Err(WasapiEventPumpFailure {
+                    err: OutputError::Win32 {
+                        operation: OP_WASAPI_WAIT_EVENT,
+                        code: wait_res,
+                        detail,
+                    },
+                    notifications,
+                    partial_stats: Some(stats),
                 });
             }
             let now = Instant::now();
@@ -742,7 +814,11 @@ impl WasapiExclusiveSink {
 
         drop(start_guard);
         if let Some(err) = pump_error {
-            return Err(err);
+            return Err(WasapiEventPumpFailure {
+                err,
+                notifications,
+                partial_stats: Some(stats),
+            });
         }
 
         stats.frames_played = controller.frames_played();
@@ -881,14 +957,20 @@ impl WasapiExclusiveSink {
             let (written, flags) = if stop_requested {
                 fading_stop = true;
                 let w = pump.fill_fade_out_slice(slice);
-                (
-                    w,
-                    if w == 0 {
-                        AUDCLNT_BUFFERFLAGS_SILENT as u32
-                    } else {
-                        0
-                    },
-                )
+                if let Some(e) = pump.take_error() {
+                    slice.fill(0);
+                    pump_error = Some(e);
+                    (0, AUDCLNT_BUFFERFLAGS_SILENT as u32)
+                } else {
+                    (
+                        w,
+                        if w == 0 {
+                            AUDCLNT_BUFFERFLAGS_SILENT as u32
+                        } else {
+                            0
+                        },
+                    )
+                }
             } else {
                 let w = pump.fill_slice(slice);
                 if let Some(e) = pump.take_error() {
@@ -1364,7 +1446,7 @@ mod win {
             let h = unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) };
             if h.is_null() {
                 return Err(OutputError::Win32 {
-                    operation: "CreateEventW(WASAPI)",
+                    operation: super::OP_WASAPI_CREATE_EVENT,
                     code: 0,
                     detail: "failed to create WASAPI notification event".to_string(),
                 });
@@ -1896,7 +1978,7 @@ mod win {
             if hr2 < 0 {
                 return Err(classify_wasapi_hr(
                     hr2,
-                    "IAudioClient::Initialize(aligned)",
+                    super::OP_WASAPI_INITIALIZE_ALIGNED,
                     device_name,
                     Some(sample_rate_hz),
                     Some(wire_format),
@@ -1909,7 +1991,7 @@ mod win {
         if hr < 0 {
             return Err(classify_wasapi_hr(
                 hr,
-                "IAudioClient::Initialize",
+                super::OP_WASAPI_INITIALIZE,
                 device_name,
                 Some(sample_rate_hz),
                 Some(wire_format),

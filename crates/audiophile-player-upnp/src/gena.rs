@@ -16,11 +16,12 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use audiophile_player_control::state::generate_random_hex_32;
 use audiophile_player_source::http_stream::ParsedHttpUrl;
 
 const MAX_SUBSCRIPTIONS: usize = 16;
@@ -83,7 +84,6 @@ fn sid_worker_index(sid: &str, worker_count: usize) -> usize {
 /// FIFO (Review #6 Finding #10) while isolating slow peers from unrelated subscriptions.
 pub struct GenaEventHub {
     subs: Arc<Mutex<HashMap<String, Subscription>>>,
-    next_id: AtomicU64,
     txs: Mutex<Vec<mpsc::SyncSender<NotifyJob>>>,
     stop: Arc<AtomicBool>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -111,7 +111,6 @@ impl GenaEventHub {
 
         Arc::new(Self {
             subs,
-            next_id: AtomicU64::new(1),
             txs: Mutex::new(txs),
             stop,
             workers: Mutex::new(workers),
@@ -122,7 +121,6 @@ impl GenaEventHub {
     pub fn new_for_test() -> Arc<Self> {
         Arc::new(Self {
             subs: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
             txs: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             workers: Mutex::new(Vec::new()),
@@ -173,10 +171,8 @@ impl GenaEventHub {
         let peer_ip = tcp_peer_ip;
         let timeout_secs = parse_timeout_secs(timeout_header);
 
-        let sid = format!(
-            "uuid:ap-gena-{:016x}",
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        );
+        let rand_hex = generate_random_hex_32().map_err(SubscribeError::InvalidRequest)?;
+        let sid = format!("uuid:ap-gena-{}", &rand_hex[..32]);
         let sub = Subscription {
             sid: sid.clone(),
             service,
@@ -240,22 +236,40 @@ impl GenaEventHub {
         let _ = self.enqueue(job);
     }
 
-    /// Renew an existing subscription by `SID`.
-    pub fn renew(&self, sid: &str, timeout_header: Option<&str>) -> Result<u64, String> {
+    /// Renew an existing subscription by `SID`, requiring both `service` and `tcp_peer_ip`
+    /// to match the original subscriber.
+    pub fn renew(
+        &self,
+        sid: &str,
+        service: GenaService,
+        tcp_peer_ip: IpAddr,
+        timeout_header: Option<&str>,
+    ) -> Result<u64, String> {
         let timeout_secs = parse_timeout_secs(timeout_header);
         let mut map = self.subs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sub) = map.get_mut(sid.trim()) else {
             return Err("unknown subscription SID".to_string());
         };
+        if sub.service != service || sub.peer_ip != tcp_peer_ip {
+            return Err("subscription SID does not match service or peer".to_string());
+        }
         sub.expires_at = Instant::now() + Duration::from_secs(timeout_secs);
-        sub.consecutive_failures = 0;
         Ok(timeout_secs)
     }
 
-    /// Remove a subscription by `SID`.
-    pub fn unsubscribe(&self, sid: &str) -> bool {
+    /// Remove a subscription by `SID`, requiring both `service` and `tcp_peer_ip`
+    /// to match the original subscriber.
+    pub fn unsubscribe(&self, sid: &str, service: GenaService, tcp_peer_ip: IpAddr) -> bool {
         let mut map = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(sid.trim()).is_some()
+        let key = sid.trim();
+        let matches = map
+            .get(key)
+            .is_some_and(|sub| sub.service == service && sub.peer_ip == tcp_peer_ip);
+        if matches {
+            map.remove(key).is_some()
+        } else {
+            false
+        }
     }
 
     /// Active subscriber count (diagnostic / test helper).

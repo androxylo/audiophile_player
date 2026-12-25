@@ -3876,10 +3876,21 @@ fn stream_upnp_request(
         bits_per_sample: req.bits_per_sample,
     };
 
-    let mut cur_source = match HttpAudioSource::open_at_offset(
+    let stream_policy = match req.blocked_self_ip {
+        Some(self_ip) => {
+            audiophile_player_source::http_stream::StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(
+                self_ip,
+            )
+        }
+        None => {
+            audiophile_player_source::http_stream::StreamTargetPolicy::BlockLoopbackAndLinkLocal
+        }
+    };
+    let mut cur_source = match HttpAudioSource::open_at_offset_with_policy(
         &req.uri,
         &hints,
         req.seek_offset_s,
+        stream_policy,
         Arc::clone(cancel),
     ) {
         Ok(s) => s,

@@ -1013,3 +1013,135 @@ fn serves_embedded_png_device_icons_matching_description_icon_list() {
 
     srv.shutdown();
 }
+
+#[test]
+fn gena_sids_are_random_and_renew_unsubscribe_bound_to_peer_and_service() {
+    use audiophile_player_upnp::gena::{GenaEventHub, GenaService};
+    use std::net::IpAddr;
+
+    let hub = GenaEventHub::new_for_test();
+    let peer_a: IpAddr = "192.168.1.10".parse().unwrap();
+    let peer_b: IpAddr = "192.168.1.11".parse().unwrap();
+
+    let (sid1, _, _) = hub
+        .subscribe(
+            GenaService::AvTransport,
+            peer_a,
+            "<http://192.168.1.10:8000/cb>",
+            Some("Second-300"),
+            "<e/>".to_string(),
+        )
+        .unwrap();
+    let (sid2, _, _) = hub
+        .subscribe(
+            GenaService::AvTransport,
+            peer_a,
+            "<http://192.168.1.10:8000/cb>",
+            Some("Second-300"),
+            "<e/>".to_string(),
+        )
+        .unwrap();
+    assert!(sid1.starts_with("uuid:ap-gena-"));
+    assert_eq!(sid1.len(), "uuid:ap-gena-".len() + 32);
+    assert_ne!(sid1, sid2);
+    assert_ne!(
+        sid1, "uuid:ap-gena-0000000000000001",
+        "SID must be CSPRNG-generated, not sequential"
+    );
+
+    // Different peer IP cannot renew or unsubscribe peer_a's SID.
+    assert!(
+        hub.renew(&sid1, GenaService::AvTransport, peer_b, Some("Second-300"))
+            .is_err()
+    );
+    assert!(!hub.unsubscribe(&sid1, GenaService::AvTransport, peer_b));
+
+    // Wrong service path cannot renew or unsubscribe either.
+    assert!(
+        hub.renew(
+            &sid1,
+            GenaService::RenderingControl,
+            peer_a,
+            Some("Second-300")
+        )
+        .is_err()
+    );
+    assert!(!hub.unsubscribe(&sid1, GenaService::RenderingControl, peer_a));
+
+    // Original subscriber on matching service succeeds.
+    assert!(
+        hub.renew(&sid1, GenaService::AvTransport, peer_a, Some("Second-600"))
+            .is_ok()
+    );
+    assert!(hub.unsubscribe(&sid1, GenaService::AvTransport, peer_a));
+    assert_eq!(hub.active_subscription_count(), 1);
+}
+
+#[test]
+fn sr11_parse_upnp_duration_rejects_scientific_notation_and_huge_seek_targets() {
+    use audiophile_player_upnp::xml::parse_upnp_duration;
+
+    assert_eq!(parse_upnp_duration("00:03:45"), Some(225.0));
+    assert_eq!(parse_upnp_duration("01:02:03.5"), Some(3723.5));
+    assert_eq!(parse_upnp_duration("04:30"), Some(270.0));
+    assert_eq!(parse_upnp_duration("99:59:59"), Some(359_999.0));
+
+    for bad in [
+        "1e300:00:00",
+        "00:00:1e10",
+        "inf:00:00",
+        "NaN:00:00",
+        "100:00:00",
+        "-01:00:00",
+        "+01:00:00",
+        "00:00:+5",
+    ] {
+        assert_eq!(
+            parse_upnp_duration(bad),
+            None,
+            "SR11: parse_upnp_duration must reject '{bad}'"
+        );
+    }
+}
+
+#[test]
+fn sr15_remote_peer_self_lan_ip_rejected_at_soap_avtransport() {
+    use audiophile_player_upnp::gena::GenaEventHub;
+    use audiophile_player_upnp::services::handle_av_transport_with_self_ip;
+    use audiophile_player_upnp::state::UpnpRendererState;
+    use std::net::IpAddr;
+
+    let shared = SharedControl::new(std::env::temp_dir(), "Self-IP SSRF DAC");
+    let state = UpnpRendererState::new(
+        shared,
+        GenaEventHub::new_for_test(),
+        "uuid:test-self-ip".to_string(),
+        "Test".to_string(),
+    );
+    let host_lan_ip: IpAddr = "192.168.1.50".parse().unwrap();
+
+    // Remote peer attempting to point renderer at its own LAN IP must get UPnP fault 714.
+    let blocked = handle_av_transport_with_self_ip(
+        "SetAVTransportURI",
+        "<InstanceID>0</InstanceID><CurrentURI>http://192.168.1.50:9000/admin</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+        &state,
+        Some(host_lan_ip),
+    );
+    assert_eq!(blocked.status, "500 Internal Server Error");
+    assert_eq!(
+        extract_xml_element_text(&blocked.xml, "errorCode").as_deref(),
+        Some("714")
+    );
+
+    // Another LAN media server IP is allowed and carries blocked_self_ip onto the play request.
+    let allowed = handle_av_transport_with_self_ip(
+        "SetAVTransportURI",
+        "<InstanceID>0</InstanceID><CurrentURI>http://192.168.1.77:8000/track.flac</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+        &state,
+        Some(host_lan_ip),
+    );
+    assert_eq!(allowed.status, "200 OK");
+    let cur = state.snapshot().current.unwrap();
+    assert_eq!(cur.blocked_self_ip, Some(host_lan_ip));
+    assert_eq!(cur.to_play_request().blocked_self_ip, Some(host_lan_ip));
+}

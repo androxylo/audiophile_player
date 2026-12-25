@@ -16,7 +16,7 @@ use audiophile_player_core::config::ConvolutionConfig;
 use audiophile_player_core::format::DacWireFormat;
 use audiophile_player_dsp::selector::{FilterArchetype, NoiseShaperProfile};
 use audiophile_player_source::library::discover_flac_files;
-use audiophile_player_verify::analog::{analyze_analog_loopback, read_wav_f64};
+use audiophile_player_verify::analog::{read_wav_f64, try_analyze_analog_loopback};
 use audiophile_player_verify::pick::{
     pick_from_library, resolve_seed, track_from_env_or_library_or_fixture,
 };
@@ -181,16 +181,20 @@ fn run() -> Result<bool, String> {
     base_cfg.full_track = full;
     let base_seed = resolve_seed(seed_arg);
 
-    // Optional L12 manual analog loopback report mode (`--analog <capture.wav>`):
-    // compares the ADC capture against the reference FLAC (or `--file`) without pass/fail.
+    // Optional L12 manual analog loopback report mode (`--analog <capture.wav> --file <ref.flac>`):
+    // compares the ADC capture against the explicit same-rate reference FLAC without pass/fail.
     if let Some(cap_path) = analog_capture {
+        let ref_path = file.ok_or_else(|| {
+            "--analog requires --file <reference.flac> so the capture is compared against the exact reference track".to_string()
+        })?;
         let cap = read_wav_f64(&cap_path)?;
-        let ref_path = match file {
-            Some(f) => f,
-            None => track_from_env_or_library_or_fixture(Some(base_seed))?.path,
-        };
         let ref_decoded = audiophile_player_source::flac::decode_flac_full_memory(&ref_path)?;
-        let rep = analyze_analog_loopback(&ref_decoded.audio.left, &cap.left, cap.sample_rate_hz);
+        let rep = try_analyze_analog_loopback(
+            &ref_decoded.audio.left,
+            ref_decoded.spec.sample_rate_hz,
+            &cap.left,
+            cap.sample_rate_hz,
+        )?;
         print!("{}", rep.to_yaml());
         return Ok(true);
     }

@@ -160,16 +160,37 @@ fn wasapi_loop_controller_drains_cleanly_at_eof_and_fades_on_stop() {
 
 #[test]
 fn od4_wasapi_event_to_push_fallback_classifier_only_triggers_on_event_errors() {
-    assert!(should_fallback_wasapi_event_to_push(&OutputError::Win32 {
-        operation: "WaitForSingleObject(WASAPI)",
-        code: 258,
-        detail: "timeout".to_string(),
-    }));
-    assert!(should_fallback_wasapi_event_to_push(&OutputError::Win32 {
-        operation: "IAudioClient::SetEventHandle",
-        code: 0x8007_0057,
-        detail: "failed".to_string(),
-    }));
+    use audiophile_player_output_win::wasapi_exclusive::{
+        OP_WASAPI_CREATE_EVENT, OP_WASAPI_INITIALIZE, OP_WASAPI_INITIALIZE_ALIGNED,
+        OP_WASAPI_SET_EVENT_HANDLE, OP_WASAPI_WAIT_EVENT, should_fallback_wasapi_event_failure,
+    };
+
+    for op in [
+        OP_WASAPI_INITIALIZE,
+        OP_WASAPI_INITIALIZE_ALIGNED,
+        OP_WASAPI_SET_EVENT_HANDLE,
+        OP_WASAPI_WAIT_EVENT,
+        OP_WASAPI_CREATE_EVENT,
+    ] {
+        let err = OutputError::Win32 {
+            operation: op,
+            code: 0x8007_0057,
+            detail: "event-mode failure".to_string(),
+        };
+        assert!(
+            should_fallback_wasapi_event_to_push(&err),
+            "expected fallback on real emitted operation '{op}'"
+        );
+        assert!(
+            should_fallback_wasapi_event_failure(&err, 0),
+            "startup failure (0 notifications) on '{op}' must allow fallback"
+        );
+        assert!(
+            !should_fallback_wasapi_event_failure(&err, 1),
+            "mid-stream failure (>0 notifications) on '{op}' must NOT silently fall back"
+        );
+    }
+
     assert!(!should_fallback_wasapi_event_to_push(
         &OutputError::DeviceBusy {
             device: "DAC".to_string(),
@@ -188,6 +209,100 @@ fn od4_wasapi_event_to_push_fallback_classifier_only_triggers_on_event_errors() 
     assert!(!should_fallback_wasapi_event_to_push(
         &OutputError::DeviceNotFound("unplugged".to_string())
     ));
+}
+
+#[test]
+fn playback_stats_merge_from_preserves_prior_event_mode_counters_and_histogram() {
+    use audiophile_player_output_win::sink::PlaybackStats;
+
+    let mut prior = PlaybackStats {
+        frames_played: 1024,
+        notifications: 1,
+        underrun_halves: 1,
+        partial_underrun_halves: 2,
+        coalesced_wakes: 3,
+        spurious_wakes: 4,
+        rescue_writes: 5,
+        ..PlaybackStats::default()
+    };
+    prior.record_wake_interval_ns(1_500_000_000); // 1500 ms stall -> bin 127
+
+    let mut push = PlaybackStats {
+        frames_played: 4096,
+        notifications: 20,
+        underrun_halves: 0,
+        ..PlaybackStats::default()
+    };
+    push.record_wake_interval_ns(5_000_000); // 5 ms -> bin 5
+
+    push.merge_from(&prior);
+    assert_eq!(push.frames_played, 5120);
+    assert_eq!(push.notifications, 21);
+    assert_eq!(push.underrun_halves, 1);
+    assert_eq!(push.partial_underrun_halves, 2);
+    assert_eq!(push.coalesced_wakes, 3);
+    assert_eq!(push.spurious_wakes, 4);
+    assert_eq!(push.rescue_writes, 5);
+    assert_eq!(push.max_wake_interval_ns, 1_500_000_000);
+    assert_eq!(push.wake_interval_histogram_ms[5], 1);
+    assert_eq!(push.wake_interval_histogram_ms[127], 1);
+}
+
+#[test]
+fn wdm_ks_stop_fade_propagates_pump_error_instead_of_swallowing() {
+    use audiophile_player_output_win::wdm_ks::{
+        WaveRtLoopController, WaveRtPumpSource, WaveRtRingLayout,
+    };
+
+    struct ErroringFadePump {
+        pending_err: Option<OutputError>,
+        written_frames: usize,
+    }
+    impl WaveRtPumpSource for ErroringFadePump {
+        fn wire_format(&self) -> DacWireFormat {
+            DacWireFormat::Int32
+        }
+        fn frames_written(&self) -> usize {
+            self.written_frames
+        }
+        fn fill_slice(&mut self, dst: &mut [u8]) -> usize {
+            dst.fill(0);
+            let f = dst.len() / 8;
+            self.written_frames += f;
+            f
+        }
+        fn fill_fade_out_slice(&mut self, dst: &mut [u8]) -> usize {
+            dst.fill(0x55);
+            self.pending_err = Some(OutputError::Win32 {
+                operation: "StreamingWaveRtPump",
+                code: 0,
+                detail: "rate mismatch during stop fade".to_string(),
+            });
+            dst.len() / 8
+        }
+        fn is_eof(&self) -> bool {
+            false
+        }
+        fn take_error(&mut self) -> Option<OutputError> {
+            self.pending_err.take()
+        }
+    }
+
+    let layout = WaveRtRingLayout::new(16 * 8, 8).unwrap();
+    let mut ctrl = WaveRtLoopController::new(layout);
+    let mut cyclic = vec![0u8; 16 * 8];
+    let mut pump = ErroringFadePump {
+        pending_err: None,
+        written_frames: 0,
+    };
+    ctrl.prefill(&mut cyclic, &mut pump).unwrap();
+
+    // Advance one half-buffer DMA period and request stop -> fade raises pump error, must return Err!
+    let res = ctrl.on_notification(&mut cyclic, &mut pump, true, Some(8 * 8));
+    assert!(
+        res.is_err(),
+        "WDM-KS stop fade must propagate pump.take_error() instead of returning Ok"
+    );
 }
 
 #[test]

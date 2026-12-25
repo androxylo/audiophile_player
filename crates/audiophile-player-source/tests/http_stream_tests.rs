@@ -915,3 +915,131 @@ fn blocks_loopback_link_local_and_redirect_ssrf_by_default() {
     );
     redir_srv.join().unwrap();
 }
+
+#[test]
+fn sr6_chunked_206_resume_decodes_chunks_cleanly_and_rejects_malformed_chunk_framing() {
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let total_len = payload.len();
+    let split = 1024usize;
+    let first_half = payload[..split].to_vec();
+    let second_half = payload[split..].to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        // Request 1: Content-Length full stream, drops connection after `split` bytes.
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut req1 = [0u8; 1024];
+        let _ = s1.read(&mut req1);
+        let hdr1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            total_len
+        );
+        s1.write_all(hdr1.as_bytes()).unwrap();
+        s1.write_all(&first_half).unwrap();
+        drop(s1);
+
+        // Request 2: 206 Partial Content using Transfer-Encoding: chunked (SR6).
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut req2 = [0u8; 1024];
+        let n = s2.read(&mut req2).unwrap();
+        let req2_str = String::from_utf8_lossy(&req2[..n]);
+        assert!(
+            req2_str.contains(&format!("Range: bytes={split}-")),
+            "expected Range resume header, got: {req2_str}"
+        );
+        let hdr2 = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {}-{}/{}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            split,
+            total_len - 1,
+            total_len
+        );
+        s2.write_all(hdr2.as_bytes()).unwrap();
+        for chunk in second_half.chunks(500) {
+            let line = format!("{:x}\r\n", chunk.len());
+            s2.write_all(line.as_bytes()).unwrap();
+            s2.write_all(chunk).unwrap();
+            s2.write_all(b"\r\n").unwrap();
+        }
+        s2.write_all(b"0\r\n\r\n").unwrap();
+        drop(s2);
+    });
+
+    let mut reader = HttpBodyReader::connect_with_policy(
+        &format!("http://{addr}/track.bin"),
+        None,
+        StreamTargetPolicy::AllowLoopback,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).unwrap();
+    srv.join().unwrap();
+    assert_eq!(
+        got, payload,
+        "SR6: chunked 206 resume must decode chunk headers cleanly without splicing them into body"
+    );
+
+    // Also verify leading `+` chunk size and garbage trailing CRLF bytes are rejected.
+    for bad_chunk_body in [b"+4\r\nabcd\r\n0\r\n\r\n".as_slice(), b"4\r\nabcdEXTRA\r\n0\r\n\r\n".as_slice()] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let body_bytes = bad_chunk_body.to_vec();
+        let t = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let _ = s.write_all(&body_bytes);
+        });
+        let mut r = HttpBodyReader::connect_with_policy(
+            &format!("http://{a}/badchunk"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        assert!(
+            r.read_to_end(&mut out).is_err(),
+            "malformed chunked response must error"
+        );
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn sr15_self_lan_ip_policy_blocks_host_ip_in_canonical_and_encoded_forms() {
+    use audiophile_player_source::http_stream::validate_stream_host_lexical_with_policy;
+    use std::net::IpAddr;
+
+    let self_ip: IpAddr = "192.168.1.50".parse().unwrap();
+    let policy = StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip);
+
+    // Self LAN IP blocked in canonical, IPv4-mapped IPv6, and hex/decimal forms.
+    for blocked in [
+        "192.168.1.50",
+        "[::ffff:192.168.1.50]",
+        "0xc0a80132",
+        "3232235826",
+        "127.0.0.1",
+        "localhost",
+    ] {
+        assert!(
+            validate_stream_host_lexical_with_policy(blocked, policy).is_err(),
+            "expected '{blocked}' to be blocked under self-LAN policy"
+        );
+    }
+    assert!(is_blocked_stream_ip(self_ip, policy));
+    assert!(is_blocked_stream_ip(
+        "::ffff:192.168.1.50".parse().unwrap(),
+        policy
+    ));
+
+    // Another LAN peer (e.g. a NAS or BubbleUPnP server) remains allowed.
+    let other_lan: IpAddr = "192.168.1.77".parse().unwrap();
+    assert!(!is_blocked_stream_ip(other_lan, policy));
+    assert!(validate_stream_host_lexical_with_policy("192.168.1.77", policy).is_ok());
+}

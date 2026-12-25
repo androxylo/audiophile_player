@@ -586,24 +586,29 @@ fn json_err(
     );
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ApiAuth {
     Bearer,
-    SessionCookie,
+    SessionCookie(String),
 }
 
-fn parse_session_cookie(req: &HttpRequest) -> Option<&str> {
+fn session_cookie_name(bound_port: u16) -> String {
+    format!("ap_session_{bound_port}")
+}
+
+fn parse_session_cookie(req: &HttpRequest, bound_port: u16) -> Option<&str> {
     if req.has_duplicate_header("cookie") {
         return None;
     }
+    let expected_name = session_cookie_name(bound_port);
     let header = req.header("cookie")?;
     let mut found: Option<&str> = None;
     for part in header.split(';') {
         let trimmed = part.trim();
         if let Some((name, val)) = trimmed.split_once('=') {
-            if name.trim() == "ap_session" {
+            if name.trim() == expected_name {
                 if found.is_some() {
-                    // Reject duplicate ap_session cookies (fail closed against cookie shadowing).
+                    // Reject duplicate session cookies (fail closed against cookie shadowing).
                     return None;
                 }
                 let v = val.trim();
@@ -764,7 +769,10 @@ fn handle_connection(
             let nonce = parse_form_param(query, "nonce").unwrap_or_default();
             match shared.consume_login_nonce_and_create_session(&nonce) {
                 Ok(Some(session)) => {
-                    let cookie = format!("ap_session={session}; HttpOnly; SameSite=Strict; Path=/");
+                    let cookie_name = session_cookie_name(bound_port);
+                    let cookie = format!(
+                        "{cookie_name}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+                    );
                     write_response_ext(
                         stream,
                         "303 See Other",
@@ -804,8 +812,8 @@ fn handle_connection(
             }
         }
         ("GET", "/") => {
-            let has_session =
-                parse_session_cookie(&req).is_some_and(|token| shared.verify_session_token(token));
+            let has_session = parse_session_cookie(&req, bound_port)
+                .is_some_and(|token| shared.verify_session_token(token));
             if has_session {
                 write_response_ext(
                     stream,
@@ -990,8 +998,10 @@ fn handle_api_v1(
 ) {
     let auth = if shared.verify_bearer_token(req.header("authorization")) {
         ApiAuth::Bearer
-    } else if parse_session_cookie(req).is_some_and(|tok| shared.verify_session_token(tok)) {
-        ApiAuth::SessionCookie
+    } else if let Some(tok) =
+        parse_session_cookie(req, bound_port).filter(|tok| shared.verify_session_token(tok))
+    {
+        ApiAuth::SessionCookie(tok.to_string())
     } else {
         json_err(
             stream,
@@ -1017,8 +1027,8 @@ fn handle_api_v1(
     }
 
     if req.method == "POST" {
-        match auth {
-            ApiAuth::SessionCookie => {
+        match &auth {
+            ApiAuth::SessionCookie(_) => {
                 // Cookie-authenticated POST requires BOTH Origin and Sec-Fetch-Site (CSRF defense).
                 let valid_origin = req
                     .header("origin")
@@ -1107,7 +1117,11 @@ fn handle_api_v1(
             );
         }
         ("GET", "/api/v1/events") => {
-            stream_sse_events(stream, shared, active_sse, deadline, stop);
+            let session_tok = match &auth {
+                ApiAuth::SessionCookie(tok) => Some(tok.as_str()),
+                ApiAuth::Bearer => None,
+            };
+            stream_sse_events(stream, shared, active_sse, session_tok, deadline, stop);
         }
         ("GET", "/api/v1/openapi.json") => {
             write_response_ext(
@@ -1259,12 +1273,16 @@ fn handle_api_v1(
                 return;
             }
             let snap = shared.snapshot();
-            if !snap.is_playing {
+            if !snap.is_playing || shared.has_pending_pause_or_play() {
                 json_err(
                     stream,
                     "409 Conflict",
                     "not_playing",
-                    "cannot seek while paused",
+                    if !snap.is_playing {
+                        "cannot seek while paused"
+                    } else {
+                        "cannot seek while a pause or track transition is pending"
+                    },
                     deadline,
                     stop,
                 );
@@ -1556,10 +1574,47 @@ fn handle_api_v1(
                 return;
             }
             let mut when = parse_form_param(query, "when").unwrap_or_default();
-            if when.is_empty() && !body_str.trim().is_empty() {
-                if let Ok(v) = JsonValue::parse(&body_str) {
-                    if let Some(w) = v.get("when").and_then(JsonValue::as_str) {
-                        when = w.to_string();
+            if !body_str.trim().is_empty() {
+                let parsed = match JsonValue::parse(&body_str) {
+                    Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+                    Ok(_) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "shutdown JSON body must be an object",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid JSON body: {err}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                };
+                if let Some(raw_when) = parsed.get("when") {
+                    if let Some(w) = raw_when.as_str() {
+                        if when.is_empty() {
+                            when = w.to_string();
+                        }
+                    } else if !matches!(raw_when, JsonValue::Null) {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "invalid 'when' field: expected a string ('now' or 'after_track')",
+                            deadline,
+                            stop,
+                        );
+                        return;
                     }
                 }
             }
@@ -1627,6 +1682,7 @@ fn stream_sse_events(
     stream: &mut TcpStream,
     shared: &SharedControl,
     active_sse: &Arc<AtomicUsize>,
+    session_token: Option<&str>,
     err_deadline: Instant,
     stop: &AtomicBool,
 ) {
@@ -1670,6 +1726,11 @@ fn stream_sse_events(
         if stop.load(Ordering::SeqCst) || shared.is_shutdown() {
             return;
         }
+        if let Some(tok) = session_token {
+            if !shared.verify_session_token(tok) {
+                return;
+            }
+        }
         let wait_timeout = if was_playing {
             SSE_PLAYING_REFRESH_INTERVAL
         } else {
@@ -1679,6 +1740,11 @@ fn stream_sse_events(
         };
         if shared.wait_for_state_change(last_seq, wait_timeout, stop) {
             return;
+        }
+        if let Some(tok) = session_token {
+            if !shared.verify_session_token(tok) {
+                return;
+            }
         }
         let (cur_seq, cur_playing, cur_peak_raw) = shared.state_event_cursor();
         if cur_seq != last_seq || (cur_playing && cur_peak_raw != last_peak_raw) {
