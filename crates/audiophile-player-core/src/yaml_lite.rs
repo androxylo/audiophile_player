@@ -213,7 +213,20 @@ pub fn contains_unquoted_yaml_special(line: &str) -> bool {
         }
         if !in_double && !in_single && matches!(ch, '!' | '&' | '*') {
             if i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'{' | b'[') {
-                return true;
+                // YAML 1.2 anchors (`&name`) and aliases (`*name`) must be immediately followed by
+                // a non-whitespace, non-flow-indicator character; standalone `" & "` (e.g.
+                // `Simon & Garfunkel:`) or `" * "` are plain scalar text, not anchors/aliases.
+                if ch == '!' {
+                    return true;
+                }
+                if let Some(&next) = bytes.get(i + 1) {
+                    if !matches!(
+                        next,
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                    ) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -413,5 +426,43 @@ pub fn upsert_post_chain_peak(
         }
     } else {
         peaks.push(PostChainPeakEntry { key, peak_dbfs });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hp18_allows_standalone_ampersand_and_asterisk_while_blocking_yaml_anchors_aliases_tags() {
+        // Real music artist/folder names with standalone `&` or `*` must be accepted:
+        assert!(!contains_unquoted_yaml_special("Simon & Garfunkel:"));
+        assert!(!contains_unquoted_yaml_special("  Earth, Wind & Fire/Greatest Hits:"));
+        assert!(!contains_unquoted_yaml_special("  R&B/Track 1.flac:"));
+        assert!(!contains_unquoted_yaml_special("  2 * 3 = 6:"));
+        assert!(!contains_unquoted_yaml_special("  Hello! World:"));
+        assert!(!contains_unquoted_yaml_special("  note: \"&anchor *alias !tag\""));
+        assert!(check_yaml_line_safety(
+            "  Simon & Garfunkel:",
+            "Simon & Garfunkel:",
+            1,
+            "my-filters.yaml"
+        )
+        .is_ok());
+
+        // Real YAML anchors, aliases, and tags must still be rejected:
+        assert!(contains_unquoted_yaml_special("&anchor"));
+        assert!(contains_unquoted_yaml_special("key: &anchor val"));
+        assert!(contains_unquoted_yaml_special("key: *alias"));
+        assert!(contains_unquoted_yaml_special("key: [*a, *b]"));
+        assert!(contains_unquoted_yaml_special("key: !!str foo"));
+        assert!(contains_unquoted_yaml_special("key: ! foo"));
+        assert!(check_yaml_line_safety(
+            "  a: &bad val",
+            "a: &bad val",
+            2,
+            "my-filters.yaml"
+        )
+        .is_err());
     }
 }

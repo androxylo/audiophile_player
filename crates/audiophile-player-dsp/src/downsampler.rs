@@ -74,6 +74,10 @@ pub trait Downsampler: Send {
     /// Exact number of output frames that `flush()` would emit for inputs already pushed so far
     /// (excluding any future convolution tail appended after this point).
     fn pending_flush_frames(&self) -> usize;
+    /// Half-width trailing zero-padding count in input samples (`half_tpp`, `0` for bypass).
+    fn pad_tail_samples(&self) -> usize {
+        0
+    }
     fn flush(&mut self) -> Result<StereoF64Buffer, String>;
     fn flush_for_gapless(
         &mut self,
@@ -86,7 +90,33 @@ pub trait Downsampler: Send {
     /// Enable pre-ringing emission at track start (`Review #10 CQ1`) for exact integer decimation.
     /// Returns the number of pre-ringing output frames emitted before internal sample 0.
     fn enable_gapless_prering(&mut self) -> usize {
-        0
+        self.enable_gapless_prering_aligned(0, 0)
+    }
+
+    /// Compute `(pre_boundary_frames, boundary_sub_phase)` for Ultimate gapless handoff
+    /// (`Review #10 CQ1` + Deep Review C P2 #1/#2), given `up_pre_boundary_internal` internal
+    /// samples held back in the upsampler before Track A's nominal boundary `B_int`.
+    ///
+    /// - `pre_boundary_frames`: number of output frames in Track A's `additive_output_tail`
+    ///   strictly preceding the first frame at/after `B_int` (`floor(D_A_sub / down_m)`).
+    /// - `boundary_sub_phase`: exact decimator sub-sample phase `r_A = D_A_sub % down_m`
+    ///   (`(B_int * up_l) % down_m`), passed to Track B's [`Self::enable_gapless_prering_aligned`]
+    ///   so Track B locks onto Track A's exact decimation grid across `L < M` and rational ratios.
+    fn gapless_prering_state(&self, up_pre_boundary_internal: usize) -> (usize, usize) {
+        (up_pre_boundary_internal, 0)
+    }
+
+    /// Configure this pristine downsampler so Track B emits pre-ringing aligned onto Track A's
+    /// exact decimation grid (`boundary_sub_phase = (B_int * up_l) % down_m`) when Track B's
+    /// upsampler emits `up_pre_internal` pre-ringing internal samples before `B_int`.
+    ///
+    /// Returns Track B's `pre_boundary_frames` (`D_B_sub / down_m`).
+    fn enable_gapless_prering_aligned(
+        &mut self,
+        up_pre_internal: usize,
+        _boundary_sub_phase: usize,
+    ) -> usize {
+        up_pre_internal
     }
 }
 
@@ -368,18 +398,40 @@ impl Downsampler for PolyphaseDecimator {
         self.output_rate_hz
     }
 
-    fn enable_gapless_prering(&mut self) -> usize {
-        if self.up_l == 1 {
-            let half_tpp = (self.taps_per_phase - 1) / 2;
-            let k = half_tpp / self.down_m;
-            if k > 0 {
-                let extra_in = k * self.down_m;
-                self.hist_l.resize(self.hist_l.len() + extra_in, 0.0_f64);
-                self.hist_r.resize(self.hist_r.len() + extra_in, 0.0_f64);
-                return k;
-            }
-        }
-        0
+    fn gapless_prering_state(&self, up_pre_boundary_internal: usize) -> (usize, usize) {
+        let half_tpp = (self.taps_per_phase - 1) / 2;
+        let hist_ahead = self.hist_l.len().saturating_sub(half_tpp);
+        let d_sub = (hist_ahead + up_pre_boundary_internal)
+            .saturating_mul(self.up_l)
+            .saturating_sub(self.phase_m);
+        (d_sub / self.down_m, d_sub % self.down_m)
+    }
+
+    fn enable_gapless_prering_aligned(
+        &mut self,
+        up_pre_internal: usize,
+        boundary_sub_phase: usize,
+    ) -> usize {
+        let half_tpp = (self.taps_per_phase - 1) / 2;
+        // Pick the unique sub-sample offset `D_B_sub ≡ boundary_sub_phase (mod down_m)` such that:
+        // - output frame 0 covers the earliest non-zero sample of Track B (`y_B[0]` at `B_int - up_pre`),
+        // - frame -1 stays strictly before `y_B[0]` (so zero pre-ring is dropped), and
+        // - initial zero history length `half_tpp + delta_b < taps_per_phase` (no premature zero emit).
+        let r = boundary_sub_phase % self.down_m;
+        let up_pre_sub = up_pre_internal.saturating_mul(self.up_l);
+        let s_min = (half_tpp * self.up_l + 1).saturating_sub(self.down_m);
+        let d_min = up_pre_sub + s_min;
+        let rem = d_min % self.down_m;
+        let add = (r + self.down_m - rem) % self.down_m;
+        let d_b_sub = d_min + add;
+        let s = d_b_sub - up_pre_sub;
+        let delta_b = s.div_ceil(self.up_l);
+        let p_b = delta_b * self.up_l - s;
+
+        self.hist_l = vec![0.0_f64; half_tpp + delta_b];
+        self.hist_r = vec![0.0_f64; half_tpp + delta_b];
+        self.phase_m = p_b;
+        d_b_sub / self.down_m
     }
 
     #[cfg(any(test, feature = "verify"))]
@@ -443,6 +495,10 @@ impl Downsampler for PolyphaseDecimator {
             p = next_p % self.up_l;
         }
         count
+    }
+
+    fn pad_tail_samples(&self) -> usize {
+        self.pad_tail
     }
 
     fn flush(&mut self) -> Result<StereoF64Buffer, String> {

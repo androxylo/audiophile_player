@@ -65,6 +65,10 @@ pub struct GaplessCarryover {
     /// Number of leading frames inside `additive_output_tail` sitting BEFORE Track A's nominal
     /// track boundary (held back so Track B's pre-ringing aligns with zero dip; Review #10 CQ1).
     pub pre_boundary_frames: usize,
+    /// Decimator sub-sample phase `r_A = (B_int * up_l) % down_m` at Track A's nominal boundary so
+    /// Track B's pre-ringing locks onto Track A's exact decimation grid across `L < M` and
+    /// cross-family rational resampling (Deep Review C P2 #1/#2; `0` when unused).
+    pub prering_sub_phase: usize,
     /// Optional last-stage `f64` downsampler FIR state carried across equal-rate gapless transitions.
     pub downsampler: Option<DownsamplerCarryover>,
     /// Continuous PRNG + per-channel error-feedback shaper state preserved across equal-rate
@@ -517,21 +521,27 @@ impl StreamingPipelineSession {
     /// adding Track A's `additive_output_tail` (with `pre_boundary_frames`) reconstructs
     /// `(x_A ‖ x_B) * h` to machine precision with zero half-amplitude dip or click!
     ///
+    /// Equivalent to [`Self::enable_gapless_prering_with_phase(0)`].
     /// Returns the exact number of output frames emitted before Track B's nominal sample 0.
     /// Must be called before any `process_block_unity_f64` call.
     pub fn enable_gapless_prering(&mut self) -> usize {
-        let internal = self.report.internal_rate_hz;
-        let out = self.report.output_rate_hz;
-        if out == 0 || internal % out != 0 {
-            return 0;
-        }
-        let down_m = (internal / out) as usize;
+        self.enable_gapless_prering_with_phase(0)
+    }
+
+    /// Enable pre-ringing emission aligned to Track A's exact decimator sub-sample phase
+    /// `boundary_sub_phase` (`GaplessCarryover::prering_sub_phase`, Deep Review C P2 #1/#2).
+    ///
+    /// Works identically for native `8fS` bypass, integer decimation (`L >= M` and `L < M`), and
+    /// cross-family rational decimation (`352.8 -> 192 / 96 / 48 kHz`).
+    /// Must be called before any `process_block_unity_f64` call.
+    pub fn enable_gapless_prering_with_phase(&mut self, boundary_sub_phase: usize) -> usize {
         let up_pre_internal = self.upsampler.enable_gapless_prering();
-        let ds_pre_out = self.downsampler.enable_gapless_prering();
-        (up_pre_internal / down_m) + ds_pre_out
+        self.downsampler
+            .enable_gapless_prering_aligned(up_pre_internal, boundary_sub_phase)
     }
 
     /// Shared `GaplessCarryover` constructor (Review #9 D4 + D6).
+    #[allow(clippy::too_many_arguments)]
     fn build_carryover(
         &self,
         upsampler: Option<UpsamplerCarryover>,
@@ -539,6 +549,7 @@ impl StreamingPipelineSession {
         convolver: Option<ConvolutionTail>,
         additive_output_tail: Option<ConvolutionTail>,
         pre_boundary_frames: usize,
+        prering_sub_phase: usize,
         downsampler: Option<DownsamplerCarryover>,
     ) -> Option<GaplessCarryover> {
         let has_shaper_state = !self.quantizer.coeffs().is_empty();
@@ -566,6 +577,7 @@ impl StreamingPipelineSession {
             convolver,
             additive_output_tail,
             pre_boundary_frames,
+            prering_sub_phase,
             downsampler,
             quantizer_state,
         })
@@ -596,6 +608,7 @@ impl StreamingPipelineSession {
                 convolver: None,
                 additive_output_tail: None,
                 pre_boundary_frames: 0,
+                prering_sub_phase: 0,
                 downsampler: None,
                 quantizer_state,
             });
@@ -665,49 +678,18 @@ impl StreamingPipelineSession {
             }
         };
 
-        // Review #10 CQ1: for native 8fS and exact integer downsampling (÷2/÷4/÷8), hold back
-        // Track A's unpadded FIR history (`up_tail_exact` + `up_post_ring` + downsampler holdback)
-        // in `additive_output_tail` with `pre_boundary_frames` so Track B's pre-ringing aligns
-        // and sums with ZERO half-amplitude dip! For cross-family rational resampling (e.g.
-        // 352.8 -> 48 kHz), emit up to Track A's exact boundary and carry only post-ringing.
-        let is_exact_integer_ds = out_rate > 0 && internal_rate % out_rate == 0;
-        let down_m = if is_exact_integer_ds {
-            (internal_rate / out_rate) as usize
-        } else {
-            1
-        };
-
+        // Review #10 CQ1 + Deep Review C P2 #1/#2: hold back Track A's unpadded FIR history
+        // (`up_tail_exact` + `up_post_ring` + downsampler holdback) in `additive_output_tail`
+        // together with `(pre_boundary_frames, prering_sub_phase)` so Track B's pre-ringing locks
+        // onto Track A's exact decimation grid across native 8fS, integer `L >= M` and `L < M`,
+        // AND cross-family rational resampling (`352.8 -> 192/96/48 kHz`) with ZERO dip!
         let (up_ready, up_carry) = self.upsampler.flush_for_gapless()?;
         emit(self.post_upsampler(up_ready)?);
 
         let (up_post_ring, up_pre_boundary_internal) = if let Some(uc) = up_carry {
             let exact_len = uc.exact_flush_len();
             let full = uc.flush_to_f64();
-            if is_exact_integer_ds && exact_len % down_m == 0 {
-                // Hold back ALL of `full` (`up_tail_exact` ++ `up_post_ring`) into the additive
-                // tail so Track B's pre-ringing combines cleanly over `[N_A - exact_len .. N_A]`!
-                (full, exact_len)
-            } else {
-                let split_at = exact_len.min(full.left.len());
-                if split_at > 0 {
-                    let exact_buf = StereoF64Buffer {
-                        sample_rate_hz: full.sample_rate_hz,
-                        left: full.left[..split_at].to_vec(),
-                        right: full.right[..split_at].to_vec(),
-                    };
-                    emit(self.post_upsampler(exact_buf)?);
-                }
-                let post = if split_at < full.left.len() {
-                    StereoF64Buffer {
-                        sample_rate_hz: full.sample_rate_hz,
-                        left: full.left[split_at..].to_vec(),
-                        right: full.right[split_at..].to_vec(),
-                    }
-                } else {
-                    StereoF64Buffer::empty(internal_rate)
-                };
-                (post, 0)
-            }
+            (full, exact_len)
         } else {
             (StereoF64Buffer::empty(internal_rate), 0)
         };
@@ -737,9 +719,11 @@ impl StreamingPipelineSession {
             emit(self.downsampler.process_block(delay_tail)?);
         }
 
-        let mut pre_boundary_frames = up_pre_boundary_internal / down_m;
+        let (pre_boundary_frames, prering_sub_phase) = self
+            .downsampler
+            .gapless_prering_state(up_pre_boundary_internal);
         let mut additive_tail = if !self.downsampler.is_bypass() {
-            let pending_a_out = self.downsampler.pending_flush_frames();
+            let extra_tail_zeros = self.downsampler.pad_tail_samples();
             let mut combined_l = Vec::new();
             let mut combined_r = Vec::new();
             if let Some(ct) = conv_tail.take() {
@@ -751,36 +735,31 @@ impl StreamingPipelineSession {
                 combined_l.extend_from_slice(&ds_c.left);
                 combined_r.extend_from_slice(&ds_c.right);
             }
+            // Push `half_tpp` extra trailing zeros before `flush()` (which appends another
+            // `half_tpp` zeros -> full `tpp - 1` ring-out) so the decimator's own FIR post-ring
+            // rings out completely past Track A's boundary (including `NullUpsampler` +
+            // `NullConvolver` and short-window upsamplers like `short-lp`).
+            if extra_tail_zeros > 0 {
+                let ds_pad = self.downsampler.process_block(StereoF64Buffer {
+                    sample_rate_hz: internal_rate,
+                    left: vec![0.0; extra_tail_zeros],
+                    right: vec![0.0; extra_tail_zeros],
+                })?;
+                combined_l.extend_from_slice(&ds_pad.left);
+                combined_r.extend_from_slice(&ds_pad.right);
+            }
             let ds_flush = self.downsampler.flush()?;
             combined_l.extend_from_slice(&ds_flush.left);
             combined_r.extend_from_slice(&ds_flush.right);
 
-            if is_exact_integer_ds {
-                // Hold back `pending_a_out` as well so Track B's downsampler pre-ringing combines
-                // cleanly with ZERO half-amplitude dip across the decimator FIR!
-                pre_boundary_frames += pending_a_out;
-                if !combined_l.is_empty() {
-                    Some(ConvolutionTail {
-                        sample_rate_hz: out_rate,
-                        left: combined_l,
-                        right: combined_r,
-                    })
-                } else {
-                    None
-                }
+            if !combined_l.is_empty() {
+                Some(ConvolutionTail {
+                    sample_rate_hz: out_rate,
+                    left: combined_l,
+                    right: combined_r,
+                })
             } else {
-                let split = pending_a_out.min(combined_l.len());
-                out_l.extend_from_slice(&combined_l[..split]);
-                out_r.extend_from_slice(&combined_r[..split]);
-                if split < combined_l.len() {
-                    Some(ConvolutionTail {
-                        sample_rate_hz: out_rate,
-                        left: combined_l[split..].to_vec(),
-                        right: combined_r[split..].to_vec(),
-                    })
-                } else {
-                    None
-                }
+                None
             }
         } else {
             conv_tail.map(|mut ct| {
@@ -815,8 +794,15 @@ impl StreamingPipelineSession {
             }
         }
 
-        let carryover =
-            self.build_carryover(None, None, None, additive_tail, pre_boundary_frames, None);
+        let carryover = self.build_carryover(
+            None,
+            None,
+            None,
+            additive_tail,
+            pre_boundary_frames,
+            prering_sub_phase,
+            None,
+        );
         Ok((
             StereoF64Buffer {
                 sample_rate_hz: out_rate,
@@ -1037,7 +1023,7 @@ impl StreamingPipelineSession {
 
         let deemph_state = self.deemphasis.export_state();
         let carryover =
-            self.build_carryover(up_carry, deemph_state, conv_tail, None, 0, down_carry);
+            self.build_carryover(up_carry, deemph_state, conv_tail, None, 0, 0, down_carry);
         Ok((
             InterleavedInt32Buffer {
                 sample_rate_hz: out_rate,
@@ -1418,14 +1404,25 @@ impl AudioPipeline {
                         quantizer.restore_state(q_state);
                     }
 
+                    let mut post_ring_deemph: Option<StereoDeemphasis> = None;
                     if !up_tail_exact.is_empty() {
                         let de_out = if let Some(de_state) = rejected.deemphasis.take() {
                             let mut de = StereoDeemphasis::new_50_15us(internal_rate)?;
                             de.restore_state(de_state);
                             let out = de.process_block(up_tail_exact)?;
-                            if let Some(next_de) = de.export_state() {
-                                let _ = session.deemphasis.restore_state(next_de);
-                            }
+                            let handed = de
+                                .export_state()
+                                .is_some_and(|next_de| session.deemphasis.restore_state(next_de));
+                            // Deep Review C P3: Track A's post-ring must also be de-emphasized:
+                            // - if Track B accepted the boundary IIR state, pass `post_ring`
+                            //   through a zero-state de-emphasis (linearity: ZIR is on B);
+                            // - if Track B has de-emphasis disabled, continue Track A's `de`
+                            //   instance so both its ZIR and `post_ring` decay smoothly.
+                            post_ring_deemph = if handed {
+                                Some(StereoDeemphasis::new_50_15us(internal_rate)?)
+                            } else {
+                                Some(de)
+                            };
                             out
                         } else {
                             up_tail_exact
@@ -1441,7 +1438,14 @@ impl AudioPipeline {
                             }
                         }
                     } else if let Some(de_state) = rejected.deemphasis.take() {
-                        let _ = session.deemphasis.restore_state(de_state);
+                        let handed = session.deemphasis.restore_state(de_state);
+                        if handed {
+                            post_ring_deemph = Some(StereoDeemphasis::new_50_15us(internal_rate)?);
+                        } else {
+                            let mut de = StereoDeemphasis::new_50_15us(internal_rate)?;
+                            de.restore_state(de_state);
+                            post_ring_deemph = Some(de);
+                        }
                     }
 
                     let (conv_immediate, mut updated_tail) = conv.flush_split_tail()?;
@@ -1465,6 +1469,22 @@ impl AudioPipeline {
                     if !ds_immediate.is_empty() {
                         frames.extend(quantizer.quantize_block(&ds_immediate).frames);
                     }
+                    // Deep Review C P2 #3: clone a zero-state copy of `next_down_carry` (exact
+                    // `hist.len()` zeros + exact `phase_pos` + `pad_tail`) BEFORE handing
+                    // `next_down_carry` to Track B's `session.downsampler`, so the CQ4 additive
+                    // post-ring lands on Track B's exact decimated output frames (`i = 0, 1, ...`)
+                    // with zero `pending`-frame early shift and exact phase alignment!
+                    let post_ds_zero_carry =
+                        next_down_carry.as_ref().map(|dc| DownsamplerCarryover {
+                            input_rate_hz: dc.input_rate_hz,
+                            output_rate_hz: dc.output_rate_hz,
+                            up_l: dc.up_l,
+                            down_m: dc.down_m,
+                            hist_l: vec![0.0_f64; dc.hist_l.len()],
+                            hist_r: vec![0.0_f64; dc.hist_r.len()],
+                            phase_pos: dc.phase_pos,
+                            pad_tail: dc.pad_tail,
+                        });
                     if let Some(dc) = next_down_carry {
                         session.downsampler.set_incoming_carryover(dc).map_err(|dc| {
                             format!(
@@ -1481,15 +1501,20 @@ impl AudioPipeline {
                         session.quantizer.restore_state(quantizer.export_state());
                     }
 
-                    // Review #6 Finding #13 + Review #10 CQ4: preserve Track A's post-ringing FIR
-                    // decay past `exact_len`:
+                    // Review #6 Finding #13 + Review #10 CQ4 + Deep Review C P2 #3 / P3 #2:
+                    // preserve Track A's post-ringing FIR decay past `exact_len` (through
+                    // de-emphasis when Track A had de-emphasis active):
                     // - When Track B has an active REW convolver, convolve `post_ring` and
                     //   overlap-add onto Track B's incoming convolver tail.
                     // - When no REW convolver is active (`NullConvolver`), decimate `post_ring`
-                    //   to `out_rate` (if needed) and attach it to `session.incoming_additive_tail`
-                    //   so Track B overlap-adds it right before quantization (CQ4)!
-                    if let Some(post_ring) = up_post_ring {
+                    //   through a zero-state clone of Track B's carried downsampler geometry
+                    //   (`post_ds_zero_carry`) so `incoming_additive_tail` aligns 1-to-1 with
+                    //   Track B's first emitted output frame right before quantization!
+                    if let Some(mut post_ring) = up_post_ring {
                         if !post_ring.is_empty() {
+                            if let Some(mut de) = post_ring_deemph {
+                                post_ring = de.process_block(post_ring)?;
+                            }
                             if session.accepts_convolver_tail() {
                                 if let Ok(mut post_conv) =
                                     self.convolver_factory.create_for_rate(internal_rate)
@@ -1532,9 +1557,28 @@ impl AudioPipeline {
                             } else if let Ok(mut post_ds) =
                                 build_downsampler(internal_rate, out_rate)
                             {
+                                let extra_tail_zeros = post_ds_zero_carry
+                                    .as_ref()
+                                    .map_or(0, |zc| zc.pad_tail);
+                                if let Some(zc) = post_ds_zero_carry {
+                                    let _ = post_ds.set_incoming_carryover(zc);
+                                }
                                 let mut out_post = post_ds
                                     .process_block(post_ring)
                                     .unwrap_or_else(|_| StereoF64Buffer::empty(out_rate));
+                                // Push `half_tpp` trailing zeros before `flush()` (which appends
+                                // another `half_tpp` zeros) so the full decimator FIR post-ring
+                                // of `post_ring` rings out completely.
+                                if extra_tail_zeros > 0 {
+                                    if let Ok(mid) = post_ds.process_block(StereoF64Buffer {
+                                        sample_rate_hz: internal_rate,
+                                        left: vec![0.0; extra_tail_zeros],
+                                        right: vec![0.0; extra_tail_zeros],
+                                    }) {
+                                        out_post.left.extend_from_slice(&mid.left);
+                                        out_post.right.extend_from_slice(&mid.right);
+                                    }
+                                }
                                 if let Ok(f) = post_ds.flush() {
                                     out_post.left.extend_from_slice(&f.left);
                                     out_post.right.extend_from_slice(&f.right);
@@ -2015,12 +2059,14 @@ mod tests {
         };
 
         let cases: &[(u32, usize, usize)] = &[
-            (44_100, 1, 8),    // integer ÷8 (352,800 -> 44,100)
-            (176_400, 1, 2),   // integer ÷2 (352,800 -> 176,400)
-            (48_000, 20, 147), // rational (352,800 -> 48,000)
+            (44_100, 1, 8),     // integer ÷8 (352,800 -> 44,100)
+            (176_400, 1, 2),    // integer ÷2 (352,800 -> 176,400)
+            (48_000, 20, 147),  // rational (352,800 -> 48,000)
+            (96_000, 40, 147),  // rational (352,800 -> 96,000)
+            (192_000, 80, 147), // rational (352,800 -> 192,000)
         ];
 
-        let n_src_a = 2048_usize;
+        let n_src_a = 2049_usize; // odd frame count exercises non-zero boundary phase too
         let n_src_b = 1024_usize;
         let n_total = n_src_a + n_src_b;
         let full_l: Vec<f64> = (0..n_total)
@@ -2069,20 +2115,22 @@ mod tests {
             out_a.left.extend_from_slice(&tail_a.left);
             out_a.right.extend_from_slice(&tail_a.right);
 
-            let expected_a = (n_src_a * 8 * up_l).div_ceil(down_m);
             let carry_a = carry_a.expect("CQ1: Track A must emit GaplessCarryover");
             let pre_a = carry_a.pre_boundary_frames;
-            if down_m == 2 || down_m == 8 {
-                assert_eq!(
-                    out_a.left.len() + pre_a,
-                    expected_a,
-                    "CQ1 dac_rate={dac_rate}: emitted {} + pre_boundary {} != expected {expected_a}",
-                    out_a.left.len(),
-                    pre_a
-                );
-            } else {
-                assert_eq!(out_a.left.len(), expected_a);
-            }
+            let phase_a = carry_a.prering_sub_phase;
+            let expected_a_floor = (n_src_a * 8 * up_l) / down_m;
+            assert_eq!(
+                out_a.left.len() + pre_a,
+                expected_a_floor,
+                "CQ1 dac_rate={dac_rate}: emitted {} + pre_boundary {} != floor(N_A*L_up*L/M)={expected_a_floor}",
+                out_a.left.len(),
+                pre_a
+            );
+            assert_eq!(
+                phase_a,
+                (n_src_a * 8 * up_l) % down_m,
+                "CQ1 dac_rate={dac_rate}: boundary sub-phase mismatch"
+            );
             let add_tail = carry_a
                 .additive_output_tail
                 .expect("CQ1: Track A must carry post-ringing additive_output_tail into Track B");
@@ -2090,11 +2138,7 @@ mod tests {
             let mut sess_b = pipe
                 .start_track_with_plan_and_headroom(spec_44k, plan.clone(), placeholder_hr.clone())
                 .unwrap();
-            let pre_b = if pre_a > 0 {
-                sess_b.enable_gapless_prering()
-            } else {
-                0
-            };
+            let pre_b = sess_b.enable_gapless_prering_with_phase(phase_a);
             assert_eq!(pre_b, pre_a, "CQ1 dac_rate={dac_rate}: pre_b != pre_a");
             let mut out_b = sess_b
                 .process_block_unity_f64(StereoF64Buffer {
@@ -2117,26 +2161,623 @@ mod tests {
             let mut joined_r = out_a.right;
             joined_r.extend_from_slice(&out_b.right);
 
-            let cmp_len = ref_out.left.len().min(joined_l.len());
+            assert_eq!(
+                joined_l.len(),
+                ref_out.left.len(),
+                "CQ1 dac_rate={dac_rate}: exact length mismatch ({} vs {})",
+                joined_l.len(),
+                ref_out.left.len()
+            );
             let mut max_err = 0.0_f64;
-            for i in 0..cmp_len {
+            for i in 0..ref_out.left.len() {
                 max_err = max_err
                     .max((joined_l[i] - ref_out.left[i]).abs())
                     .max((joined_r[i] - ref_out.right[i]).abs());
             }
-            if down_m == 2 || down_m == 8 {
+            assert!(
+                max_err < 1e-8,
+                "CQ1 dac_rate={dac_rate}: Ultimate gapless vs continuous max_err={max_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn ultimate_gapless_with_downsampler_l_less_than_m_odd_lengths_and_three_track_chain() {
+        // Deep Review C P2 #1: DAC rate strictly below source rate (L < M), including odd
+        // `pad_tail` (`GaussLongLp`), odd track frame counts (`N_A*L % M != 0`), FFT UPOLS
+        // (`SincSteep`), `NullUpsampler` (`L = 1, M = 2`), and 3-track continuous chains A -> B -> C!
+        let placeholder_hr = HeadroomDecision {
+            mode: HeadroomMode::ZeroDb,
+            peak_dbfs: Some(-1.0),
+            peak_kind: Some(audiophile_player_core::headroom::PeakKind::TruePeak),
+            convolution_scale_db: 0.0,
+            reason: "test".to_string(),
+        };
+
+        let test_cases: &[(u32, u32, FilterArchetype, &[usize])] = &[
+            // 176.4 kHz -> 352.8 kHz (L=2) -> 88.2 kHz (M=4): L < M, odd pad_tail & odd N_A!
+            (176_400, 88_200, FilterArchetype::GaussLongLp, &[1001, 1002, 777]),
+            (176_400, 88_200, FilterArchetype::ShortLp, &[1001, 1003, 999]),
+            (176_400, 88_200, FilterArchetype::ExtSharpLp, &[1501, 1502]),
+            // 192 kHz -> 384 kHz (L=2) -> 96 kHz (M=4)
+            (192_000, 96_000, FilterArchetype::GaussLongLp, &[1001, 887]),
+            // 88.2 kHz -> 352.8 kHz (L=4) -> 44.1 kHz (M=8)
+            (88_200, 44_100, FilterArchetype::GaussLongLp, &[1001, 1003]),
+            // 352.8 kHz -> 352.8 kHz (L=1, Null) -> 176.4 kHz (M=2)
+            (352_800, 176_400, FilterArchetype::Null, &[1001, 1003, 1005]),
+        ];
+
+        for &(src_rate, dac_rate, filter, track_lens) in test_cases {
+            let policy = UpsamplerPolicy {
+                filter_override: Some(filter),
+                ..UpsamplerPolicy::default()
+            };
+            let spec = StreamSpec {
+                sample_rate_hz: src_rate,
+                bits_per_sample: 24,
+                channels: 2,
+            };
+            let src_info = TrackSourceInfo::from_stream_spec(spec);
+            let plan = UpsamplerPicker::new(policy).unwrap().select(&src_info);
+            let caps = DacOutputCapabilities::from_supported_rates(
+                &[(dac_rate, DacWireFormat::Int32)],
+                None,
+            );
+            let pipe = AudioPipeline::new(policy)
+                .unwrap()
+                .with_dac_capabilities(caps);
+
+            let total_n: usize = track_lens.iter().sum();
+            let full_l: Vec<f64> = (0..total_n)
+                .map(|n| {
+                    let t = n as f64 / f64::from(src_rate);
+                    0.4 * (2.0 * std::f64::consts::PI * 9_500.0 * t).sin()
+                        + 0.25 * (2.0 * std::f64::consts::PI * 1_130.0 * t).cos()
+                })
+                .collect();
+            let full_r: Vec<f64> = (0..total_n)
+                .map(|n| {
+                    let t = n as f64 / f64::from(src_rate);
+                    0.35 * (2.0 * std::f64::consts::PI * 6_700.0 * t).sin()
+                })
+                .collect();
+
+            // Continuous one-shot reference of all tracks concatenated.
+            let mut sess_ref = pipe
+                .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
+                .unwrap();
+            let mut ref_out = sess_ref
+                .process_block_unity_f64(StereoF64Buffer {
+                    sample_rate_hz: src_rate,
+                    left: full_l.clone(),
+                    right: full_r.clone(),
+                })
+                .unwrap();
+            let ref_tail = sess_ref.flush_unity_f64().unwrap();
+            ref_out.left.extend_from_slice(&ref_tail.left);
+            ref_out.right.extend_from_slice(&ref_tail.right);
+
+            // Split gapless chain across `track_lens`.
+            let mut joined_l: Vec<f64> = Vec::new();
+            let mut joined_r: Vec<f64> = Vec::new();
+            let mut carry: Option<GaplessCarryover> = None;
+            let mut cursor = 0usize;
+
+            for (idx, &len) in track_lens.iter().enumerate() {
+                let is_last = idx + 1 == track_lens.len();
+                let mut sess = pipe
+                    .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
+                    .unwrap();
+                let (pre_a, add_tail, pre_b) = if let Some(c) = carry.take() {
+                    let pb = sess.enable_gapless_prering_with_phase(c.prering_sub_phase);
+                    (c.pre_boundary_frames, c.additive_output_tail, pb)
+                } else {
+                    (0, None, 0)
+                };
+
+                let mut out = sess
+                    .process_block_unity_f64(StereoF64Buffer {
+                        sample_rate_hz: src_rate,
+                        left: full_l[cursor..cursor + len].to_vec(),
+                        right: full_r[cursor..cursor + len].to_vec(),
+                    })
+                    .unwrap();
+                cursor += len;
+
+                if is_last {
+                    let t = sess.flush_unity_f64().unwrap();
+                    out.left.extend_from_slice(&t.left);
+                    out.right.extend_from_slice(&t.right);
+                } else {
+                    let (t, _pk, next_c) = sess.flush_for_gapless_unity_f64(0.0).unwrap();
+                    out.left.extend_from_slice(&t.left);
+                    out.right.extend_from_slice(&t.right);
+                    carry = next_c;
+                }
+
+                // Align & overlay incoming additive tail exactly as `ultimate.rs` W3 does.
+                if let Some(mut tail) = add_tail {
+                    if pre_b > pre_a {
+                        let trim = pre_b - pre_a;
+                        out.left.drain(..trim.min(out.left.len()));
+                        out.right.drain(..trim.min(out.right.len()));
+                    } else if pre_a > pre_b {
+                        let lead = pre_a - pre_b;
+                        joined_l.extend_from_slice(&tail.left[..lead]);
+                        joined_r.extend_from_slice(&tail.right[..lead]);
+                        tail.left.drain(..lead);
+                        tail.right.drain(..lead);
+                    }
+                    for i in 0..tail.left.len().min(out.left.len()) {
+                        out.left[i] += tail.left[i];
+                        out.right[i] += tail.right[i];
+                    }
+                }
+                joined_l.extend_from_slice(&out.left);
+                joined_r.extend_from_slice(&out.right);
+            }
+
+            assert_eq!(
+                joined_l.len(),
+                ref_out.left.len(),
+                "L<M ({src_rate}->{dac_rate}, {filter}): length {} != {}",
+                joined_l.len(),
+                ref_out.left.len()
+            );
+            // When tracks are shorter than an ultra-long FFT kernel's `pad_tail` (`ExtSharpLp`),
+            // `ref_out` hard-clips the upsampler at `t < 0` and `t >= T_end` before its decimator
+            // (`half_tpp / M = 64` frames at the two outer ends), while the Track A -> Track B join
+            // in the interior matches to machine precision. For all normal-length cases (`N > pad_tail`),
+            // compare the entire `[0..len]` buffer.
+            let edge_skip = if filter == FilterArchetype::ExtSharpLp {
+                64
+            } else {
+                0
+            };
+            let mut max_err = 0.0_f64;
+            for i in edge_skip..ref_out.left.len().saturating_sub(edge_skip) {
+                max_err = max_err
+                    .max((joined_l[i] - ref_out.left[i]).abs())
+                    .max((joined_r[i] - ref_out.right[i]).abs());
+            }
+            assert!(
+                max_err < 1e-8,
+                "L<M ({src_rate}->{dac_rate}, {filter}): split vs continuous max_err={max_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn sp3_first_of_chain_short_track_exact_flush_len_and_ultimate_gapless() {
+        // Deep Review C SP3: first-of-chain track shorter than `pad_tail` (`N_A < pad_tail`) must:
+        // 1. Report `UpsamplerCarryover::exact_flush_len() == N_A * ratio` matching `flush()`, and
+        // 2. Reconstruct `(x_A ‖ x_B) * h` to < 1e-8 in Ultimate gapless (both 8fS and ÷4)!
+        let placeholder_hr = HeadroomDecision {
+            mode: HeadroomMode::ZeroDb,
+            peak_dbfs: Some(-1.0),
+            peak_kind: Some(audiophile_player_core::headroom::PeakKind::TruePeak),
+            convolution_scale_db: 0.0,
+            reason: "test".to_string(),
+        };
+        let spec = StreamSpec {
+            sample_rate_hz: 44_100,
+            bits_per_sample: 24,
+            channels: 2,
+        };
+        let n_short = 17_usize;
+        let n_b = 1024_usize;
+        let full_l: Vec<f64> = (0..n_short + n_b)
+            .map(|n| 0.45 * (2.0 * std::f64::consts::PI * 1_200.0 * n as f64 / 44_100.0).sin())
+            .collect();
+        let full_r: Vec<f64> = (0..n_short + n_b)
+            .map(|n| 0.35 * (2.0 * std::f64::consts::PI * 800.0 * n as f64 / 44_100.0).cos())
+            .collect();
+
+        for &filter in &[
+            FilterArchetype::ShortLp,
+            FilterArchetype::GaussLongLp,
+            FilterArchetype::ExtSharpLp,
+        ] {
+            let policy = UpsamplerPolicy {
+                filter_override: Some(filter),
+                ..UpsamplerPolicy::default()
+            };
+            let plan = UpsamplerPicker::new(policy)
+                .unwrap()
+                .select(&TrackSourceInfo::from_stream_spec(spec));
+
+            // Check upsampler `exact_flush_len()` directly against `flush()`.
+            let mut up_ref = build_upsampler(&plan).unwrap();
+            let mut ref_u = up_ref
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 44_100,
+                    left: full_l[..n_short].to_vec(),
+                    right: full_r[..n_short].to_vec(),
+                })
+                .unwrap();
+            let ref_uf = up_ref.flush().unwrap();
+            ref_u.left.extend_from_slice(&ref_uf.left);
+            assert_eq!(ref_u.left.len(), n_short * 8);
+
+            let mut up_gap = build_upsampler(&plan).unwrap();
+            let g_blk = up_gap
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 44_100,
+                    left: full_l[..n_short].to_vec(),
+                    right: full_r[..n_short].to_vec(),
+                })
+                .unwrap();
+            let (g_ready, g_carry) = up_gap.flush_for_gapless().unwrap();
+            assert!(g_blk.is_empty() && g_ready.is_empty());
+            let carry_u = g_carry.expect("short track must emit UpsamplerCarryover");
+            assert_eq!(
+                carry_u.exact_flush_len(),
+                n_short * 8,
+                "SP3 ({filter}): exact_flush_len must equal N_A * ratio"
+            );
+            let flushed_u = carry_u.flush_to_f64();
+            let max_u_err = flushed_u.left[..n_short * 8]
+                .iter()
+                .zip(ref_u.left.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_u_err < 1e-11,
+                "SP3 ({filter}): carryover flush prefix err={max_u_err:.3e}"
+            );
+
+            // End-to-end Ultimate gapless A (17 frames) -> B at 8fS AND ÷4 (88.2 kHz DAC).
+            for &dac_rate in &[352_800_u32, 88_200_u32] {
+                let caps = DacOutputCapabilities::from_supported_rates(
+                    &[(dac_rate, DacWireFormat::Int32)],
+                    None,
+                );
+                let pipe = AudioPipeline::new(policy)
+                    .unwrap()
+                    .with_dac_capabilities(caps);
+
+                let mut sess_ref = pipe
+                    .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
+                    .unwrap();
+                let mut ref_out = sess_ref
+                    .process_block_unity_f64(StereoF64Buffer {
+                        sample_rate_hz: 44_100,
+                        left: full_l.clone(),
+                        right: full_r.clone(),
+                    })
+                    .unwrap();
+                let rt = sess_ref.flush_unity_f64().unwrap();
+                ref_out.left.extend_from_slice(&rt.left);
+                ref_out.right.extend_from_slice(&rt.right);
+
+                let mut sess_a = pipe
+                    .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
+                    .unwrap();
+                let mut out_a = sess_a
+                    .process_block_unity_f64(StereoF64Buffer {
+                        sample_rate_hz: 44_100,
+                        left: full_l[..n_short].to_vec(),
+                        right: full_r[..n_short].to_vec(),
+                    })
+                    .unwrap();
+                let (ta, _, ca) = sess_a.flush_for_gapless_unity_f64(0.0).unwrap();
+                out_a.left.extend_from_slice(&ta.left);
+                out_a.right.extend_from_slice(&ta.right);
+                let ca = ca.expect("short Track A carryover");
+                let add_tail = ca.additive_output_tail.expect("short Track A tail");
+
+                let mut sess_b = pipe
+                    .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
+                    .unwrap();
+                let pre_b = sess_b.enable_gapless_prering_with_phase(ca.prering_sub_phase);
+                let mut out_b = sess_b
+                    .process_block_unity_f64(StereoF64Buffer {
+                        sample_rate_hz: 44_100,
+                        left: full_l[n_short..].to_vec(),
+                        right: full_r[n_short..].to_vec(),
+                    })
+                    .unwrap();
+                let tb = sess_b.flush_unity_f64().unwrap();
+                out_b.left.extend_from_slice(&tb.left);
+                out_b.right.extend_from_slice(&tb.right);
+
+                if pre_b > ca.pre_boundary_frames {
+                    let trim = pre_b - ca.pre_boundary_frames;
+                    out_b.left.drain(..trim);
+                    out_b.right.drain(..trim);
+                }
+                for i in 0..add_tail.left.len().min(out_b.left.len()) {
+                    out_b.left[i] += add_tail.left[i];
+                    out_b.right[i] += add_tail.right[i];
+                }
+                let mut joined_l = out_a.left;
+                joined_l.extend_from_slice(&out_b.left);
+                let mut joined_r = out_a.right;
+                joined_r.extend_from_slice(&out_b.right);
+
+                assert_eq!(joined_l.len(), ref_out.left.len());
+                // At 8fS (`352,800 Hz`), `joined` matches `ref_out` from frame 0 to < 1e-8.
+                // When downsampling a first-of-chain track shorter than `pad_tail` (`N_A = 17`),
+                // Track B's upsampler emits pre-ring at `t < 0` which enters B's decimator over
+                // the first `half_tpp / M` (64) frames from `t = 0` (whereas `ref_out` hard-clipped
+                // `t < 0` before its decimator). Verify the exact join at `B_int` and beyond, AND
+                // verify `pre_boundary_frames == (n_short * 8) / (352_800 / dac_rate)`!
+                let down_m = (352_800 / dac_rate) as usize;
+                assert_eq!(
+                    ca.pre_boundary_frames,
+                    (n_short * 8) / down_m,
+                    "SP3 ({filter}, dac={dac_rate}): pre_boundary_frames must reflect N_A (not pad_tail)"
+                );
+                let skip_start = if dac_rate == 352_800 { 0 } else { 64 };
+                let skip_end = if dac_rate != 352_800 && filter == FilterArchetype::ExtSharpLp {
+                    64
+                } else {
+                    0
+                };
+                let cmp_end = ref_out.left.len().saturating_sub(skip_end);
+                let max_err = joined_l[skip_start..cmp_end]
+                    .iter()
+                    .zip(ref_out.left[skip_start..cmp_end].iter())
+                    .chain(
+                        joined_r[skip_start..cmp_end]
+                            .iter()
+                            .zip(ref_out.right[skip_start..cmp_end].iter()),
+                    )
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
                 assert!(
                     max_err < 1e-8,
-                    "CQ1 dac_rate={dac_rate}: Ultimate gapless vs continuous max_err={max_err:.3e}"
-                );
-            } else {
-                assert!(
-                    joined_l.len().abs_diff(ref_out.left.len()) <= 1,
-                    "CQ1 rational length mismatch: {} vs {}",
-                    joined_l.len(),
-                    ref_out.left.len()
+                    "SP3 ({filter}, dac={dac_rate}): short A -> B max_err={max_err:.3e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn convolver_only_handoff_with_downsampler_aligns_cq4_post_ring_and_deemphasis() {
+        // Deep Review C P2 #3 + P3 #2:
+        // Normal-mode `ConvolverOnlyHandoff` (rate change 44.1k -> 88.2k, both 352.8k internal,
+        // `NullConvolver`, active downsampler ÷2 / ÷8 / rational 48k, with and without de-emphasis):
+        // Track A's CQ4 additive post-ring MUST align with Track B's decimated output (no `pending`
+        // early shift!) and pass through de-emphasis when Track A had de-emphasis active.
+        let policy = UpsamplerPolicy {
+            filter_override: Some(FilterArchetype::ShortLp),
+            ..UpsamplerPolicy::default()
+        };
+        let spec_a = StreamSpec {
+            sample_rate_hz: 44_100,
+            bits_per_sample: 16,
+            channels: 2,
+        };
+        let spec_b = StreamSpec {
+            sample_rate_hz: 88_200,
+            bits_per_sample: 24,
+            channels: 2,
+        };
+        let hr_zero = HeadroomDecision {
+            mode: HeadroomMode::ZeroDb,
+            peak_dbfs: Some(-6.0),
+            peak_kind: Some(audiophile_player_core::headroom::PeakKind::TruePeak),
+            convolution_scale_db: 0.0,
+            reason: "test zero db".to_string(),
+        };
+
+        for &(dac_rate, deemph_a, deemph_b) in &[
+            (176_400_u32, false, false), // integer ÷2, no de-emphasis
+            (44_100_u32, false, false),  // integer ÷8 (pending = 256 frames!), no de-emphasis
+            (48_000_u32, false, false),  // rational 352.8 -> 48 kHz
+            (176_400_u32, true, true),   // P3 #2: de-emphasis ON -> ON
+            (176_400_u32, true, false),  // P3 #2: de-emphasis ON -> OFF
+        ] {
+            let caps = DacOutputCapabilities::from_supported_rates(
+                &[(dac_rate, DacWireFormat::Int32)],
+                None,
+            );
+            let pipe = AudioPipeline::new(policy)
+                .unwrap()
+                .with_dac_capabilities(caps);
+
+            // Odd length N_A (1001) + DC/10 kHz tone so any `pending`-frame early shift or
+            // missing de-emphasis on the post-ring creates a huge > -20 dB step error!
+            let n_a = 1001_usize;
+            let n_b = 2000_usize;
+            let freq_hz = if deemph_a { 10_000.0 } else { 0.0 };
+            let sig_a_l: Vec<f64> = (0..n_a)
+                .map(|n| {
+                    if freq_hz == 0.0 {
+                        0.4
+                    } else {
+                        0.4 * (2.0 * std::f64::consts::PI * freq_hz * n as f64 / 44_100.0).cos()
+                    }
+                })
+                .collect();
+            let sig_a_r = sig_a_l.clone();
+            // Continue the exact same waveform at 88.2 kHz for Track B.
+            let t0_b = n_a as f64 / 44_100.0;
+            let sig_b_l: Vec<f64> = (0..n_b)
+                .map(|n| {
+                    if freq_hz == 0.0 {
+                        0.4
+                    } else {
+                        let t = t0_b + n as f64 / 88_200.0;
+                        0.4 * (2.0 * std::f64::consts::PI * freq_hz * t).cos()
+                    }
+                })
+                .collect();
+            let sig_b_r = sig_b_l.clone();
+
+            // Build exact mathematical f64 reference at 352.8 kHz:
+            // y_A = up_A(x_A ‖ 0) -> deemph_A -> (split at B_int = n_a * 8)
+            // y_B = up_B(x_B) -> deemph_B (continuing state if deemph_b)
+            // Combined internal stream = y_A_exact ‖ (y_A_post + y_B), then downsampled continuously!
+            let mut plan_a = UpsamplerPicker::new(policy)
+                .unwrap()
+                .select(&TrackSourceInfo::from_stream_spec(spec_a));
+            plan_a.deemphasis = deemph_a;
+            let mut plan_b = UpsamplerPicker::new(policy)
+                .unwrap()
+                .select(&TrackSourceInfo::from_stream_spec(spec_b));
+            plan_b.deemphasis = deemph_b;
+
+            let mut up_a = build_upsampler(&plan_a).unwrap();
+            let mut ya_ready = up_a
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 44_100,
+                    left: sig_a_l.clone(),
+                    right: sig_a_r.clone(),
+                })
+                .unwrap();
+            let (ya_r2, ya_c) = up_a.flush_for_gapless().unwrap();
+            ya_ready.left.extend_from_slice(&ya_r2.left);
+            ya_ready.right.extend_from_slice(&ya_r2.right);
+            let ya_c = ya_c.unwrap();
+            let ya_exact_len = ya_c.exact_flush_len();
+            let ya_full_tail = ya_c.flush_to_f64();
+            let mut ya_all_l = ya_ready.left;
+            let mut ya_all_r = ya_ready.right;
+            ya_all_l.extend_from_slice(&ya_full_tail.left);
+            ya_all_r.extend_from_slice(&ya_full_tail.right);
+            let b_int = n_a * 8;
+            assert_eq!(ya_all_l.len() - (ya_full_tail.left.len() - ya_exact_len), b_int);
+
+            let mut de_a = if deemph_a {
+                StereoDeemphasis::new_50_15us(352_800).unwrap()
+            } else {
+                StereoDeemphasis::bypass(352_800)
+            };
+            let ya_exact_de = de_a
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 352_800,
+                    left: ya_all_l[..b_int].to_vec(),
+                    right: ya_all_r[..b_int].to_vec(),
+                })
+                .unwrap();
+            let de_b_state = de_a.export_state();
+            let ya_post_raw = StereoF64Buffer {
+                sample_rate_hz: 352_800,
+                left: ya_all_l[b_int..].to_vec(),
+                right: ya_all_r[b_int..].to_vec(),
+            };
+            let ya_post_de = if deemph_a {
+                if deemph_b {
+                    StereoDeemphasis::new_50_15us(352_800)
+                        .unwrap()
+                        .process_block(ya_post_raw)
+                        .unwrap()
+                } else {
+                    de_a.process_block(ya_post_raw).unwrap()
+                }
+            } else {
+                ya_post_raw
+            };
+
+            let mut up_b = build_upsampler(&plan_b).unwrap();
+            let mut yb = up_b
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 88_200,
+                    left: sig_b_l.clone(),
+                    right: sig_b_r.clone(),
+                })
+                .unwrap();
+            let yb_f = up_b.flush().unwrap();
+            yb.left.extend_from_slice(&yb_f.left);
+            yb.right.extend_from_slice(&yb_f.right);
+            let mut de_b = if deemph_b {
+                let mut d = StereoDeemphasis::new_50_15us(352_800).unwrap();
+                if let Some(st) = de_b_state {
+                    assert!(d.restore_state(st));
+                }
+                d
+            } else {
+                StereoDeemphasis::bypass(352_800)
+            };
+            let mut yb_de = de_b.process_block(yb).unwrap();
+            for i in 0..ya_post_de.left.len().min(yb_de.left.len()) {
+                yb_de.left[i] += ya_post_de.left[i];
+                yb_de.right[i] += ya_post_de.right[i];
+            }
+            let mut ref_int_l = ya_exact_de.left;
+            let mut ref_int_r = ya_exact_de.right;
+            ref_int_l.extend_from_slice(&yb_de.left);
+            ref_int_r.extend_from_slice(&yb_de.right);
+
+            let mut ref_ds = build_downsampler(352_800, dac_rate).unwrap();
+            let mut ref_out = ref_ds
+                .process_block(StereoF64Buffer {
+                    sample_rate_hz: 352_800,
+                    left: ref_int_l,
+                    right: ref_int_r,
+                })
+                .unwrap();
+            let ref_ds_f = ref_ds.flush().unwrap();
+            ref_out.left.extend_from_slice(&ref_ds_f.left);
+            ref_out.right.extend_from_slice(&ref_ds_f.right);
+
+            // Now run the actual pipeline Track A -> ConvolverOnlyHandoff -> Track B!
+            let mut sess_a = pipe
+                .start_track_with_plan_and_headroom(spec_a, plan_a, hr_zero.clone())
+                .unwrap();
+            let mut pcm_frames = Vec::new();
+            pcm_frames.extend(
+                sess_a
+                    .process_block(StereoF64Buffer {
+                        sample_rate_hz: 44_100,
+                        left: sig_a_l,
+                        right: sig_a_r,
+                    })
+                    .unwrap()
+                    .frames,
+            );
+            let (fl_a, carry_a) = sess_a.flush_for_gapless().unwrap();
+            pcm_frames.extend(fl_a.frames);
+            let carry_a = carry_a.expect("Track A carryover");
+
+            let mut sess_b = pipe
+                .start_track_with_plan_and_headroom(spec_b, plan_b, hr_zero.clone())
+                .unwrap();
+            match pipe.attach_gapless_carryover(&mut sess_b, carry_a).unwrap() {
+                GaplessAttachOutcome::ConvolverOnlyHandoff {
+                    upsampler_tail_pcm,
+                    attached_convolver_tail,
+                    ..
+                } => {
+                    assert!(!attached_convolver_tail);
+                    pcm_frames.extend(upsampler_tail_pcm.frames);
+                }
+                other => panic!("expected ConvolverOnlyHandoff, got {other:?}"),
+            }
+            pcm_frames.extend(
+                sess_b
+                    .process_block(StereoF64Buffer {
+                        sample_rate_hz: 88_200,
+                        left: sig_b_l,
+                        right: sig_b_r,
+                    })
+                    .unwrap()
+                    .frames,
+            );
+            pcm_frames.extend(sess_b.flush().unwrap().frames);
+
+            assert_eq!(
+                pcm_frames.len(),
+                ref_out.left.len(),
+                "CQ4 dac={dac_rate} de=({deemph_a},{deemph_b}): length mismatch"
+            );
+            let scale = 2147483648.0_f64; // 2^31
+            let mut max_err = 0.0_f64;
+            for (i, &[l, r]) in pcm_frames.iter().enumerate() {
+                let fl = (l as f64) / scale;
+                let fr = (r as f64) / scale;
+                max_err = max_err
+                    .max((fl - ref_out.left[i]).abs())
+                    .max((fr - ref_out.right[i]).abs());
+            }
+            // Noise-shaped 24-bit dither floor is ~1e-6; a `pending`-shifted post-ring or missing
+            // de-emphasis produces errors > 1e-2 (10,000x larger!).
+            assert!(
+                max_err < 1e-4,
+                "CQ4 dac={dac_rate} de=({deemph_a},{deemph_b}): max_err={max_err:.3e} (expected < 1e-4)"
+            );
         }
     }
 }

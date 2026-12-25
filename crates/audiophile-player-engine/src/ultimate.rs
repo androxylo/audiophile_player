@@ -471,7 +471,7 @@ fn render_w2_with_throughput_guard<F>(
     effective_filter_mode: FilterMode,
     policy: &UpsamplerPolicy,
     cached_current: bool,
-    incoming_prering_rate: Option<u32>,
+    incoming_prering: Option<(u32, u32, usize)>,
     selection: &mut audiophile_player_dsp::selector::UltimateSelection,
 ) -> W2Outcome
 where
@@ -510,8 +510,17 @@ where
         let mut sess = pipeline
             .start_track_with_plan_and_headroom(spec, plan.clone(), placeholder_hr.clone())
             .map_err(W2RenderError::Dsp)?;
-        let prering_frames = if incoming_prering_rate == Some(sess.report().output_rate_hz) {
-            sess.enable_gapless_prering()
+        let prering_frames = if let Some((out_r, int_r, sub_phase)) = incoming_prering {
+            if out_r == sess.report().output_rate_hz {
+                let phase = if int_r == sess.report().internal_rate_hz {
+                    sub_phase
+                } else {
+                    0
+                };
+                sess.enable_gapless_prering_with_phase(phase)
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -1713,10 +1722,10 @@ where
     selection.warnings.extend(user_warnings.iter().cloned());
 
     // --- W2: Single-Pass Unity-Gain Render of W0 + Startup-Aware Throughput Self-Check ---
-    let incoming_prering_rate = incoming_carryover
+    let incoming_prering = incoming_carryover
         .as_ref()
         .filter(|c| c.pre_boundary_frames > 0 && c.additive_output_tail.is_some())
-        .map(|c| c.output_rate_hz);
+        .map(|c| (c.output_rate_hz, c.internal_rate_hz, c.prering_sub_phase));
     let (mut session, mut w2_rendered, m30_linear, final_speed_x_rt, w2_prering_frames) =
         match render_w2_with_throughput_guard(
             pipeline,
@@ -1738,7 +1747,7 @@ where
             effective_filter_mode,
             &policy,
             cached_current,
-            incoming_prering_rate,
+            incoming_prering,
             &mut selection,
         ) {
             W2Outcome::Ready {
@@ -4342,6 +4351,7 @@ mod tests {
                         right: vec![0.95; 512],
                     }),
                     pre_boundary_frames: 0,
+                    prering_sub_phase: 0,
                     downsampler: None,
                     quantizer_state: None,
                 })
@@ -4601,6 +4611,7 @@ mod tests {
                 right: vec![0.4; 256],
             }),
             pre_boundary_frames: 0,
+            prering_sub_phase: 0,
             downsampler: None,
             quantizer_state: None,
         });
@@ -4670,6 +4681,7 @@ mod tests {
                 right: vec![0.3; 128],
             }),
             pre_boundary_frames: 0,
+            prering_sub_phase: 0,
             downsampler: None,
             quantizer_state: None,
         });
@@ -4908,6 +4920,7 @@ mod tests {
                         right: vec![0.35; 256],
                     }),
                     pre_boundary_frames: 0,
+                    prering_sub_phase: 0,
                     downsampler: None,
                     quantizer_state: None,
                 })
@@ -5098,6 +5111,7 @@ mod tests {
                     right: vec![-0.2; 256],
                 }),
                 pre_boundary_frames: 0,
+                prering_sub_phase: 0,
                 downsampler: None,
                 quantizer_state: None,
             });
@@ -7065,6 +7079,7 @@ mod tests {
                 right: vec![0.05; 256],
             }),
             pre_boundary_frames: 0,
+            prering_sub_phase: 0,
             downsampler: None,
             quantizer_state: None,
         };
@@ -7663,6 +7678,7 @@ mod tests {
                 right: tail_r.clone(),
             }),
             pre_boundary_frames: lead_len,
+            prering_sub_phase: 0,
             downsampler: None,
             quantizer_state: None,
         };

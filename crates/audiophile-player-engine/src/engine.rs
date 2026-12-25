@@ -6843,6 +6843,7 @@ mod tests {
                 right: vec![-0.25; 512],
             }),
             pre_boundary_frames: 0,
+            prering_sub_phase: 0,
             downsampler: None,
             quantizer_state: None,
         });

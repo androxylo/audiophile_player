@@ -139,10 +139,13 @@ impl UpsamplerCarryover {
         max_l.max(max_r)
     }
 
-    /// Output length corresponding to [`Upsampler::flush`] (i.e. exact `total_in_frames * ratio`
-    /// duration without the post-ringing zero-input FIR decay tail).
+    /// Output length corresponding to [`Upsampler::flush`] (i.e. exact remaining output frames
+    /// needed to reach `total_in_frames * ratio` without the post-ringing zero-input FIR decay
+    /// tail). Accounts for first-of-chain short tracks (`N < pad_tail`, where `hist_l.len() < m - 1`).
     pub fn exact_flush_len(&self) -> usize {
-        self.pad_tail * self.ratio
+        let m_minus_1 = self.taps_per_phase.saturating_sub(1);
+        let exact_windows = (self.hist_l.len() + self.pad_tail).saturating_sub(m_minus_1);
+        exact_windows * self.ratio
     }
 
     /// Flush the carried unpadded FIR history against trailing zeros into `f64` samples using the
@@ -539,8 +542,8 @@ pub fn short_gaussian_spec(
     };
     let (mut f_pass, mut f_stop) = compute_edges(effective_nyquist_hz);
     if effective_nyquist_hz.is_some()
-        && source_rate_hz >= DR1_MIN_SOURCE_RATE_HZ
-        && (f_pass + 1e-6 < DR1_MIN_PASSBAND_HZ || f_stop <= f_pass)
+        && ((source_rate_hz >= DR1_MIN_SOURCE_RATE_HZ && f_pass + 1e-6 < DR1_MIN_PASSBAND_HZ)
+            || f_stop <= f_pass)
     {
         effective_nyquist_hz = None;
         let (p, s) = compute_edges(None);
@@ -553,10 +556,22 @@ pub fn short_gaussian_spec(
         ));
     }
     let sigma_f_hz = (f_stop - f_pass) / (GAUSS_PASSBAND_SIGMAS + SHORT_GAUSS_STOPBAND_SIGMAS);
+    if !sigma_f_hz.is_finite() || sigma_f_hz <= 0.0 {
+        return Err(format!(
+            "invalid short Gaussian transition width for '{archetype}' at {source_rate_hz} Hz \
+             (f_pass={f_pass:.2}, f_stop={f_stop:.2})"
+        ));
+    }
     let fc_hz = f_pass + GAUSS_PASSBAND_SIGMAS * sigma_f_hz;
     let sigma_t_seconds = 1.0 / (2.0 * PI * sigma_f_hz);
-    let half_span =
-        (SHORT_GAUSS_TRUNCATION_SIGMAS * sigma_t_seconds * (target_rate_hz as f64)).ceil() as usize;
+    let half_span_f = (SHORT_GAUSS_TRUNCATION_SIGMAS * sigma_t_seconds * (target_rate_hz as f64))
+        .ceil();
+    if !half_span_f.is_finite() || half_span_f < 0.0 || half_span_f > (MAX_FILTER_TAPS as f64) {
+        return Err(format!(
+            "short Gaussian half-span ({half_span_f}) exceeds hard {MAX_FILTER_TAPS}-tap cap"
+        ));
+    }
+    let half_span = half_span_f as usize;
     let num_taps = 2 * half_span + 1;
     let ratio = ratio_u32 as usize;
     let m_half = half_span.div_ceil(ratio);

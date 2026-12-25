@@ -772,4 +772,48 @@ fn issue23_p3_select_ultimate_headroom_v2_binary_step_dac_margin_and_streaming_t
         "HP-05: Unknown fail-safe without M30 must reserve DAC margin + m_q, got {}",
         d_unknown_no_m30.total_gain_db()
     );
+
+    // 7. Deep Review C P3: Fail-safe (Unknown and streaming) must include upsampler overshoot
+    //    `A_up`, matching `SourceSamplePeak` at 0 dBFS for min-phase filters (e.g. A_up = 1.8 dB).
+    let a_up_mp = 1.8;
+    let sp_zero = PeakEvidence::SourceSamplePeak {
+        sp_db: 0.0,
+        source: "tag-sp",
+    };
+    for conv_boost in [None, Some(6.0)] {
+        let d_sp0 = select_ultimate_headroom_v2(&sp_zero, false, conv_boost, None, a_up_mp, m_q);
+        let d_unk = select_ultimate_headroom_v2(
+            &PeakEvidence::Unknown,
+            false,
+            conv_boost,
+            None,
+            a_up_mp,
+            m_q,
+        );
+        let d_str = select_ultimate_headroom_v2(
+            &quiet_exact,
+            true,
+            conv_boost,
+            Some(-10.0),
+            a_up_mp,
+            m_q,
+        );
+        let expected_s = -(a_up_mp + conv_boost.unwrap_or(0.0) + m_q + dm);
+        assert!(
+            (d_unk.convolution_scale_db - expected_s).abs() < 1e-9,
+            "P3: Unknown fail-safe S={} must include A_up (expected {expected_s})",
+            d_unk.convolution_scale_db
+        );
+        assert!(
+            (d_str.convolution_scale_db - expected_s).abs() < 1e-9,
+            "P3: streaming fail-safe S={} must include A_up (expected {expected_s})",
+            d_str.convolution_scale_db
+        );
+        assert!(
+            (d_unk.total_gain_db() - d_sp0.total_gain_db()).abs() < 1e-9,
+            "P3: Unknown fail-safe ({}) must match 0 dBFS SourceSamplePeak ({})",
+            d_unk.total_gain_db(),
+            d_sp0.total_gain_db()
+        );
+    }
 }

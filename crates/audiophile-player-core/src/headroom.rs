@@ -320,9 +320,10 @@ pub struct HeadroomDecision {
     pub peak_dbfs: Option<f64>,
     /// Classification of the peak (`TruePeak` vs `SamplePeak`), or `None` when unknown.
     pub peak_kind: Option<PeakKind>,
-    /// Attenuation (strictly `<= 0.0 dB`) applied ONLY to the active convolution stage by the
-    /// exact excess over `0 dBFS` of `P + A_isp + G_up + max(G_c, 0)` (or `M + G_up` when a
-    /// full-scan post-chain peak `M` exists). Always `0.0` when convolution is inactive.
+    /// Attenuation (strictly `<= 0.0 dB`) applied alongside `G_up` so the post-chain peak
+    /// (`P + A_isp + A_up + G_up + max(G_c, 0)` or `M + G_up`) stays safely within `0 dBFS`
+    /// (minus quantizer & DAC margin in Ultimate Mode). May be `< 0.0` even when convolution is
+    /// inactive if peak + overshoot + margin exceeds `G_up`.
     pub convolution_scale_db: f64,
     pub reason: String,
 }
@@ -573,7 +574,8 @@ impl PeakEvidence {
 ///   - `SourceTruePeak` / `SourceSamplePeak`: `M_hat = max(M30, P + A_tp + A_up + max(G_c, 0))`,
 ///     `S = min(0, -(M_hat + G_up + m_q + DAC_MARGIN))`.
 ///   - `Unknown` / streaming (`is_streaming_source == true`): fail-safe `G_up = -3 dB`,
-///     `G = min(-3 - max(G_c, 0), -(M30 + m_q + DAC_MARGIN))` (`OQ-33`).
+///     mirroring `SourceSamplePeak` at `P = 0 dBFS` (`A_isp = 3 dB` absorbed by `G_up = -3 dB`):
+///     `S = min(-(A_up + max(G_c, 0) + m_q + DAC_MARGIN), -(M30 + G_up + m_q + DAC_MARGIN))` (`OQ-33`).
 /// - Normal mode (`select_headroom_for_bits`) is untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn select_ultimate_headroom_v2(
@@ -600,14 +602,23 @@ pub fn select_ultimate_headroom_v2(
     let m30_opt = window_m30_db.filter(|v| v.is_finite());
     let total_margin = m_q + ULTIMATE_DAC_MARGIN_DB;
 
-    // Review #10 HP-05: apply `m_q + ULTIMATE_DAC_MARGIN_DB` on the Unknown & streaming fail-safe
-    // branches as well so the DAC safety margin holds past the first 30 s (`S = min(-(G_c + margin), s_m30)`).
+    // Review #10 HP-05 + Deep Review C P3: apply `a_up + g_c_pos + m_q + ULTIMATE_DAC_MARGIN_DB`
+    // on the Unknown & streaming fail-safe branches, mirroring `SourceSamplePeak` at `P = 0 dBFS`
+    // (`A_isp = 3.0 dB` absorbed by `G_up = -3.0 dB`, so `S = min(-(a_up + g_c_pos + margin), s_m30)`).
     let fail_safe = |label: &str| -> HeadroomDecision {
         let g_up = UNKNOWN_PEAK_HEADROOM_DB; // -3.0 dB
-        let mut s_db = -(g_c_pos + total_margin);
-        let mut reason = if g_c_pos > 1e-9 {
+        let mut s_db = -(a_up + g_c_pos + total_margin);
+        let mut reason = if g_c_pos > 1e-9 && a_up > 1e-9 {
+            format!(
+                "{label} -> -3 dB; A_up +{a_up:.2} dB + conv excess +{g_c_pos:.2} dB + margin {total_margin:.2} dB -> scale {s_db:+.2} dB"
+            )
+        } else if g_c_pos > 1e-9 {
             format!(
                 "{label} -> -3 dB; conv excess +{g_c_pos:.2} dB + margin {total_margin:.2} dB -> scale {s_db:+.2} dB"
+            )
+        } else if a_up > 1e-9 {
+            format!(
+                "{label} -> -3 dB; A_up +{a_up:.2} dB + margin {total_margin:.2} dB (m_q={m_q:.5}, dac_margin={ULTIMATE_DAC_MARGIN_DB:.2}) -> scale {s_db:+.2} dB"
             )
         } else {
             format!(
