@@ -831,6 +831,9 @@ fn set_av_transport_uri_and_next_reject_loopback_and_link_local_ssrf() {
         "http://0.0.0.0:8085/track.flac",
         "http://169.254.169.254/latest/meta-data/",
         "http://[fe80::1]/track.flac",
+        "https://127.0.0.1:8085/api/v1/status",
+        "https://localhost:8085/api/v1/pause",
+        "https://169.254.169.254/latest/meta-data/",
     ] {
         let cur_resp = soap_post(
             port,
@@ -871,6 +874,29 @@ fn set_av_transport_uri_and_next_reject_loopback_and_link_local_ssrf() {
 
     assert!(srv.state().snapshot().current.is_none());
     assert!(srv.state().snapshot().next.is_none());
+
+    let ok_https = soap_post(
+        port,
+        "/upnp/control/AVTransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "SetAVTransportURI",
+        "<InstanceID>0</InstanceID><CurrentURI>https://stream.example.com/track.flac</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    );
+    assert!(
+        ok_https.starts_with("HTTP/1.1 200 OK"),
+        "SetAVTransportURI must accept public https:// URI, got: {ok_https}"
+    );
+    let ok_next_https = soap_post(
+        port,
+        "/upnp/control/AVTransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "SetNextAVTransportURI",
+        "<InstanceID>0</InstanceID><NextURI>https://cdn.example.com/next.flac</NextURI><NextURIMetaData></NextURIMetaData>",
+    );
+    assert!(
+        ok_next_https.starts_with("HTTP/1.1 200 OK"),
+        "SetNextAVTransportURI must accept public https:// URI, got: {ok_next_https}"
+    );
     srv.shutdown();
 }
 

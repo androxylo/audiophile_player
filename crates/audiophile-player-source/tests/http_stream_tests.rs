@@ -9,8 +9,9 @@ use std::thread;
 
 use audiophile_player_source::flac::AudioBlockSource;
 use audiophile_player_source::http_stream::{
-    HttpAudioSource, HttpBodyReader, HttpStreamHints, ParsedHttpUrl, StreamContainerFormat,
-    StreamTargetPolicy, is_blocked_stream_ip, parse_lpcm_params, validate_stream_host_lexical,
+    HttpAudioSource, HttpBodyReader, HttpScheme, HttpStreamHints, ParsedHttpUrl,
+    StreamContainerFormat, StreamTargetPolicy, is_blocked_stream_ip, parse_lpcm_params,
+    validate_stream_host_lexical,
 };
 use flac_codec::encode::{FlacSampleWriter, Options};
 
@@ -187,16 +188,36 @@ fn spawn_single_http_server(
 }
 
 #[test]
-fn parses_http_urls_and_rejects_unsafe_or_unsupported_schemes() {
+fn parses_http_and_https_urls_and_rejects_unsafe_or_unsupported_schemes() {
     let u = ParsedHttpUrl::parse("http://192.168.0.10:56923/stream.wav?id=1").unwrap();
+    assert_eq!(u.scheme, HttpScheme::Http);
     assert_eq!(u.host, "192.168.0.10");
     assert_eq!(u.port, 56923);
     assert_eq!(u.path_and_query, "/stream.wav?id=1");
     assert_eq!(u.host_header, "192.168.0.10:56923");
 
+    let s = ParsedHttpUrl::parse("https://example.com/tidal.flac?sig=abc").unwrap();
+    assert_eq!(s.scheme, HttpScheme::Https);
+    assert_eq!(s.host, "example.com");
+    assert_eq!(s.port, 443);
+    assert_eq!(s.path_and_query, "/tidal.flac?sig=abc");
+    assert_eq!(s.host_header, "example.com");
+
+    let s_port = ParsedHttpUrl::parse("https://example.com:8443/live").unwrap();
+    assert_eq!(s_port.port, 8443);
+    assert_eq!(s_port.host_header, "example.com:8443");
+
+    let s_v6 = ParsedHttpUrl::parse("https://[2001:db8::1]:443/track.flac").unwrap();
+    assert_eq!(s_v6.scheme, HttpScheme::Https);
+    assert_eq!(s_v6.host, "2001:db8::1");
+    assert_eq!(s_v6.port, 443);
+    assert_eq!(s_v6.host_header, "[2001:db8::1]");
+
     assert!(ParsedHttpUrl::parse("file:///C:/Windows/win.ini").is_err());
+    assert!(ParsedHttpUrl::parse("ftp://example.com/a.flac").is_err());
     assert!(ParsedHttpUrl::parse("http://127.0.0.1:8080/a\r\nX-Inject: 1").is_err());
-    assert!(ParsedHttpUrl::parse("https://example.com/tidal.flac").is_err());
+    assert!(ParsedHttpUrl::parse("https://user:pass@example.com/a.flac").is_err());
+    assert!(s.resolve_redirect("http://example.com/downgrade.flac").is_err());
 }
 
 #[test]
@@ -852,6 +873,10 @@ fn blocks_loopback_link_local_and_redirect_ssrf_by_default() {
         format!("http://localhost:{}/secret", addr.port()),
         format!("http://2130706433:{}/secret", addr.port()),
         format!("http://169.254.169.254/latest/meta-data/"),
+        format!("https://{addr}/secret"),
+        format!("https://localhost:{}/secret", addr.port()),
+        format!("https://2130706433:{}/secret", addr.port()),
+        "https://169.254.169.254/latest/meta-data/".to_string(),
     ] {
         let err = HttpBodyReader::connect(&bad_url, Arc::new(AtomicBool::new(false)))
             .err()

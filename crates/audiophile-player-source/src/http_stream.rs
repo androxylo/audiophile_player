@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Pure-Rust bounded-memory HTTP/1.1 streaming lossless audio source (`AudioBlockSource`).
+//! Pure-Rust bounded-memory HTTP/HTTPS streaming lossless audio source (`AudioBlockSource`).
 //!
 //! Designed for UPnP AV MediaRenderer playback (foobar2000 ≥ 2.25 built-in UPnP output,
-//! BubbleUPnP, LAN media servers) with zero external HTTP/container dependencies:
-//! - HTTP/1.1 streaming client supporting `Content-Length`, `Transfer-Encoding: chunked`,
-//!   EOF-delimited streams, HTTP redirects (up to 5), and cooperative cancellation.
+//! BubbleUPnP, mconnect, LAN media servers) with minimal dependencies:
+//! - HTTP/1.1 streaming client supporting plain `http://` and `https://` (Windows SChannel
+//!   TLS 1.2/1.3 using the OS certificate store), `Content-Length`, `Transfer-Encoding: chunked`,
+//!   EOF-delimited streams, redirects (up to 5, blocking HTTPS->HTTP downgrades and re-validating
+//!   SSRF destination rules on every hop), and cooperative cancellation.
 //! - Auto-detects container format from stream magic bytes (with `Content-Type` /
 //!   `protocolInfo` fallback) and decodes directly into pure IEEE 754 `f64` [`StereoF64Buffer`]
 //!   chunks:
@@ -84,9 +86,33 @@ impl std::fmt::Display for StreamContainerFormat {
     }
 }
 
-/// Parsed `http://` URL (Phase 1 supports plain HTTP LAN/localhost streams).
+/// Transport scheme for a parsed streaming URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpScheme {
+    Http,
+    Https,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Parsed `http://` or `https://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpUrl {
+    pub scheme: HttpScheme,
     pub host: String,
     pub port: u16,
     pub path_and_query: String,
@@ -108,18 +134,16 @@ impl ParsedHttpUrl {
             return Err("HTTP stream URL contains control characters".to_string());
         }
 
-        let rest = if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
-            r
-        } else if strip_prefix_ignore_ascii_case(trimmed, "https://").is_some() {
-            return Err(
-                "HTTPS stream URLs are not yet enabled in Phase 1 (scheduled for Phase 2 Tidal/TLS)"
-                    .to_string(),
-            );
+        let (scheme, rest) = if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+            (HttpScheme::Http, r)
+        } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+            (HttpScheme::Https, r)
         } else {
             return Err(format!(
-                "unsupported stream URL scheme (only http:// is allowed): '{trimmed}'"
+                "unsupported stream URL scheme (only http:// and https:// are allowed): '{trimmed}'"
             ));
         };
+        let default_port = scheme.default_port();
 
         // Strip any URL fragment `#...`.
         let rest = rest.split('#').next().unwrap_or(rest);
@@ -151,13 +175,13 @@ impl ParsedHttpUrl {
             let ip6 = &after_bracket[..close];
             let rem = &after_bracket[close + 1..];
             let port = if rem.is_empty() {
-                80
+                default_port
             } else if let Some(p_str) = rem.strip_prefix(':') {
                 parse_port(p_str)?
             } else {
                 return Err("malformed port after IPv6 host in HTTP URL".to_string());
             };
-            let hdr = if port == 80 {
+            let hdr = if port == default_port {
                 format!("[{ip6}]")
             } else {
                 format!("[{ip6}]:{port}")
@@ -168,14 +192,14 @@ impl ParsedHttpUrl {
                 return Err("HTTP URL missing host before port".to_string());
             }
             let port = parse_port(p_str)?;
-            let hdr = if port == 80 {
+            let hdr = if port == default_port {
                 h.to_string()
             } else {
                 format!("{h}:{port}")
             };
             (h.to_string(), port, hdr)
         } else {
-            (authority.to_string(), 80, authority.to_string())
+            (authority.to_string(), default_port, authority.to_string())
         };
 
         if host.is_empty() || host.contains(char::is_whitespace) {
@@ -183,6 +207,7 @@ impl ParsedHttpUrl {
         }
 
         Ok(Self {
+            scheme,
             host,
             port,
             path_and_query,
@@ -191,32 +216,44 @@ impl ParsedHttpUrl {
     }
 
     /// Resolve a `Location` redirect header relative to this URL.
+    ///
+    /// Preserves `self.scheme` for scheme-relative and relative targets, and rejects
+    /// `https://` -> `http://` downgrade redirects.
     pub fn resolve_redirect(&self, location: &str) -> Result<Self, String> {
         let loc = location.trim();
         if loc.is_empty() {
             return Err("empty HTTP redirect Location".to_string());
         }
-        if strip_prefix_ignore_ascii_case(loc, "http://").is_some()
+        let target = if strip_prefix_ignore_ascii_case(loc, "http://").is_some()
             || strip_prefix_ignore_ascii_case(loc, "https://").is_some()
         {
-            return Self::parse(loc);
-        }
-        if loc.starts_with("//") {
-            return Self::parse(&format!("http:{loc}"));
-        }
-        if loc.starts_with('/') {
-            let full = format!("http://{}{}", self.host_header, loc);
-            return Self::parse(&full);
-        }
-        // Review #9 O15: strip `?query` / `#fragment` BEFORE `rfind('/')` so slashes inside
-        // query parameters never corrupt relative redirect resolution.
-        let path_only = self.path_and_query.split(['?', '#']).next().unwrap_or("/");
-        let base_dir = match path_only.rfind('/') {
-            Some(pos) => &path_only[..=pos],
-            None => "/",
+            Self::parse(loc)?
+        } else if loc.starts_with("//") {
+            Self::parse(&format!("{}:{loc}", self.scheme.as_str()))?
+        } else if loc.starts_with('/') {
+            let full = format!("{}://{}{}", self.scheme.as_str(), self.host_header, loc);
+            Self::parse(&full)?
+        } else {
+            // Review #9 O15: strip `?query` / `#fragment` BEFORE `rfind('/')` so slashes inside
+            // query parameters never corrupt relative redirect resolution.
+            let path_only = self.path_and_query.split(['?', '#']).next().unwrap_or("/");
+            let base_dir = match path_only.rfind('/') {
+                Some(pos) => &path_only[..=pos],
+                None => "/",
+            };
+            let full = format!(
+                "{}://{}{}{}",
+                self.scheme.as_str(),
+                self.host_header,
+                base_dir,
+                loc
+            );
+            Self::parse(&full)?
         };
-        let full = format!("http://{}{}{}", self.host_header, base_dir, loc);
-        Self::parse(&full)
+        if self.scheme == HttpScheme::Https && target.scheme == HttpScheme::Http {
+            return Err("refusing insecure HTTP downgrade redirect from HTTPS stream".to_string());
+        }
+        Ok(target)
     }
 }
 
@@ -383,11 +420,47 @@ fn parse_non_canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(ip_u32))
 }
 
-/// Streaming HTTP/1.1 response body reader implementing `std::io::Read`.
+enum StreamTransport {
+    Plain(TcpStream),
+    #[cfg(windows)]
+    Tls(Box<schannel::tls_stream::TlsStream<TcpStream>>),
+}
+
+impl Read for StreamTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            #[cfg(windows)]
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for StreamTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            #[cfg(windows)]
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            #[cfg(windows)]
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Streaming HTTP/HTTPS response body reader implementing `std::io::Read`.
 pub struct HttpBodyReader {
     resolved_url: ParsedHttpUrl,
     policy: StreamTargetPolicy,
-    stream: TcpStream,
+    #[cfg(all(test, windows))]
+    tls_test_store: Option<schannel::cert_store::CertStore>,
+    stream: StreamTransport,
     buffered: VecDeque<u8>,
     framing: BodyFraming,
     cancel: Arc<AtomicBool>,
@@ -400,7 +473,7 @@ pub struct HttpBodyReader {
 }
 
 impl HttpBodyReader {
-    /// Open an HTTP/1.1 GET stream to `url`, following up to 5 redirects.
+    /// Open an HTTP/HTTPS GET stream to `url`, following up to 5 redirects.
     /// Blocks loopback, unspecified, link-local, multicast, and broadcast destinations by default.
     pub fn connect(url: &str, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         Self::connect_with_policy(
@@ -411,7 +484,7 @@ impl HttpBodyReader {
         )
     }
 
-    /// Open an HTTP/1.1 GET stream to `url`, optionally requesting `Range: bytes=<start>-`.
+    /// Open an HTTP/HTTPS GET stream to `url`, optionally requesting `Range: bytes=<start>-`.
     /// Blocks loopback, unspecified, link-local, multicast, and broadcast destinations by default.
     pub fn connect_with_range(
         url: &str,
@@ -426,7 +499,7 @@ impl HttpBodyReader {
         )
     }
 
-    /// Open an HTTP/1.1 GET stream with an explicit [`StreamTargetPolicy`], re-validating every
+    /// Open an HTTP/HTTPS GET stream with an explicit [`StreamTargetPolicy`], re-validating every
     /// redirect hop and resolved IP address before connecting.
     pub fn connect_with_policy(
         url: &str,
@@ -434,12 +507,35 @@ impl HttpBodyReader {
         policy: StreamTargetPolicy,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
+        Self::connect_inner(
+            url,
+            start_byte,
+            policy,
+            cancel,
+            #[cfg(all(test, windows))]
+            None,
+        )
+    }
+
+    fn connect_inner(
+        url: &str,
+        start_byte: Option<u64>,
+        policy: StreamTargetPolicy,
+        cancel: Arc<AtomicBool>,
+        #[cfg(all(test, windows))] tls_test_store: Option<schannel::cert_store::CertStore>,
+    ) -> Result<Self, String> {
         let mut current = ParsedHttpUrl::parse(url)?;
         for _redirect in 0..=MAX_HTTP_REDIRECTS {
             if cancel.load(Ordering::Acquire) {
                 return Err("HTTP stream cancelled".to_string());
             }
-            let stream = connect_with_timeout(&current.host, current.port, policy, &cancel)?;
+            let stream = connect_transport(
+                &current,
+                policy,
+                &cancel,
+                #[cfg(all(test, windows))]
+                tls_test_store.as_ref(),
+            )?;
             let mut reader =
                 send_get_and_read_headers(stream, &current, start_byte, Arc::clone(&cancel))?;
             match reader.status_code {
@@ -447,6 +543,8 @@ impl HttpBodyReader {
                     return Ok(HttpBodyReader {
                         resolved_url: current,
                         policy,
+                        #[cfg(all(test, windows))]
+                        tls_test_store,
                         stream: reader.stream,
                         buffered: reader.leftover,
                         framing: reader.framing,
@@ -502,11 +600,12 @@ impl HttpBodyReader {
             return Ok(false);
         }
         self.resumed_once = true;
-        let stream = match connect_with_timeout(
-            &self.resolved_url.host,
-            self.resolved_url.port,
+        let stream = match connect_transport(
+            &self.resolved_url,
             self.policy,
             &self.cancel,
+            #[cfg(all(test, windows))]
+            self.tls_test_store.as_ref(),
         ) {
             Ok(s) => s,
             Err(_) => return Ok(false),
@@ -715,7 +814,7 @@ impl Read for HttpBodyReader {
 
 struct ParsedHttpResponse {
     status_code: u16,
-    stream: TcpStream,
+    stream: StreamTransport,
     leftover: VecDeque<u8>,
     framing: BodyFraming,
     content_type: Option<String>,
@@ -745,7 +844,78 @@ fn parse_content_range_start(val: &str) -> Option<u64> {
     start_str.trim().parse::<u64>().ok()
 }
 
-fn connect_with_timeout(
+fn connect_transport(
+    url: &ParsedHttpUrl,
+    policy: StreamTargetPolicy,
+    cancel: &AtomicBool,
+    #[cfg(all(test, windows))] tls_test_store: Option<&schannel::cert_store::CertStore>,
+) -> Result<StreamTransport, String> {
+    let tcp = connect_tcp_with_timeout(&url.host, url.port, policy, cancel)?;
+    match url.scheme {
+        HttpScheme::Http => Ok(StreamTransport::Plain(tcp)),
+        HttpScheme::Https => wrap_tls(
+            tcp,
+            &url.host,
+            cancel,
+            #[cfg(all(test, windows))]
+            tls_test_store,
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn wrap_tls(
+    tcp: TcpStream,
+    host: &str,
+    cancel: &AtomicBool,
+    #[cfg(test)] tls_test_store: Option<&schannel::cert_store::CertStore>,
+) -> Result<StreamTransport, String> {
+    use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
+    use schannel::tls_stream;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("HTTP stream cancelled".to_string());
+    }
+    // Use a full connect timeout during the TLS handshake (Windows reports socket timeouts as
+    // ErrorKind::TimedOut rather than WouldBlock, which MidHandshakeTlsStream treats as fatal),
+    // then drop back to HTTP_READ_POLL_SLICE for responsive cooperative cancellation during reads.
+    let _ = tcp.set_read_timeout(Some(HTTP_CONNECT_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(HTTP_CONNECT_TIMEOUT));
+
+    let cred = SchannelCred::builder()
+        .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
+        .acquire(Direction::Outbound)
+        .map_err(|e| format!("failed acquiring Windows SChannel TLS credentials: {e}"))?;
+
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
+    let mut builder = tls_stream::Builder::new();
+    builder.domain(host).use_sni(!is_ip_literal);
+    #[cfg(test)]
+    if let Some(store) = tls_test_store {
+        builder.cert_store(store.clone());
+    }
+
+    let tls = builder
+        .connect(cred, tcp)
+        .map_err(|e| format!("TLS handshake failed for '{host}': {e}"))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("HTTP stream cancelled".to_string());
+    }
+    let _ = tls.get_ref().set_read_timeout(Some(HTTP_READ_POLL_SLICE));
+    let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
+    Ok(StreamTransport::Tls(Box::new(tls)))
+}
+
+#[cfg(not(windows))]
+fn wrap_tls(
+    _tcp: TcpStream,
+    _host: &str,
+    _cancel: &AtomicBool,
+) -> Result<StreamTransport, String> {
+    Err("HTTPS streams are only supported on Windows (SChannel) in this build".to_string())
+}
+
+fn connect_tcp_with_timeout(
     host: &str,
     port: u16,
     policy: StreamTargetPolicy,
@@ -792,7 +962,7 @@ fn connect_with_timeout(
 }
 
 fn read_socket_cancellable(
-    stream: &mut TcpStream,
+    stream: &mut StreamTransport,
     out: &mut [u8],
     cancel: &AtomicBool,
 ) -> io::Result<usize> {
@@ -819,7 +989,7 @@ fn read_socket_cancellable(
 }
 
 fn send_get_and_read_headers(
-    mut stream: TcpStream,
+    mut stream: StreamTransport,
     url: &ParsedHttpUrl,
     range_start: Option<u64>,
     cancel: Arc<AtomicBool>,
@@ -2144,14 +2314,401 @@ pub fn parse_lpcm_params(
 
 #[cfg(test)]
 mod redirect_tests {
-    use super::ParsedHttpUrl;
+    use super::{HttpScheme, ParsedHttpUrl};
 
     #[test]
     fn resolve_redirect_strips_query_before_rfind_slash_o15() {
         let base =
             ParsedHttpUrl::parse("http://127.0.0.1:8080/music/stream?cb=http://a/b/c").unwrap();
         let next = base.resolve_redirect("track2.flac").unwrap();
+        assert_eq!(next.scheme, HttpScheme::Http);
         assert_eq!(next.path_and_query, "/music/track2.flac");
+    }
+
+    #[test]
+    fn resolve_redirect_preserves_https_and_rejects_downgrade() {
+        let base = ParsedHttpUrl::parse("https://cdn.example.com/audio/stream?x=1").unwrap();
+        assert_eq!(base.scheme, HttpScheme::Https);
+        assert_eq!(base.port, 443);
+        assert_eq!(base.host_header, "cdn.example.com");
+
+        let rel = base.resolve_redirect("part2.flac").unwrap();
+        assert_eq!(rel.scheme, HttpScheme::Https);
+        assert_eq!(rel.port, 443);
+        assert_eq!(rel.path_and_query, "/audio/part2.flac");
+
+        let abs = base.resolve_redirect("/v2/track.flac").unwrap();
+        assert_eq!(abs.scheme, HttpScheme::Https);
+        assert_eq!(abs.path_and_query, "/v2/track.flac");
+
+        let scheme_rel = base.resolve_redirect("//edge.example.com/t.flac").unwrap();
+        assert_eq!(scheme_rel.scheme, HttpScheme::Https);
+        assert_eq!(scheme_rel.host, "edge.example.com");
+        assert_eq!(scheme_rel.port, 443);
+
+        assert!(
+            base.resolve_redirect("http://insecure.example.com/t.flac")
+                .is_err()
+        );
+
+        let http_base = ParsedHttpUrl::parse("http://media.example.com/start").unwrap();
+        let upgraded = http_base
+            .resolve_redirect("https://cdn.example.com/t.flac")
+            .unwrap();
+        assert_eq!(upgraded.scheme, HttpScheme::Https);
+        assert_eq!(upgraded.port, 443);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tls_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use schannel::cert_context::{CertContext, KeySpec};
+    use schannel::cert_store::{CertStore, Memory};
+    use schannel::crypt_prov::ProviderType;
+    use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
+    use schannel::tls_stream;
+    use windows_sys::Win32::Security::Cryptography::{
+        AT_KEYEXCHANGE, CERT_X500_NAME_STR, CRYPT_ALGORITHM_IDENTIFIER, CRYPT_DELETEKEYSET,
+        CRYPT_INTEGER_BLOB, CRYPT_KEY_PROV_INFO, CRYPT_NEWKEYSET, CertCreateSelfSignCertificate,
+        CertFreeCertificateContext, CertStrToNameW, CryptAcquireContextW, CryptDestroyKey,
+        CryptGenKey, CryptReleaseContext, PROV_RSA_FULL, X509_ASN_ENCODING, szOID_RSA_SHA256RSA,
+    };
+
+    use super::{HttpBodyReader, StreamTargetPolicy, wrap_tls};
+
+    struct EphemeralKeyset(Vec<u16>);
+
+    impl Drop for EphemeralKeyset {
+        fn drop(&mut self) {
+            unsafe {
+                let mut unused = 0usize;
+                CryptAcquireContextW(
+                    &mut unused,
+                    self.0.as_ptr(),
+                    ptr::null(),
+                    PROV_RSA_FULL,
+                    CRYPT_DELETEKEYSET,
+                );
+            }
+        }
+    }
+
+    struct EphemeralTlsIdentity {
+        cert: CertContext,
+        _keyset: EphemeralKeyset,
+    }
+
+    impl EphemeralTlsIdentity {
+        fn new(common_name: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                "ap-tls-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let der = unsafe {
+                let mut prov = 0usize;
+                let ok = CryptAcquireContextW(
+                    &mut prov,
+                    name_w.as_ptr(),
+                    ptr::null(),
+                    PROV_RSA_FULL,
+                    CRYPT_NEWKEYSET,
+                );
+                assert_ne!(ok, 0, "CryptAcquireContextW failed");
+                let mut key = 0usize;
+                let ok = CryptGenKey(prov, AT_KEYEXCHANGE, 2048 << 16, &mut key);
+                assert_ne!(ok, 0, "CryptGenKey failed");
+
+                let dn_w: Vec<u16> = format!("CN={common_name}")
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let mut name_buf = [0u8; 512];
+                let mut name_len = name_buf.len() as u32;
+                let ok = CertStrToNameW(
+                    X509_ASN_ENCODING,
+                    dn_w.as_ptr(),
+                    CERT_X500_NAME_STR,
+                    ptr::null_mut(),
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                );
+                assert_ne!(ok, 0, "CertStrToNameW failed");
+
+                let subject = CRYPT_INTEGER_BLOB {
+                    cbData: name_len,
+                    pbData: name_buf.as_mut_ptr(),
+                };
+                let sig_alg = CRYPT_ALGORITHM_IDENTIFIER {
+                    pszObjId: szOID_RSA_SHA256RSA as *mut _,
+                    Parameters: std::mem::zeroed(),
+                };
+                let key_info = CRYPT_KEY_PROV_INFO {
+                    pwszContainerName: name_w.as_mut_ptr(),
+                    pwszProvName: ptr::null_mut(),
+                    dwProvType: PROV_RSA_FULL,
+                    dwFlags: 0,
+                    cProvParam: 0,
+                    rgProvParam: ptr::null_mut(),
+                    dwKeySpec: AT_KEYEXCHANGE,
+                };
+                let ctx = CertCreateSelfSignCertificate(
+                    0,
+                    &subject,
+                    0,
+                    &key_info,
+                    &sig_alg,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                );
+                assert!(!ctx.is_null(), "CertCreateSelfSignCertificate failed");
+                let der =
+                    std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize)
+                        .to_vec();
+                CertFreeCertificateContext(ctx);
+                CryptDestroyKey(key);
+                CryptReleaseContext(prov, 0);
+                der
+            };
+            let keyset = EphemeralKeyset(name_w);
+            let cert = CertContext::new(&der).expect("CertContext::new");
+            cert.set_key_prov_info()
+                .container(&name)
+                .type_(ProviderType::rsa_full())
+                .key_spec(KeySpec::key_exchange())
+                .silent(true)
+                .set()
+                .expect("set_key_prov_info");
+            Self {
+                cert,
+                _keyset: keyset,
+            }
+        }
+
+        fn trust_store(&self) -> CertStore {
+            let mut store = Memory::new().expect("Memory store");
+            store
+                .add_encoded_certificate(self.cert.to_der())
+                .expect("add_encoded_certificate");
+            store.into_store()
+        }
+
+        fn inbound_cred(&self) -> SchannelCred {
+            SchannelCred::builder()
+                .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
+                .cert(self.cert.clone())
+                .acquire(Direction::Inbound)
+                .expect("inbound SchannelCred")
+        }
+    }
+
+    fn read_http_request(stream: &mut impl Read) -> String {
+        let mut buf = Vec::with_capacity(512);
+        let mut tmp = [0u8; 256];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 4096 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn https_chunked_redirect_downgrade_resume_and_cert_validation() {
+        let id = EphemeralTlsIdentity::new("127.0.0.1");
+        let trust = id.trust_store();
+        let cred = id.inbound_cred();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i.wrapping_mul(37)) as u8).collect();
+        let payload_srv = payload.clone();
+        let cred_srv = cred.clone();
+
+        let srv = thread::spawn(move || {
+            // 1. Untrusted client connection (expected to fail TLS verify).
+            if let Ok((sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = tls_stream::Builder::new().accept(cred_srv.clone(), sock);
+            }
+
+            // 2. Hostname mismatch client connection (expected to fail TLS verify).
+            if let Ok((sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = tls_stream::Builder::new().accept(cred_srv.clone(), sock);
+            }
+
+            // 3. Valid HTTPS 302 relative redirect -> chunked 200 OK.
+            {
+                let (sock, _) = listener.accept().unwrap();
+                let mut tls = tls_stream::Builder::new()
+                    .accept(cred_srv.clone(), sock)
+                    .unwrap();
+                let _ = read_http_request(&mut tls);
+                tls.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /audio/chunked.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                let _ = tls.flush();
+            }
+            {
+                let (sock, _) = listener.accept().unwrap();
+                let mut tls = tls_stream::Builder::new()
+                    .accept(cred_srv.clone(), sock)
+                    .unwrap();
+                let req = read_http_request(&mut tls);
+                assert!(req.starts_with("GET /audio/chunked.bin HTTP/1.1"), "{req}");
+                let chunk1 = &payload_srv[..300];
+                let chunk2 = &payload_srv[300..];
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                tls.write_all(hdr.as_bytes()).unwrap();
+                write!(tls, "{:x}\r\n", chunk1.len()).unwrap();
+                tls.write_all(chunk1).unwrap();
+                write!(tls, "\r\n{:x}\r\n", chunk2.len()).unwrap();
+                tls.write_all(chunk2).unwrap();
+                tls.write_all(b"\r\n0\r\n\r\n").unwrap();
+                let _ = tls.flush();
+            }
+
+            // 4. HTTPS -> HTTP downgrade redirect (client must refuse before contacting HTTP).
+            {
+                let (sock, _) = listener.accept().unwrap();
+                let mut tls = tls_stream::Builder::new()
+                    .accept(cred_srv.clone(), sock)
+                    .unwrap();
+                let _ = read_http_request(&mut tls);
+                tls.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://example.com/downgrade.flac\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                let _ = tls.flush();
+            }
+
+            // 5. HTTPS Content-Length truncated halfway -> verified Range resume over TLS.
+            {
+                let (sock, _) = listener.accept().unwrap();
+                let mut tls = tls_stream::Builder::new()
+                    .accept(cred_srv.clone(), sock)
+                    .unwrap();
+                let _ = read_http_request(&mut tls);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                tls.write_all(hdr.as_bytes()).unwrap();
+                tls.write_all(&payload_srv[..400]).unwrap();
+                let _ = tls.flush();
+                // Drop socket without sending the remaining bytes or close_notify.
+            }
+            {
+                let (sock, _) = listener.accept().unwrap();
+                let mut tls = tls_stream::Builder::new().accept(cred_srv, sock).unwrap();
+                let req = read_http_request(&mut tls);
+                assert!(req.contains("Range: bytes=400-"), "{req}");
+                let rest = &payload_srv[400..];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 400-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    rest.len(),
+                    payload_srv.len() - 1,
+                    payload_srv.len()
+                );
+                tls.write_all(hdr.as_bytes()).unwrap();
+                tls.write_all(rest).unwrap();
+                let _ = tls.flush();
+            }
+        });
+
+        // 1. Default trust store rejects self-signed certificate.
+        let untrusted_err = HttpBodyReader::connect_inner(
+            &format!("https://127.0.0.1:{port}/start"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .err()
+        .expect("self-signed cert must be rejected without custom trust store");
+        assert!(
+            untrusted_err.contains("TLS handshake failed"),
+            "{untrusted_err}"
+        );
+
+        // 2. Hostname mismatch is rejected even when certificate is trusted.
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mismatch_err = wrap_tls(
+            tcp,
+            "wrong-host.test",
+            &AtomicBool::new(false),
+            Some(&trust),
+        )
+        .err()
+        .expect("hostname mismatch must be rejected");
+        assert!(
+            mismatch_err.contains("TLS handshake failed"),
+            "{mismatch_err}"
+        );
+
+        // 3. Trusted HTTPS redirect + chunked body returns exact bytes.
+        let mut r = HttpBodyReader::connect_inner(
+            &format!("https://127.0.0.1:{port}/start"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::new(AtomicBool::new(false)),
+            Some(trust.clone()),
+        )
+        .expect("trusted HTTPS redirect + chunked read should succeed");
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+
+        // 4. HTTPS -> HTTP downgrade redirect is refused.
+        let down_err = HttpBodyReader::connect_inner(
+            &format!("https://127.0.0.1:{port}/downgrade"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::new(AtomicBool::new(false)),
+            Some(trust.clone()),
+        )
+        .err()
+        .expect("HTTPS -> HTTP downgrade redirect must be refused");
+        assert!(down_err.contains("downgrade"), "{down_err}");
+
+        // 5. Truncated HTTPS Content-Length resumes cleanly over TLS with exact bytes.
+        let mut r = HttpBodyReader::connect_inner(
+            &format!("https://127.0.0.1:{port}/resume"),
+            None,
+            StreamTargetPolicy::AllowLoopback,
+            Arc::new(AtomicBool::new(false)),
+            Some(trust),
+        )
+        .expect("HTTPS Content-Length connect should succeed");
+        let mut resumed = Vec::new();
+        r.read_to_end(&mut resumed).unwrap();
+        assert_eq!(resumed, payload);
+
+        srv.join().unwrap();
     }
 }
 

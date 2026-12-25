@@ -66,7 +66,7 @@ design) and GENA eventing.
 | 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S | Done on `main` (post-v0.6.0) — `Next` advertised (v0.6.0) and embedded PNG `<iconList>` (32/48/256 px) served at `/icons/icon-*.png` |
 | 7 | Server-sent events at `/api/v1/events`, fed from the same state as GENA, so clients stop polling. | M | Done on `main` (post-v0.6.0) — authenticated SSE with capped stream slots, live peak refresh, and Web UI fallback |
 | 8 | Seek and previous over HTTP. | M | Done on `main` (post-v0.6.0) — `POST /api/v1/previous`, `POST /api/v1/seek`, local FLAC frame seek, UPnP seek/restart reuse, Web UI controls |
-| 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L | Open |
+| 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L | Done on `main` (post-v0.6.0) — Windows SChannel TLS 1.2/1.3 (`schannel 0.1.31`), redirect-scheme preservation, HTTPS→HTTP downgrade refusal, SSRF re-validation on every hop, and TLS `Range` resume |
 | 10 | Opt-in LAN listener (`--http-bind`) with pairing or token auth, then mDNS. This is the prerequisite for a phone remote or Home Assistant. | L | Deferred — Private-only firewall policy; no Public/remote access |
 
 **P2**: JSON library browse and queue, OpenHome services (Playlist, Product, Info, Time), a Home
