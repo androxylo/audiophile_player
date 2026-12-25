@@ -4,6 +4,14 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.6.1 — Deep-Review Hardening, Compact Web UI & Round-Trip Test Harness
+
+| | |
+|---|---|
+| 🛡️ **Engine, DSP, UPnP & HTTP hardening** | Fixed `FilterDb::load` malformed-entry retention, E3 fast-scan pre-cap and timeout consistency, `dsd128`/DSD rate guards, FLAC/WAV/Cue edge parsing, UPnP/HTTP stream redirect & SSRF hardening, control-server session & CSRF edge cases, and installer/tray robustness from deep code review (#28). |
+| 🎨 **Compact Web UI layout** | Removed the redundant "Now Playing" header line and compacted DAC, Mode, Peak, and Peak Source into a single horizontal metadata row. |
+| 🧪 **Round-trip, OpenAPI & corpus verification** | Added internal `audiophile-player-testkit` (`AP_CORPUS_DIR`), OpenAPI schema conformance tests, workspace clippy cleanups (`-D warnings`), and nightly extended verification workflow. |
+
 ## v0.6.0 — Windows Installer, Tray Mode & Web UI Hardening
 
 | | |

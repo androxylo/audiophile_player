@@ -3,8 +3,8 @@
 ;
 ; Inno Setup 6.3+ per-machine installer for Audiophile Player (Windows 10/11 x64).
 ; Build via CI or locally with:
-;   $env:AP_VERSION   = "0.6.0"
-;   $env:AP_STAGE_DIR = "C:\path\to\audiophile-player-v0.6.0-win-x64"
+;   $env:AP_VERSION   = "0.6.1"
+;   $env:AP_STAGE_DIR = "C:\path\to\audiophile-player-v0.6.1-win-x64"
 ;   iscc /Q installer\audiophile-player.iss
 ;
 ; Security & scope invariants:

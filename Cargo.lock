@@ -10,7 +10,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "audiophile-player"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-engine",
  "winresource",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-capture"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-output-win",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-control"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-source",
@@ -36,11 +36,11 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-core"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "audiophile-player-dsp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "realfft",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-engine"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-control",
  "audiophile-player-core",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-output-win"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-source",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-source"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-stream-protocol",
@@ -85,15 +85,15 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-stream-protocol"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "audiophile-player-testkit"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "audiophile-player-upnp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-control",
  "audiophile-player-core",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "audiophile-player-verify"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audiophile-player-core",
  "audiophile-player-dsp",
