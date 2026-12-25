@@ -22,13 +22,12 @@
       <button id="error-dismiss" type="button" class="btn-ghost" aria-label="Dismiss error">Dismiss</button>
     </div>
 
-    <section class="card now-playing-card" aria-labelledby="now-playing-heading">
-      <div class="section-head">
-        <h2 id="now-playing-heading">Now Playing</h2>
-        <span id="status-badge" class="badge paused">Paused (DAC released)</span>
-      </div>
+    <section class="card now-playing-card" aria-label="Now Playing">
       <div class="now-playing-body" aria-live="polite" aria-atomic="true">
-        <p id="track-title" class="track-title">Idle — DAC released</p>
+        <div class="track-header">
+          <p id="track-title" class="track-title">Idle — DAC released</p>
+          <span id="status-badge" class="badge paused">Paused (DAC released)</span>
+        </div>
         <p id="track-format" class="meta-line">DAC available to other exclusive players.</p>
         <div id="progress-row" class="progress-row" hidden>
           <input id="seek-slider" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek position">

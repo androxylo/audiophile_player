@@ -127,11 +127,24 @@ h2 {
   border-color: var(--warn);
 }
 
+.track-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+
+.track-header .badge {
+  flex-shrink: 0;
+}
+
 .track-title {
-  margin: 0 0 2px;
+  margin: 0;
   font-size: 1.05rem;
   font-weight: 600;
   word-break: break-word;
+  min-width: 0;
 }
 
 .meta-line {
@@ -171,8 +184,8 @@ h2 {
 
 .meta-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 14px;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.85fr) minmax(0, 2fr) minmax(0, 0.6fr);
+  gap: 8px 12px;
   margin-bottom: 10px;
 }
 
@@ -188,6 +201,7 @@ h2 {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .meta-value {
@@ -454,6 +468,10 @@ input[type="range"]:focus-visible {
 @media (max-width: 600px) {
   body {
     padding: 12px;
+  }
+
+  .track-header {
+    flex-wrap: wrap;
   }
 
   .meta-grid {
