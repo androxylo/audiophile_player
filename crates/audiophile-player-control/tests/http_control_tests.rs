@@ -775,6 +775,119 @@ fn rejects_unc_device_reserved_and_out_of_root_paths_on_browse_and_play() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_symlink_cycle_device_and_escape_are_rejected_on_browse_and_play() {
+    use std::os::unix::fs::symlink;
+
+    let dir = make_temp_music_dir("unix_sym_root");
+    let outside = make_temp_music_dir("unix_sym_outside");
+    let sub_target = outside.join("album");
+    fs::create_dir_all(&sub_target).unwrap();
+
+    // 1. Cyclic symlink pair inside music root.
+    let loop_a = dir.join("loop_a");
+    let loop_b = dir.join("loop_b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+
+    // 2. Symlink pointing at /dev/null disguised as a .flac file.
+    let dev_null_flac = dir.join("dev_null.flac");
+    symlink("/dev/null", &dev_null_flac).unwrap();
+
+    // 3. Symlinked subdirectory used in a lexical parent escape attempt.
+    let sublink = dir.join("sublink");
+    symlink(&sub_target, &sublink).unwrap();
+
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let (cookie, _) = login_and_get_cookie(server.addr(), &shared);
+    let port = server.addr().port();
+
+    let loop_a_str = loop_a.to_string_lossy().into_owned();
+    let loop_enc = url_encode(&loop_a_str);
+    let browse_loop = http_request(
+        server.addr(),
+        &format!(
+            "GET /api/v1/browse?dir={loop_enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_error_envelope(&browse_loop, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+    let play_loop = cookie_post(
+        server.addr(),
+        &cookie,
+        "/api/v1/play",
+        &format!(
+            r#"{{"order":"random","dir_token":{}}}"#,
+            JsonValue::from(loop_a_str.as_str()).to_compact_string()
+        ),
+    );
+    assert_error_envelope(&play_loop, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+    let play_file_loop = cookie_post(
+        server.addr(),
+        &cookie,
+        "/api/v1/play-file",
+        &format!(
+            r#"{{"file_token":{}}}"#,
+            JsonValue::from(loop_a_str.as_str()).to_compact_string()
+        ),
+    );
+    assert_error_envelope(&play_file_loop, "HTTP/1.1 403 Forbidden", "path_rejected");
+    assert_eq!(shared.take_pending_command(), None);
+
+    let dev_null_str = dev_null_flac.to_string_lossy().into_owned();
+    let play_dev_null = cookie_post(
+        server.addr(),
+        &cookie,
+        "/api/v1/play-file",
+        &format!(
+            r#"{{"file_token":{}}}"#,
+            JsonValue::from(dev_null_str.as_str()).to_compact_string()
+        ),
+    );
+    assert_error_envelope(&play_dev_null, "HTTP/1.1 403 Forbidden", "path_rejected");
+    assert_eq!(shared.take_pending_command(), None);
+
+    let outside_name = outside.file_name().unwrap().to_string_lossy();
+    let escape_via_sublink = sublink
+        .join("..")
+        .join("..")
+        .join(outside_name.as_ref())
+        .to_string_lossy()
+        .into_owned();
+    let outside_str = outside.to_string_lossy().into_owned();
+
+    for bad_dir in [escape_via_sublink.as_str(), outside_str.as_str()] {
+        let enc = url_encode(bad_dir);
+        let browse_resp = http_request(
+            server.addr(),
+            &format!(
+                "GET /api/v1/browse?dir={enc} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+            ),
+        );
+        assert_error_envelope(&browse_resp, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+        let play_resp = cookie_post(
+            server.addr(),
+            &cookie,
+            "/api/v1/play",
+            &format!(
+                r#"{{"order":"sequential","dir_token":{}}}"#,
+                JsonValue::from(bad_dir).to_compact_string()
+            ),
+        );
+        assert_error_envelope(&play_resp, "HTTP/1.1 403 Forbidden", "path_rejected");
+        assert_eq!(shared.take_pending_command(), None);
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn slow_idle_client_does_not_block_concurrent_status_or_shutdown_and_caps_8k_headers() {
     let dir = make_temp_music_dir("concurrency_caps");

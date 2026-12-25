@@ -676,23 +676,10 @@ pub fn open_cli_json_payload(pid: u32, url: &str) -> JsonValue {
     ])
 }
 
-/// Request a fresh single-use login URL from the running player and open it in the default browser.
-pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
-    let Some(rs) = RunStateFile::read_default() else {
-        return Err(CliError::instance(
-            "Audiophile Player is not running (run.json not found)",
-            "start it with `audiophile-player` or `scripts\\launch-audiophile-player.ps1`",
-        ));
-    };
-    if !is_pid_alive(rs.pid) {
-        return Err(CliError::instance(
-            format!(
-                "Audiophile Player is not running (stale run.json for PID {})",
-                rs.pid
-            ),
-            "start it with `audiophile-player`",
-        ));
-    }
+fn open_with_runner<F>(rs: &RunStateFile, open_browser: F) -> Result<JsonValue, CliError>
+where
+    F: FnOnce(&str) -> Result<(), CliError>,
+{
     let ui_url = match api_v1_request(&rs.url, &rs.token, "POST", "/api/v1/login-nonce", None) {
         Ok((200, val)) => val
             .get("ui_url")
@@ -722,9 +709,29 @@ pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
             "refusing to open unexpected Web UI login URL '{ui_url}'"
         )));
     }
-    open_url_in_browser(&ui_url)?;
+    open_browser(&ui_url)?;
+    Ok(open_cli_json_payload(rs.pid, &rs.url))
+}
+
+/// Request a fresh single-use login URL from the running player and open it in the default browser.
+pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
+    let Some(rs) = RunStateFile::read_default() else {
+        return Err(CliError::instance(
+            "Audiophile Player is not running (run.json not found)",
+            "start it with `audiophile-player` or `scripts\\launch-audiophile-player.ps1`",
+        ));
+    };
+    if !is_pid_alive(rs.pid) {
+        return Err(CliError::instance(
+            format!(
+                "Audiophile Player is not running (stale run.json for PID {})",
+                rs.pid
+            ),
+            "start it with `audiophile-player`",
+        ));
+    }
+    let out = open_with_runner(&rs, open_url_in_browser)?;
     if as_json {
-        let out = open_cli_json_payload(rs.pid, &rs.url);
         println!("{}", out.to_pretty_string());
     } else {
         println!("Opened Audiophile Player Web UI in browser ({}).", rs.url);
@@ -1269,5 +1276,111 @@ mod tests {
             &["--no-upnp".to_string(), "--no-capture".to_string()],
         );
         assert_eq!(merged, vec!["--ultimate"]);
+    }
+
+    #[test]
+    fn is_valid_login_ui_url_accepts_only_loopback_login_nonces() {
+        let nonce = "a".repeat(64);
+        assert!(is_valid_login_ui_url(&format!(
+            "http://127.0.0.1:8085/login?nonce={nonce}"
+        )));
+        assert!(is_valid_login_ui_url(&format!(
+            "http://localhost:8085/login?nonce={nonce}"
+        )));
+        assert!(is_valid_login_ui_url(
+            "http://127.0.0.1:65535/login?nonce=0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef"
+        ));
+
+        let bad_urls = [
+            format!("https://127.0.0.1:8085/login?nonce={nonce}"),
+            format!("http://evil.example:8085/login?nonce={nonce}"),
+            format!("http://127.0.0.1:0/login?nonce={nonce}"),
+            format!("http://127.0.0.1:8085/other?nonce={nonce}"),
+            format!("http://127.0.0.1:8085/login?nonce={}", "a".repeat(63)),
+            format!("http://127.0.0.1:8085/login?nonce={}", "a".repeat(65)),
+            format!("http://127.0.0.1:8085/login?nonce={}z", "a".repeat(63)),
+            "http://127.0.0.1:8085/login".to_string(),
+        ];
+        for bad in &bad_urls {
+            assert!(
+                !is_valid_login_ui_url(bad),
+                "expected invalid login URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_with_runner_exchanges_nonce_without_leaking_it_in_json() {
+        use audiophile_player_control::server::ControlServer;
+        use audiophile_player_control::state::SharedControl;
+        use std::sync::Arc;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ap_lifecycle_open_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let token = generate_api_token_hex().unwrap();
+        let shared = SharedControl::new(dir.clone(), "Test DAC");
+        shared.set_api_token(token.clone());
+        let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+        let port = server.addr().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let rs = RunStateFile {
+            pid: std::process::id(),
+            url: base_url.clone(),
+            ui_url: None,
+            token,
+            argv: vec![],
+            effective_options: JsonValue::obj(vec![]),
+            started_unix_s: 1_700_000_000,
+            version: "0.6.0".to_string(),
+        };
+
+        let mut captured_url: Option<String> = None;
+        let out = open_with_runner(&rs, |url| {
+            captured_url = Some(url.to_string());
+            Ok(())
+        })
+        .expect("open_with_runner should succeed with valid token");
+
+        let opened = captured_url.expect("browser closure must be invoked");
+        assert!(
+            is_valid_login_ui_url(&opened),
+            "captured URL failed validation: {opened}"
+        );
+        let expected_prefix = format!("{base_url}/login?nonce=");
+        let nonce = opened
+            .strip_prefix(&expected_prefix)
+            .expect("captured URL must target /login?nonce=");
+
+        assert_eq!(out.get("schema").and_then(JsonValue::as_str), Some("ap.open/1"));
+        assert_eq!(out.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(out.get("opened").and_then(JsonValue::as_bool), Some(true));
+        assert!(out.get("ui_url").is_none());
+        let compact = out.to_compact_string();
+        assert!(!compact.contains(nonce));
+        assert!(!compact.contains("nonce"));
+
+        // Wrong bearer token must fail and never invoke the browser opener.
+        let mut bad_rs = rs;
+        bad_rs.token = "0".repeat(64);
+        let mut called = false;
+        let err = open_with_runner(&bad_rs, |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert!(!called, "browser closure must not run on auth failure");
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2429,6 +2429,22 @@ impl WdmKsSink {
         self.run_wavert_pump(sample_rate_hz, wire_format, &mut pump)
     }
 
+    #[cfg(not(windows))]
+    pub fn play_block_stream<F, B>(
+        &mut self,
+        _sample_rate_hz: u32,
+        _wire_format: DacWireFormat,
+        _next_block: F,
+    ) -> Result<PlaybackStats, OutputError>
+    where
+        F: FnMut() -> B,
+        B: Into<StreamBlock>,
+    {
+        Err(OutputError::DeviceNotFound(
+            "WDM-KS is only supported on Windows".to_string(),
+        ))
+    }
+
     /// Stream bounded `InterleavedInt32Buffer` blocks like [`Self::play_block_stream`], handing
     /// consumed blocks to `recycle_block` so the real-time MMCSS WaveRT thread never frees large
     /// PCM buffers directly.
@@ -2448,6 +2464,24 @@ impl WdmKsSink {
         let mut pump = StreamingWaveRtPump::new(sample_rate_hz, wire_format, next_block)
             .with_recycler(recycle_block);
         self.run_wavert_pump(sample_rate_hz, wire_format, &mut pump)
+    }
+
+    #[cfg(not(windows))]
+    pub fn play_block_stream_with_recycler<F, B, R>(
+        &mut self,
+        _sample_rate_hz: u32,
+        _wire_format: DacWireFormat,
+        _next_block: F,
+        _recycle_block: R,
+    ) -> Result<PlaybackStats, OutputError>
+    where
+        F: FnMut() -> B,
+        B: Into<StreamBlock>,
+        R: FnMut(InterleavedInt32Buffer) + 'static,
+    {
+        Err(OutputError::DeviceNotFound(
+            "WDM-KS is only supported on Windows".to_string(),
+        ))
     }
 
     /// Empirically probe live WaveRT notification (`GET` vs `SET`) and hardware position

@@ -1,15 +1,15 @@
 # Productization: state, gaps and open paths
 
-Status: **exploration notes, not a roadmap.** Everything here is either verified against v0.5.0
+Status: **exploration notes, not a roadmap.** Verified against v0.6.0
 code (file references are relative to `crates/`) or marked *open*. Decisions belong to the maintainer.
 
-## 1. Where the product stands (v0.5.0, December 2026)
+## 1. Where the product stands (v0.6.0, December 2026)
 
 | Surface | State |
 |---|---|
-| Distribution | All 11 crates on crates.io. `cargo install audiophile-player --locked` builds from crates.io alone (checked with an empty `CARGO_HOME`, no git). Installer (`bootstrap.ps1`) and release zip still come from GitHub. |
-| Runtime | Windows 10/11 x64 only. The binary *compiles* on macOS/Linux and `help --json` works there, but `doctor` reports the OS as unsupported. |
-| Control | Two programmatic interfaces: stdio MCP (`audiophile-player mcp`, 23 tools) and the localhost HTTP API (below). There is also a UPnP AV renderer on the LAN. No GUI. |
+| Distribution | All 11 crates on crates.io (`cargo install audiophile-player --locked` works from crates.io alone). GitHub Releases ship the Windows Inno Setup installer (`audiophile-player-setup-v0.6.0-win-x64.exe`), portable zip, and `bootstrap.ps1` (all no-Setup paths remain supported permanently). |
+| Runtime | Windows 10/11 x64 only (includes native `--tray` mode). The binary *compiles* on macOS/Linux and `help --json` works there, but `doctor` reports the OS as unsupported. |
+| Control | Programmatic interfaces: stdio MCP (`audiophile-player mcp`, 23 tools) and the authenticated localhost HTTP API (`/api/v1`). Built-in single-page Web UI (Step 1) served on loopback via `audiophile-player open`. UPnP AV renderer on the LAN (SSRF-filtered; advertises `Next`). |
 | Sibling tools | `roomfir` (room-correction and crossover filters, feeds `[convolution]`), `mqa-detector` (read-only FLAC library audit, independent). Both on crates.io. |
 
 ## 2. HTTP interface review
@@ -51,23 +51,23 @@ design) and GENA eventing.
 
 **P0: fix before advertising an HTTP API**
 
-| # | Gap | Effort |
-|---|---|---|
-| 1 | `/action/*` and `/api/status` are unauthenticated. Any local process, including other users' processes, can control playback. Put them behind the token, using a session cookie for the HTML page, or retire them in favour of `/api/v1`. | M |
-| 2 | `SetAVTransportURI` and stream redirects have no destination filter. Any LAN host can make the player GET any `http://` URL, including loopback, which is a blind SSRF (`audiophile-player-source/src/http_stream.rs`). Block loopback and link-local by default. | S |
-| 3 | There are two status shapes (`/api/status` and `ap.status/1`) and neither has position or duration. Keep one schema. | S |
-| 4 | Errors are bare strings. Use `{ok, error:{code, message}}`, and give every response an `ap.*/1` schema tag. | S |
-| 5 | Names drift: `play_file` in MCP, `play-file` in HTTP. Publish OpenAPI for `/api/v1` and give MCP, HTTP and CLI one vocabulary. | S |
+| # | Gap | Effort | Status |
+|---|---|---|---|
+| 1 | `/action/*` and `/api/status` are unauthenticated. Any local process, including other users' processes, can control playback. Put them behind the token, using a session cookie for the HTML page, or retire them in favour of `/api/v1`. | M | Done in v0.6.0 |
+| 2 | `SetAVTransportURI` and stream redirects have no destination filter. Any LAN host can make the player GET any `http://` URL, including loopback, which is a blind SSRF (`audiophile-player-source/src/http_stream.rs`). Block loopback and link-local by default. | S | Done in v0.6.0 |
+| 3 | There are two status shapes (`/api/status` and `ap.status/1`) and neither has position or duration. Keep one schema. | S | Partial in v0.6.0 — single `ap.status/1` schema; position/duration remain for Step 2 |
+| 4 | Errors are bare strings. Use `{ok, error:{code, message}}`, and give every response an `ap.*/1` schema tag. | S | Done in v0.6.0 |
+| 5 | Names drift: `play_file` in MCP, `play-file` in HTTP. Publish OpenAPI for `/api/v1` and give MCP, HTTP and CLI one vocabulary. | S | Open |
 
 **P1**
 
-| # | Gap | Effort |
-|---|---|---|
-| 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S |
-| 7 | Server-sent events at `/api/v1/events`, fed from the same state as GENA, so clients stop polling. | M |
-| 8 | Seek and previous over HTTP. | M |
-| 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L |
-| 10 | Opt-in LAN listener (`--http-bind`) with pairing or token auth, then mDNS. This is the prerequisite for a phone remote or Home Assistant. | L |
+| # | Gap | Effort | Status |
+|---|---|---|---|
+| 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S | Partial in v0.6.0 — `Next` advertised; device icon open |
+| 7 | Server-sent events at `/api/v1/events`, fed from the same state as GENA, so clients stop polling. | M | Open — Step 2 |
+| 8 | Seek and previous over HTTP. | M | Open — Step 2 |
+| 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L | Open |
+| 10 | Opt-in LAN listener (`--http-bind`) with pairing or token auth, then mDNS. This is the prerequisite for a phone remote or Home Assistant. | L | Deferred — Private-only firewall policy; no Public/remote access |
 
 **P2**: JSON library browse and queue, OpenHome services (Playlist, Product, Info, Time), a Home
 Assistant integration, an opt-in CORS allowlist, and SSDP on IPv6 and multiple interfaces.
@@ -147,13 +147,13 @@ lines). It uses form posts to the unauthenticated `/action/*` routes and polls t
 `/api/status` every second. Each step below can be released on its own and leaves the player usable.
 **Only step 1 is specified in detail.** Later steps are re-planned after each release.
 
-| Step | Goal | Reach | Depends on |
-|---|---|---|---|
-| **1** | **Single-page UI on the authenticated `/api/v1`. Retire the unauthenticated routes.** | Same PC (loopback) | none |
-| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 |
-| 3 | LAN remote: opt-in `--http-bind`, pairing code to cookie, a mobile layout, mDNS `_audiophile._tcp` | Phone on the LAN | 2, P0 #2 |
-| 4 | Library: tag-based browse (artist, album) from the existing track DB, search, a queue | Phone on the LAN | 3 |
-| 5 | Settings and room correction: Ultimate Mode options, filter choice and convolution sets, using the same calls as the MCP `options_*` and `config_*` tools | Phone on the LAN | 4 |
+| Step | Goal | Reach | Depends on | Status |
+|---|---|---|---|---|
+| **1** | **Single-page UI on the authenticated `/api/v1`. Retire the unauthenticated routes.** | Same PC (loopback) | none | Done (v0.6.0) |
+| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 | Next |
+| 3 | LAN remote: opt-in `--http-bind`, pairing code to cookie, a mobile layout, mDNS `_audiophile._tcp` | Phone on the LAN | 2, P0 #2 | Open |
+| 4 | Library: tag-based browse (artist, album) from the existing track DB, search, a queue | Phone on the LAN | 3 | Open |
+| 5 | Settings and room correction: Ultimate Mode options, filter choice and convolution sets, using the same calls as the MCP `options_*` and `config_*` tools | Phone on the LAN | 4 | Open |
 
 ### Step 1 in detail: single-page UI on `/api/v1`
 

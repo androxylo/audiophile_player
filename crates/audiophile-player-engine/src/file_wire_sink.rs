@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Hardware-free [`FileWireSink`] implementing [`BlockStreamAudioSink`] (`PIPELINE_TESTS_REVIEW.md` L11).
+//! Hardware-free [`FileWireSink`] implementing [`BlockStreamAudioSink`].
 //!
 //! Writes the exact little-endian wire bytes produced by [`WaveRtFramePump::fill_slice`] (and
 //! [`WaveRtFramePump::fill_fade_out_slice`] exclusively on stop) to disk while recording per-segment

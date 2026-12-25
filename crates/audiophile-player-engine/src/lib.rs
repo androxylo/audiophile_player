@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Audiophile Player application library (`PIPELINE_TESTS_REVIEW.md` §4.1).
+//! Audiophile Player application library.
 //!
 //! Exposes the real engine, Ultimate Mode `W0..W4`, offline library scanner, prefetch buffer,
 //! filter database commands, diagnostics, and CLI contract so integration tests and verification

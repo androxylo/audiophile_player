@@ -1,6 +1,6 @@
 # Windows installer: implementation plan
 
-Status: implemented on `main` (target release: 0.6.0; Setup exe not yet tagged/published).
+Status: shipped in v0.6.0 (GitHub Release + crates.io).
 Audience: someone who has never opened a terminal. No AI agent needed.
 
 ## Decisions (made 2026-12-24)
