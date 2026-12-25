@@ -18,7 +18,7 @@ use audiophile_player_core::json::JsonValue;
 use crate::log::ActionLog;
 use crate::security::normalize_allowed_root;
 
-/// Maximum number of queued relative commands (`Next`) before additional clicks are dropped.
+/// Maximum number of queued relative commands (`Next`, `Previous`) before additional clicks are dropped.
 const MAX_QUEUED_COMMANDS: usize = 16;
 /// Maximum number of unconsumed single-use `/login?nonce=...` tokens retained in memory.
 const MAX_ACTIVE_LOGIN_NONCES: usize = 16;
@@ -81,6 +81,11 @@ pub enum ControlCommand {
     PlayStreamCapture(StreamCaptureRequest),
     /// Skip immediately (with smooth fade-out) to the next track in the active playback mode.
     Next,
+    /// Skip immediately (with smooth fade-out) to the previous track in history, or restart the
+    /// current track when history is empty.
+    Previous,
+    /// Seek playback within the current track to the given offset in milliseconds.
+    SeekMs(u64),
     /// Unified Pause/Stop from local Web UI / CLI: fade out cleanly, preempt any active UPnP
     /// playback, and release the WDM-KS DAC pin immediately.
     Pause,
@@ -335,6 +340,13 @@ impl SharedControl {
             ControlCommand::Next => {
                 st.log.push("Command: Next track");
             }
+            ControlCommand::Previous => {
+                st.log.push("Command: Previous track");
+            }
+            ControlCommand::SeekMs(ms) => {
+                st.log
+                    .push(format!("Command: Seek -> {:.3} s", (*ms as f64) / 1000.0));
+            }
             ControlCommand::Pause => {
                 st.log
                     .push("Command: Pause (stopping playback & releasing DAC driver)");
@@ -349,16 +361,16 @@ impl SharedControl {
         }
         let trip_sink_stop = !matches!(cmd, ControlCommand::Resume);
         match cmd {
-            // `Next` is a relative command: append it behind any pending `Play*` or earlier
-            // `Next` so rapid clicks advance multiple tracks and never drop a just-clicked
-            // `PlayFile` / `PlaySequential` / `PlayRandom`. If `Pause` is already queued,
-            // keep `Next` after `Pause` so pausing then skipping behaves consistently.
-            ControlCommand::Next => {
+            // `Next` and `Previous` are relative commands: append them behind any pending `Play*`
+            // or earlier relative clicks so rapid clicks step cleanly and never drop a
+            // just-clicked `PlayFile` / `PlaySequential` / `PlayRandom`. If `Pause` is already
+            // queued, keep them after `Pause` so pausing then skipping behaves consistently.
+            ControlCommand::Next | ControlCommand::Previous => {
                 if st.pending_commands.len() < MAX_QUEUED_COMMANDS {
-                    st.pending_commands.push_back(ControlCommand::Next);
+                    st.pending_commands.push_back(cmd);
                 }
             }
-            // Absolute commands (`Play*`, `Pause`, `Resume`) supersede earlier unconsumed commands.
+            // Absolute commands (`Play*`, `SeekMs`, `Pause`, `Resume`) supersede earlier unconsumed commands.
             other => {
                 st.pending_commands.clear();
                 st.pending_commands.push_back(other);

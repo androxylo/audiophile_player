@@ -1323,6 +1323,7 @@ where
         None,
         mode_label,
         duration_hint_s,
+        0.0,
         incoming_carryover,
         panic_backup_carry,
         had_pending_prev_end,
@@ -1350,6 +1351,7 @@ pub(crate) fn stream_track_ultimate_with_w2_hook<S, F, H>(
     upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     duration_hint_s: Option<f64>,
+    position_offset_s: f64,
     incoming_carryover: &mut Option<GaplessCarryover>,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     had_pending_prev_end: &mut bool,
@@ -1376,6 +1378,7 @@ where
         upnp_transport_gen,
         mode_label,
         duration_hint_s,
+        position_offset_s,
         incoming_carryover,
         panic_backup_carry,
         had_pending_prev_end,
@@ -1400,6 +1403,7 @@ fn stream_track_ultimate_inner<S, F>(
     upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     duration_hint_s: Option<f64>,
+    position_offset_s: f64,
     incoming_carryover: &mut Option<GaplessCarryover>,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     had_pending_prev_end: &mut bool,
@@ -1453,9 +1457,15 @@ where
         None
     };
 
-    // --- M3 Early Short-Track Check (< 30 s known from header / DIDL) ---
-    let header_short = total_duration_s
-        .is_some_and(|d| d.is_finite() && d < f64::from(ULTIMATE_LOOKAHEAD_SECONDS));
+    // --- M3 Early Short-Track Check (< 30 s remaining from header / DIDL) ---
+    let safe_offset_s = if position_offset_s.is_finite() && position_offset_s > 0.0 {
+        position_offset_s
+    } else {
+        0.0
+    };
+    let header_short = total_duration_s.is_some_and(|d| {
+        d.is_finite() && (d - safe_offset_s).max(0.0) < f64::from(ULTIMATE_LOOKAHEAD_SECONDS)
+    });
     if header_short {
         return stream_short_track_normal(
             pipeline,
@@ -1472,6 +1482,7 @@ where
             upnp_transport_gen,
             mode_label,
             total_duration_s,
+            safe_offset_s,
             incoming_carryover,
             panic_backup_carry,
             had_pending_prev_end,
@@ -1558,10 +1569,15 @@ where
         }
     };
 
-    // --- M3 Runtime Short-Track Check (e.g. total_samples == 0 header with < 30 s body) ---
+    // --- M3 Runtime Short-Track Check (e.g. total_samples == 0 header or seek into last < 30 s) ---
     let max_window_frames = u64::from(spec.sample_rate_hz) * u64::from(ULTIMATE_LOOKAHEAD_SECONDS);
     if hit_eof_in_w0 && w0_frames < max_window_frames {
         let actual_dur_s = w0_frames as f64 / f64::from(spec.sample_rate_hz.max(1));
+        let short_dur_s = if safe_offset_s > 0.0 {
+            total_duration_s.or(Some(safe_offset_s + actual_dur_s))
+        } else {
+            Some(actual_dur_s)
+        };
         return stream_short_track_normal(
             pipeline,
             buf,
@@ -1576,7 +1592,8 @@ where
             upnp_next_gen,
             upnp_transport_gen,
             mode_label,
-            Some(actual_dur_s),
+            short_dur_s,
+            safe_offset_s,
             incoming_carryover,
             panic_backup_carry,
             had_pending_prev_end,
@@ -1972,6 +1989,7 @@ where
             mode_label,
             report: session.report().clone(),
             total_duration_s,
+            position_offset_s: safe_offset_s,
             had_gapless_carryover,
         },
     ) {
@@ -2871,6 +2889,7 @@ fn stream_short_track_normal<S, F>(
     upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
+    position_offset_s: f64,
     incoming_carryover: &mut Option<GaplessCarryover>,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     had_pending_prev_end: &mut bool,
@@ -3300,6 +3319,7 @@ where
             mode_label,
             report: session.report().clone(),
             total_duration_s,
+            position_offset_s,
             had_gapless_carryover,
         },
     ) {

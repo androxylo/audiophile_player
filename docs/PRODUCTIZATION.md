@@ -65,7 +65,7 @@ design) and GENA eventing.
 |---|---|---|---|
 | 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S | Partial in v0.6.0 — `Next` advertised; device icon open |
 | 7 | Server-sent events at `/api/v1/events`, fed from the same state as GENA, so clients stop polling. | M | Done on `main` (post-v0.6.0) — authenticated SSE with capped stream slots, live peak refresh, and Web UI fallback |
-| 8 | Seek and previous over HTTP. | M | Open — Step 2 |
+| 8 | Seek and previous over HTTP. | M | Done on `main` (post-v0.6.0) — `POST /api/v1/previous`, `POST /api/v1/seek`, local FLAC frame seek, UPnP seek/restart reuse, Web UI controls |
 | 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L | Open |
 | 10 | Opt-in LAN listener (`--http-bind`) with pairing or token auth, then mDNS. This is the prerequisite for a phone remote or Home Assistant. | L | Deferred — Private-only firewall policy; no Public/remote access |
 
@@ -150,7 +150,7 @@ lines). It uses form posts to the unauthenticated `/action/*` routes and polls t
 | Step | Goal | Reach | Depends on | Status |
 |---|---|---|---|---|
 | **1** | **Single-page UI on the authenticated `/api/v1`. Retire the unauthenticated routes.** | Same PC (loopback) | none | Done (v0.6.0) |
-| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 | In progress — `position_s`/`duration_s`, progress bar, and SSE `/api/v1/events` done on `main`; seek/previous remain |
+| 2 | Live updates: server-sent events at `/api/v1/events` (replaces polling), position and duration, seek and previous | Same PC | 1 | Done on `main` (post-v0.6.0) — SSE `/api/v1/events`, `position_s`/`duration_s`, Previous button, and interactive seek slider |
 | 3 | LAN remote: opt-in `--http-bind`, pairing code to cookie, a mobile layout, mDNS `_audiophile._tcp` | Phone on the LAN | 2, P0 #2 | Open |
 | 4 | Library: tag-based browse (artist, album) from the existing track DB, search, a queue | Phone on the LAN | 3 | Open |
 | 5 | Settings and room correction: Ultimate Mode options, filter choice and convolution sets, using the same calls as the MCP `options_*` and `config_*` tools | Phone on the LAN | 4 | Open |

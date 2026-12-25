@@ -9,6 +9,7 @@
 //!   -> Native Rust `WDM-KS` WaveRT `play_block_stream` (zero Windows mixer, Audirvana-friendly Pause)
 //!   -> Decoupled Localhost HTTP Control UI (`audiophile-player-control`, safe port 8085+).
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -81,6 +82,9 @@ const STREAM_CAPTURE_PREBUFFER_MS: usize = 750;
 /// never accumulates into a 24–30 s queue (Review #8 B4).
 const STREAM_CAPTURE_MAX_BUFFERED: Duration = Duration::from_secs(3);
 
+/// Maximum number of previously played local tracks retained for `Previous`.
+const MAX_TRACK_HISTORY: usize = 64;
+
 /// Target output frames per streaming DSP chunk (`65,536` = exact 1 UPOLS FFT partition,
 /// `~171 ms` @ 384 kHz / `~186 ms` @ 352.8 kHz). Eliminates multi-second monolithic DSP gulps
 /// at `8x–48x` upsampling ratios and keeps end-of-pipeline buffer fill `> 99%` across all rates.
@@ -141,6 +145,12 @@ enum PlayDirective {
     /// Play `track` once (replaying the track paused mid-play), then continue seamlessly into `then`.
     ResumeThen {
         track: PathBuf,
+        then: Box<PlayDirective>,
+    },
+    /// Play `track` once starting at `seek_offset_ms`, then continue into `then`.
+    SeekThen {
+        track: PathBuf,
+        seek_offset_ms: u64,
         then: Box<PlayDirective>,
     },
 }
@@ -258,6 +268,10 @@ struct EngineState<'a> {
     /// Path from the most recent `TrackStart` started/skipped by the consumer (or the last
     /// attempted path when an error-threshold auto-pause occurred).
     last_started_track: Option<PathBuf>,
+    /// Bounded stack of previously played tracks for `ControlCommand::Previous`.
+    history: VecDeque<PathBuf>,
+    /// Prevents the next `record_anchor` after popping `Previous` from pushing back onto history.
+    suppress_next_history_push: bool,
     /// Track that was actively playing when paused manually (or on output error) so clicking
     /// `Resume` replays that track and seamlessly continues the active mode. `None` after
     /// `EndOfQueue` / `FatalError` / `ErrorThresholdPause`.
@@ -308,8 +322,8 @@ fn effective_valid_bits(valid_bits: u16, bits_per_sample: u16) -> u16 {
 }
 
 impl PlayDirective {
-    /// True for multi-track directives (`Random`, `Sequential`, `ResumeThen`) where a `Next`
-    /// arriving before Track 1 starts should skip Track 1 rather than replaying it (E9).
+    /// True for multi-track directives (`Random`, `Sequential`, `ResumeThen`, `SeekThen`) where a
+    /// `Next` arriving before Track 1 starts should skip Track 1 rather than replaying it (E9).
     fn awaits_first_track(&self) -> bool {
         !matches!(
             self,
@@ -317,6 +331,14 @@ impl PlayDirective {
                 | PlayDirective::UpnpStream { .. }
                 | PlayDirective::StreamCapture { .. }
         )
+    }
+
+    fn unwrap_then(self) -> Self {
+        match self {
+            PlayDirective::ResumeThen { then, .. }
+            | PlayDirective::SeekThen { then, .. } => *then,
+            other => other,
+        }
     }
 }
 
@@ -371,6 +393,8 @@ impl<'a> EngineState<'a> {
             active_epoch: initial_epoch,
             last_play: initial_dir,
             last_started_track: None,
+            history: VecDeque::new(),
+            suppress_next_history_push: false,
             resume_track: None,
             paused_at_end_of_queue: false,
             paused_upnp_gen: None,
@@ -399,10 +423,7 @@ impl<'a> EngineState<'a> {
     /// Re-render `track` under the active directive after a deferred DAC capability probe updates
     /// the target sample rate / wire format (Review #9 E2).
     fn rerender_current_track(&mut self, track: PathBuf) {
-        let base_play = match self.last_play.clone() {
-            PlayDirective::ResumeThen { then, .. } => *then,
-            other => other,
-        };
+        let base_play = self.last_play.clone().unwrap_then();
         match base_play {
             PlayDirective::Random { root } => {
                 self.start_directive(
@@ -435,7 +456,7 @@ impl<'a> EngineState<'a> {
             PlayDirective::StreamCapture { request } => {
                 self.start_directive(PlayDirective::StreamCapture { request }, true);
             }
-            PlayDirective::ResumeThen { .. } => unreachable!(),
+            PlayDirective::ResumeThen { .. } | PlayDirective::SeekThen { .. } => unreachable!(),
         }
     }
 
@@ -446,6 +467,17 @@ impl<'a> EngineState<'a> {
     }
 
     fn record_anchor(&mut self, path: PathBuf) {
+        if !self.suppress_next_history_push {
+            if let Some(prev) = self.last_started_track.as_ref() {
+                if prev != &path && self.history.back() != Some(prev) {
+                    if self.history.len() >= MAX_TRACK_HISTORY {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(prev.clone());
+                }
+            }
+        }
+        self.suppress_next_history_push = false;
         self.last_started_track = Some(path);
         self.pending_flush_skips = 0;
         self.awaiting_post_skip_start = false;
@@ -471,6 +503,8 @@ impl<'a> EngineState<'a> {
         let ep = self.buf.reset_and_flush();
         if reset_started_track {
             self.last_started_track = None;
+            self.history.clear();
+            self.suppress_next_history_push = false;
         }
         self.resume_track = None;
         self.paused_at_end_of_queue = false;
@@ -491,16 +525,10 @@ impl<'a> EngineState<'a> {
 
     /// Re-anchor `self.last_play` to a fresh `Sequential` cursor after `last_started_track` (E9).
     fn reanchor_last_play(&mut self, skip_count: usize) -> PlayDirective {
-        match self.last_play.clone() {
+        match self.last_play.clone().unwrap_then() {
             PlayDirective::Sequential {
                 root, folder_only, ..
             } => self.sequential_after_last_started(root, folder_only, skip_count),
-            PlayDirective::ResumeThen { then, .. } => match *then {
-                PlayDirective::Sequential {
-                    root, folder_only, ..
-                } => self.sequential_after_last_started(root, folder_only, skip_count),
-                other => other,
-            },
             other => other,
         }
     }
@@ -674,7 +702,7 @@ impl<'a> EngineState<'a> {
                 // From SingleFile, advance sequentially to the next file in that folder only,
                 // anchoring `last_started_track = Some(file)` so a rapid second `Next` skips
                 // further forward instead of jumping back to the first file in the folder.
-                if let PlayDirective::SingleFile { file } = self.last_play.clone() {
+                if let PlayDirective::SingleFile { file } = self.last_play.clone().unwrap_then() {
                     let parent = file
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
@@ -733,6 +761,145 @@ impl<'a> EngineState<'a> {
                 self.just_skipped_track = true;
                 DispatchOutcome::Applied
             }
+            ControlCommand::Previous => {
+                let base_play = self.last_play.clone().unwrap_then();
+                if matches!(base_play, PlayDirective::StreamCapture { .. }) {
+                    return DispatchOutcome::Rejected;
+                }
+                if let PlayDirective::UpnpStream { mut request } = base_play {
+                    if let Some(upnp) = self.upnp_state.as_deref() {
+                        if let Some(restarted) = upnp.engine_seek_current(0.0) {
+                            self.start_directive(
+                                PlayDirective::UpnpStream { request: restarted },
+                                true,
+                            );
+                            return DispatchOutcome::Applied;
+                        }
+                        return DispatchOutcome::Rejected;
+                    }
+                    request.seek_offset_s = None;
+                    request.prefetched_next_gen = None;
+                    self.start_directive(PlayDirective::UpnpStream { request }, true);
+                    return DispatchOutcome::Applied;
+                }
+                let target = self
+                    .history
+                    .pop_back()
+                    .or_else(|| self.last_started_track.clone())
+                    .or_else(|| self.resume_track.clone())
+                    .or_else(|| match &base_play {
+                        PlayDirective::SingleFile { file } => Some(file.clone()),
+                        _ => None,
+                    });
+                let Some(track) = target else {
+                    return DispatchOutcome::Rejected;
+                };
+                println!("  [previous] Returning to '{}'...", track.display());
+                let _ = io::stdout().flush();
+                self.suppress_next_history_push = true;
+                self.last_started_track = Some(track.clone());
+                match base_play {
+                    PlayDirective::Random { root } => {
+                        self.start_directive(
+                            PlayDirective::ResumeThen {
+                                track,
+                                then: Box::new(PlayDirective::Random { root }),
+                            },
+                            false,
+                        );
+                    }
+                    PlayDirective::Sequential {
+                        root, folder_only, ..
+                    } => {
+                        let after = self.sequential_after_last_started(root, folder_only, 0);
+                        self.start_directive(
+                            PlayDirective::ResumeThen {
+                                track,
+                                then: Box::new(after),
+                            },
+                            false,
+                        );
+                    }
+                    PlayDirective::SingleFile { .. } => {
+                        self.start_directive(PlayDirective::SingleFile { file: track }, false);
+                    }
+                    PlayDirective::UpnpStream { .. }
+                    | PlayDirective::StreamCapture { .. }
+                    | PlayDirective::ResumeThen { .. }
+                    | PlayDirective::SeekThen { .. } => unreachable!(),
+                }
+                DispatchOutcome::Applied
+            }
+            ControlCommand::SeekMs(position_ms) => {
+                if self.is_paused {
+                    return DispatchOutcome::Rejected;
+                }
+                let base_play = self.last_play.clone().unwrap_then();
+                if matches!(base_play, PlayDirective::StreamCapture { .. }) {
+                    self.shared.record_action(
+                        "Seek ignored: exclusive live stream cannot be seeked",
+                    );
+                    return DispatchOutcome::Rejected;
+                }
+                let target_s = (position_ms as f64) / 1000.0;
+                if let PlayDirective::UpnpStream { mut request } = base_play {
+                    if let Some(upnp) = self.upnp_state.as_deref() {
+                        if let Some(seek_req) = upnp.engine_seek_current(target_s) {
+                            self.start_directive(
+                                PlayDirective::UpnpStream { request: seek_req },
+                                true,
+                            );
+                            return DispatchOutcome::Applied;
+                        }
+                        return DispatchOutcome::Rejected;
+                    }
+                    request.seek_offset_s = (position_ms > 0).then_some(target_s);
+                    request.prefetched_next_gen = None;
+                    self.start_directive(PlayDirective::UpnpStream { request }, true);
+                    return DispatchOutcome::Applied;
+                }
+                let Some(track) = self
+                    .last_started_track
+                    .clone()
+                    .or_else(|| match &base_play {
+                        PlayDirective::SingleFile { file } => Some(file.clone()),
+                        _ => None,
+                    })
+                else {
+                    return DispatchOutcome::Rejected;
+                };
+                println!(
+                    "  [seek] Seeking '{}' to {:.3} s...",
+                    track.display(),
+                    target_s
+                );
+                let _ = io::stdout().flush();
+                let then = match base_play {
+                    PlayDirective::Random { root } => PlayDirective::Random { root },
+                    PlayDirective::Sequential {
+                        root, folder_only, ..
+                    } => {
+                        self.last_started_track = Some(track.clone());
+                        self.sequential_after_last_started(root, folder_only, 0)
+                    }
+                    PlayDirective::SingleFile { .. } => {
+                        PlayDirective::SingleFile { file: track.clone() }
+                    }
+                    PlayDirective::UpnpStream { .. }
+                    | PlayDirective::StreamCapture { .. }
+                    | PlayDirective::ResumeThen { .. }
+                    | PlayDirective::SeekThen { .. } => unreachable!(),
+                };
+                self.start_directive(
+                    PlayDirective::SeekThen {
+                        track,
+                        seek_offset_ms: position_ms,
+                        then: Box::new(then),
+                    },
+                    false,
+                );
+                DispatchOutcome::Applied
+            }
             ControlCommand::Pause | ControlCommand::PauseUpnp => {
                 let from_upnp = matches!(cmd, ControlCommand::PauseUpnp);
                 let was_playing = !self.is_paused;
@@ -779,10 +946,7 @@ impl<'a> EngineState<'a> {
                 if !self.is_paused {
                     return DispatchOutcome::Rejected;
                 }
-                let base_play = match self.last_play.clone() {
-                    PlayDirective::ResumeThen { then, .. } => *then,
-                    other => other,
-                };
+                let base_play = self.last_play.clone().unwrap_then();
                 match base_play {
                     PlayDirective::StreamCapture { request } => {
                         if self.try_resume_running_capture(&request) {
@@ -862,7 +1026,7 @@ impl<'a> EngineState<'a> {
                         }
                         DispatchOutcome::Applied
                     }
-                    PlayDirective::ResumeThen { .. } => unreachable!(),
+                    PlayDirective::ResumeThen { .. } | PlayDirective::SeekThen { .. } => unreachable!(),
                 }
             }
         }
@@ -1933,6 +2097,7 @@ fn publish_track_start_ui(
     mode_label: PlayModeLabel,
     report: &audiophile_player_dsp::pipeline::PipelineReport,
     total_duration_s: Option<f64>,
+    stream_position_offset_s: f64,
 ) {
     let backend_label = shared.output_backend();
     let fmt_str = report.format_summary_with_backend(total_duration_s, &backend_label);
@@ -1984,7 +2149,11 @@ fn publish_track_start_ui(
     }
     let _ = io::stdout().flush();
     shared.record_action(report.log_line());
-    let mut position_offset_s = 0.0;
+    let mut position_offset_s = if stream_position_offset_s.is_finite() && stream_position_offset_s > 0.0 {
+        stream_position_offset_s
+    } else {
+        0.0
+    };
     if mode_label == PlayModeLabel::UpnpRenderer {
         if let Some(upnp) = upnp_state {
             if let Some(uri) = upnp_uri {
@@ -2201,6 +2370,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 mode_label,
                 report,
                 total_duration_s,
+                position_offset_s,
                 had_gapless_carryover: _,
             } = start_ev
             else {
@@ -2265,6 +2435,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 mode_label,
                 &report,
                 total_duration_s,
+                position_offset_s,
             );
             if mode_label == PlayModeLabel::UpnpRenderer && upnp_next_gen.is_some() {
                 if let Some(ref uri) = upnp_uri {
@@ -2312,6 +2483,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                 mode_label: next_mode,
                                 report: next_rep,
                                 total_duration_s: next_dur,
+                                position_offset_s: next_offset_s,
                                 had_gapless_carryover: _,
                             } = ev
                             {
@@ -2325,6 +2497,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                     next_mode,
                                     &next_rep,
                                     next_dur,
+                                    next_offset_s,
                                 );
                                 let upnp_tx = if next_mode == PlayModeLabel::UpnpRenderer
                                     && next_gen.is_some()
@@ -2385,6 +2558,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         mode_label: next_mode,
                         report: next_rep,
                         total_duration_s: next_dur,
+                        position_offset_s: next_offset_s,
                         had_gapless_carryover: _,
                     } = ev
                     {
@@ -2398,6 +2572,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                             next_mode,
                             &next_rep,
                             next_dur,
+                            next_offset_s,
                         );
                         let upnp_tx =
                             if next_mode == PlayModeLabel::UpnpRenderer && next_gen.is_some() {
@@ -2871,6 +3046,7 @@ fn run_capture_directive(
                             None,
                             PlayModeLabel::StreamCapture,
                             None,
+                            0.0,
                             g,
                             backup,
                             true,
@@ -3177,7 +3353,7 @@ fn producer_loop_inner(ctx: ProducerCtx) {
             continue;
         }
 
-        let (directive, resumed_first) = match directive {
+        let (directive, resumed_first, seek_offset_ms) = match directive {
             PlayDirective::ResumeThen { track, then } => {
                 if resume_once_consumed_epoch != Some(epoch) {
                     resume_once_consumed_epoch = Some(epoch);
@@ -3190,12 +3366,36 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                     if mode_label == PlayModeLabel::Random {
                         last_random = Some(track.clone());
                     }
-                    (*then, Some((track, mode_label)))
+                    (*then, Some((track, mode_label)), 0)
                 } else {
-                    (*then, None)
+                    (*then, None, 0)
                 }
             }
-            other => (other, None),
+            PlayDirective::SeekThen {
+                track,
+                seek_offset_ms,
+                then,
+            } => {
+                if resume_once_consumed_epoch != Some(epoch) {
+                    resume_once_consumed_epoch = Some(epoch);
+                    let mode_label = match *then {
+                        PlayDirective::Sequential { .. } => PlayModeLabel::Sequential,
+                        PlayDirective::Random { .. } => PlayModeLabel::Random,
+                        PlayDirective::SingleFile { .. } => PlayModeLabel::SingleFile,
+                        _ => PlayModeLabel::Random,
+                    };
+                    if mode_label == PlayModeLabel::Random {
+                        last_random = Some(track.clone());
+                    }
+                    if matches!(*then, PlayDirective::SingleFile { .. }) {
+                        single_consumed_epoch = Some(epoch);
+                    }
+                    (*then, Some((track, mode_label)), seek_offset_ms)
+                } else {
+                    (*then, None, 0)
+                }
+            }
+            other => (other, None, 0),
         };
 
         let is_single_file = matches!(directive, PlayDirective::SingleFile { .. });
@@ -3225,7 +3425,8 @@ fn producer_loop_inner(ctx: ProducerCtx) {
             match directive {
                 PlayDirective::UpnpStream { .. }
                 | PlayDirective::StreamCapture { .. }
-                | PlayDirective::ResumeThen { .. } => unreachable!(),
+                | PlayDirective::ResumeThen { .. }
+                | PlayDirective::SeekThen { .. } => unreachable!(),
                 PlayDirective::Random { ref root } => {
                     let pre_picked = pending_random_next
                         .take()
@@ -3323,7 +3524,8 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                 PlayDirective::SingleFile { .. }
                 | PlayDirective::UpnpStream { .. }
                 | PlayDirective::StreamCapture { .. }
-                | PlayDirective::ResumeThen { .. } => None,
+                | PlayDirective::ResumeThen { .. }
+                | PlayDirective::SeekThen { .. } => None,
             }
         } else {
             None
@@ -3343,6 +3545,7 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                     &cancel_flag,
                     &mut prescanner,
                     mode_label,
+                    (seek_offset_ms as f64) / 1000.0,
                     g,
                     backup,
                     !is_single_file,
@@ -3434,6 +3637,7 @@ fn dispatch_ultimate_source<S, F>(
     upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
+    position_offset_s: f64,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -3466,6 +3670,7 @@ where
         upnp_transport_gen,
         mode_label,
         total_duration_s,
+        position_offset_s,
         &mut gapless.carried_tail,
         panic_backup_carry,
         &mut gapless.pending_track_end,
@@ -3523,6 +3728,7 @@ fn stream_single_track(
     epoch_cancel: &Arc<AtomicBool>,
     prescanner: &mut NextTrackPreScanner,
     mode_label: PlayModeLabel,
+    seek_offset_s: f64,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -3574,7 +3780,45 @@ fn stream_single_track(
         .total_frames()
         .map(|f| f as f64 / spec.sample_rate_hz as f64);
 
+    let mut actual_offset_s = 0.0;
+    if seek_offset_s.is_finite() && seek_offset_s > 0.0 {
+        let clamped_s = match total_duration_s {
+            Some(dur) if dur.is_finite() && dur > 0.0 => seek_offset_s.min(dur),
+            _ => seek_offset_s,
+        };
+        let skip_frames = (clamped_s * f64::from(spec.sample_rate_hz)).round().max(0.0) as u64;
+        if skip_frames > 0 {
+            match source.skip_frames(skip_frames, Some(epoch_cancel)) {
+                Ok(skipped) => {
+                    actual_offset_s = (skipped as f64) / f64::from(spec.sample_rate_hz.max(1));
+                }
+                Err(err) => {
+                    if ctx.ctrl.epoch() != epoch || epoch_cancel.load(Ordering::Acquire) {
+                        return (TrackStreamOutcome::Aborted, None, false);
+                    }
+                    return (
+                        TrackStreamOutcome::Failed(format!(
+                            "Failed seeking '{}': {err}",
+                            chosen.display()
+                        )),
+                        None,
+                        false,
+                    );
+                }
+            }
+            if source.is_eof() {
+                return (TrackStreamOutcome::Played, None, false);
+            }
+        }
+    }
+
     if let Some(ref ult) = ctx.ultimate_ctx {
+        // Avoid caching/learning partial-track metrics when playback started mid-track.
+        let cache_path = if actual_offset_s > 0.0 {
+            None
+        } else {
+            Some(chosen)
+        };
         return dispatch_ultimate_source(
             ctx,
             ult,
@@ -3582,16 +3826,17 @@ fn stream_single_track(
             || ctx.ctrl.epoch() != epoch,
             &mut source,
             chosen,
-            Some(chosen),
+            cache_path,
             next_local_track.map(|p| (p, epoch_cancel, prescanner)),
             None,
             None,
             None,
             mode_label,
             total_duration_s,
+            actual_offset_s,
             gapless,
             panic_backup_carry,
-            gapless_carryover,
+            gapless_carryover && actual_offset_s == 0.0,
         );
     }
 
@@ -3605,9 +3850,10 @@ fn stream_single_track(
         None,
         mode_label,
         total_duration_s,
+        actual_offset_s,
         gapless,
         panic_backup_carry,
-        gapless_carryover,
+        gapless_carryover && actual_offset_s == 0.0,
     )
 }
 
@@ -3693,6 +3939,11 @@ fn stream_upnp_request(
                 req.transport_gen,
                 PlayModeLabel::UpnpRenderer,
                 seg_duration,
+                if seg_idx == 0 {
+                    req.seek_offset_s.unwrap_or(0.0)
+                } else {
+                    0.0
+                },
                 gapless,
                 panic_backup_carry,
                 true,
@@ -3708,6 +3959,11 @@ fn stream_upnp_request(
                 req.transport_gen,
                 PlayModeLabel::UpnpRenderer,
                 seg_duration,
+                if seg_idx == 0 {
+                    req.seek_offset_s.unwrap_or(0.0)
+                } else {
+                    0.0
+                },
                 gapless,
                 panic_backup_carry,
                 true,
@@ -3752,6 +4008,7 @@ fn stream_open_audio_source<S: AudioBlockSource>(
     upnp_transport_gen: Option<u64>,
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
+    position_offset_s: f64,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -3916,6 +4173,7 @@ fn stream_open_audio_source<S: AudioBlockSource>(
         mode_label,
         report: session.report().clone(),
         total_duration_s,
+        position_offset_s,
         had_gapless_carryover,
     });
     let mut pushed_any_pcm = false;
@@ -4599,6 +4857,7 @@ mod tests {
                 &cancel_none,
                 &mut prescanner,
                 PlayModeLabel::SingleFile,
+                0.0,
                 &mut gapless,
                 &mut no_backup,
                 false,
@@ -5000,6 +5259,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: false,
             }
         ));
@@ -5014,6 +5274,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: false,
             }
         ));
@@ -5081,6 +5342,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: true,
             }
         ));
@@ -5119,6 +5381,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: true,
             }
         ));
@@ -5633,6 +5896,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(5.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: true,
             }
         ));
@@ -5710,6 +5974,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report.clone(),
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: false,
             }
         ));
@@ -5738,6 +6003,7 @@ mod tests {
                 mode_label: PlayModeLabel::Sequential,
                 report: dummy_report,
                 total_duration_s: Some(1.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: false,
             }
         ));
@@ -6238,6 +6504,7 @@ mod tests {
                 mode_label: PlayModeLabel::UpnpRenderer,
                 report,
                 total_duration_s: Some(10.0),
+                position_offset_s: 0.0,
                 had_gapless_carryover: false,
             }
         ));
@@ -7902,6 +8169,189 @@ mod tests {
             TransportState::Transitioning
         );
         assert_eq!(upnp_state.current_transport_gen(), gen_after_play);
+
+        upnp_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previous_walks_history_without_ping_pong_and_seek_dispatches_safely() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_prev_and_seek_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let t1 = root.join("01_a.flac");
+        let t2 = root.join("02_b.flac");
+        let t3 = root.join("03_c.flac");
+        for p in [&t1, &t2, &t3] {
+            std::fs::write(p, b"").unwrap();
+        }
+
+        let buf = BoundedBlockStreamBuffer::new(32);
+        let shared = SharedControl::new(root.clone(), "Test DAC");
+        let init = PlayDirective::Sequential {
+            root: root.clone(),
+            seq_gen: 1,
+            start_after: None,
+            folder_only: false,
+            skip_count: 0,
+        };
+        let ep0 = buf.reset_and_flush();
+        let ctrl = ProducerControl::new(ep0, ProducerDirective::Active(init.clone()));
+        let mut state = EngineState::new(ep0, init, &buf, &ctrl, &shared);
+
+        state.record_anchor(t1.clone());
+        state.record_anchor(t2.clone());
+        state.record_anchor(t3.clone());
+        assert_eq!(state.history, VecDeque::from([t1.clone(), t2.clone()]));
+
+        // First Previous pops t2 and re-anchors Sequential after t2.
+        assert_eq!(
+            state.dispatch(ControlCommand::Previous),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::ResumeThen { track, then } => {
+                assert_eq!(track, &t2);
+                assert!(matches!(
+                    then.as_ref(),
+                    PlayDirective::Sequential { start_after: Some(a), .. } if a == &t2
+                ));
+            }
+            other => panic!("expected ResumeThen(t2), got {other:?}"),
+        }
+        // Consumer confirming TrackStart(t2) must NOT push t2 back onto history.
+        state.record_anchor(t2.clone());
+        assert_eq!(state.history, VecDeque::from([t1.clone()]));
+
+        // Second Previous pops t1 (no ping-pong back to t3!).
+        assert_eq!(
+            state.dispatch(ControlCommand::Previous),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::ResumeThen { track, .. } => assert_eq!(track, &t1),
+            other => panic!("expected ResumeThen(t1), got {other:?}"),
+        }
+        state.record_anchor(t1.clone());
+        assert!(state.history.is_empty());
+
+        // Third Previous with empty history restarts current track t1.
+        assert_eq!(
+            state.dispatch(ControlCommand::Previous),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::ResumeThen { track, .. } => assert_eq!(track, &t1),
+            other => panic!("expected restart ResumeThen(t1), got {other:?}"),
+        }
+
+        // Seek while playing emits SeekThen with exact offset and re-anchored Sequential `then`.
+        assert_eq!(
+            state.dispatch(ControlCommand::SeekMs(45_500)),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::SeekThen {
+                track,
+                seek_offset_ms,
+                then,
+            } => {
+                assert_eq!(track, &t1);
+                assert_eq!(*seek_offset_ms, 45_500);
+                assert!(matches!(
+                    then.as_ref(),
+                    PlayDirective::Sequential { start_after: Some(a), .. } if a == &t1
+                ));
+            }
+            other => panic!("expected SeekThen(t1, 45500), got {other:?}"),
+        }
+
+        // Seek while paused is rejected without changing state.
+        assert_eq!(
+            state.dispatch(ControlCommand::Pause),
+            DispatchOutcome::Applied
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::SeekMs(10_000)),
+            DispatchOutcome::Rejected
+        );
+
+        // Live StreamCapture rejects both Previous and SeekMs.
+        state.start_directive(
+            PlayDirective::StreamCapture {
+                request: StreamCaptureRequest {
+                    generation: 1,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    valid_bits_per_sample: 24,
+                    caller_name: "Test".to_string(),
+                    caller_pid: 1,
+                },
+            },
+            true,
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::Previous),
+            DispatchOutcome::Rejected
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::SeekMs(5_000)),
+            DispatchOutcome::Rejected
+        );
+
+        // UPnP SeekMs delegates to UpnpRendererState::engine_seek_current without double-enqueue.
+        let mut upnp_srv = UpnpRendererServer::start(
+            Arc::clone(&shared),
+            UpnpRendererConfig {
+                friendly_name: "UPnP Prev/Seek Test".to_string(),
+                port: None,
+                bind_ip: Some(std::net::Ipv4Addr::LOCALHOST),
+                enable_ssdp: false,
+            },
+        )
+        .unwrap();
+        let upnp_state = Arc::clone(upnp_srv.state());
+        state.upnp_state = Some(Arc::clone(&upnp_state));
+        let didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><res duration=\"0:04:00\">x</res></item></DIDL-Lite>".to_string();
+        upnp_state.set_av_transport_uri("http://198.51.100.10:9000/track.flac".into(), didl);
+        let _ = shared.take_pending_command();
+        upnp_state.play().unwrap();
+        let play_cmd = shared.take_pending_command().unwrap();
+        assert_eq!(state.dispatch(play_cmd), DispatchOutcome::Applied);
+        if let PlayDirective::UpnpStream { ref request } = state.last_play {
+            upnp_state.engine_mark_playing_with_session(
+                &request.uri,
+                Some(240.0),
+                None,
+                request.transport_gen,
+            );
+        }
+        assert_eq!(
+            state.dispatch(ControlCommand::SeekMs(75_000)),
+            DispatchOutcome::Applied
+        );
+        assert_eq!(shared.take_pending_command(), None);
+        match &state.last_play {
+            PlayDirective::UpnpStream { request } => {
+                assert_eq!(request.seek_offset_s, Some(75.0));
+            }
+            other => panic!("expected UpnpStream after SeekMs, got {other:?}"),
+        }
+        assert_eq!(
+            state.dispatch(ControlCommand::Previous),
+            DispatchOutcome::Applied
+        );
+        assert_eq!(shared.take_pending_command(), None);
+        match &state.last_play {
+            PlayDirective::UpnpStream { request } => {
+                assert_eq!(request.seek_offset_s, None);
+            }
+            other => panic!("expected UpnpStream restarted at 0s, got {other:?}"),
+        }
 
         upnp_srv.shutdown();
         let _ = std::fs::remove_dir_all(&root);

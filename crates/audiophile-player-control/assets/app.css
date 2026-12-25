@@ -145,31 +145,20 @@ h2 {
   margin: 0 0 12px;
 }
 
-.progress-bar {
+.seek-slider {
   display: block;
   width: 100%;
-  height: 6px;
-  appearance: none;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface-alt);
-  overflow: hidden;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
   accent-color: var(--accent);
+  cursor: pointer;
 }
 
-.progress-bar::-webkit-progress-bar {
-  background: var(--surface-alt);
-  border-radius: 999px;
-}
-
-.progress-bar::-webkit-progress-value {
-  background: var(--accent);
-  border-radius: 999px;
-}
-
-.progress-bar::-moz-progress-bar {
-  background: var(--accent);
-  border-radius: 999px;
+.seek-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .progress-times {
@@ -278,7 +267,8 @@ h2 {
 }
 
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+input[type="range"]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }

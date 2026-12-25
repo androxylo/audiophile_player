@@ -31,7 +31,7 @@
         <p id="track-title" class="track-title">Idle — DAC released</p>
         <p id="track-format" class="meta-line">DAC available to other exclusive players.</p>
         <div id="progress-row" class="progress-row" hidden>
-          <progress id="progress-bar" class="progress-bar" max="100" value="0" aria-label="Track progress"></progress>
+          <input id="seek-slider" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek position">
           <div class="progress-times mono">
             <span id="time-elapsed">0:00</span>
             <span id="time-duration">—</span>
@@ -60,6 +60,7 @@
       <div class="transport" role="group" aria-label="Playback transport">
         <button id="btn-play-random" type="button" class="btn primary">Play Folder (Random)</button>
         <button id="btn-play-sequential" type="button" class="btn primary">Play Folder (In Order)</button>
+        <button id="btn-previous" type="button" class="btn">Previous</button>
         <button id="btn-pause-resume" type="button" class="btn resume">Resume</button>
         <button id="btn-next" type="button" class="btn">Next</button>
       </div>

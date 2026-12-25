@@ -1617,3 +1617,104 @@ fn sse_events_require_auth_push_state_changes_cap_slots_and_exit_cleanly_on_shut
     drop(streams);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn previous_and_seek_endpoints_validate_auth_csrf_bounds_and_playing_state() {
+    let dir = make_temp_music_dir("previous_and_seek");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    shared.attach_sink_stop_flag(Arc::clone(&stop_flag));
+
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+    let (cookie, _) = login_and_get_cookie(addr, &shared);
+
+    // 1. Auth & CSRF checks.
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!("POST /api/v1/previous HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"),
+        ),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!(
+                "POST /api/v1/seek HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 17\r\n\r\n{{\"position_s\":10}}"
+            ),
+        ),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!(
+                "POST /api/v1/seek HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: https://evil.example\r\nContent-Length: 17\r\n\r\n{{\"position_s\":10}}"
+            ),
+        ),
+        "HTTP/1.1 403 Forbidden",
+        "forbidden",
+    );
+
+    // 2. Previous works over cookie and Bearer, trips stop_flag.
+    stop_flag.store(false, Ordering::SeqCst);
+    let prev_cookie = cookie_post(addr, &cookie, "/api/v1/previous", "");
+    assert!(prev_cookie.starts_with("HTTP/1.1 200 OK"), "got: {prev_cookie}");
+    let prev_json = parse_json_body(&prev_cookie);
+    assert_eq!(prev_json.get("schema").and_then(JsonValue::as_str), Some("ap.action/1"));
+    assert_eq!(prev_json.get("action").and_then(JsonValue::as_str), Some("previous"));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Previous));
+    assert!(stop_flag.load(Ordering::SeqCst));
+
+    // 3. Seek while paused returns 409 Conflict (not_playing).
+    let paused_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":15}"#);
+    assert_error_envelope(&paused_seek, "HTTP/1.1 409 Conflict", "not_playing");
+    assert_eq!(shared.take_pending_command(), None);
+
+    // 4. Seek while playing validates bounds and clamps to track duration.
+    shared.set_playing_with_timing(
+        PlayModeLabel::Sequential,
+        "track.flac".to_string(),
+        "16/44100 Hz -> 352800 Hz f64".to_string(),
+        None,
+        None,
+        None,
+        0.0,
+        Some(120.0),
+    );
+    for bad_body in [
+        "",
+        "{bad",
+        "{}",
+        r#"{"position_s":"10"}"#,
+        r#"{"position_s":-1}"#,
+        r#"{"position_s":9999999}"#,
+    ] {
+        let resp = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, bad_body);
+        assert_error_envelope(&resp, "HTTP/1.1 400 Bad Request", "bad_request");
+        assert_eq!(shared.take_pending_command(), None);
+    }
+
+    stop_flag.store(false, Ordering::SeqCst);
+    let ok_seek = cookie_post(addr, &cookie, "/api/v1/seek", r#"{"position_s":42.1256}"#);
+    assert!(ok_seek.starts_with("HTTP/1.1 200 OK"), "got: {ok_seek}");
+    let ok_json = parse_json_body(&ok_seek);
+    assert_eq!(ok_json.get("action").and_then(JsonValue::as_str), Some("seek"));
+    assert_eq!(ok_json.get("position_s").and_then(JsonValue::as_f64), Some(42.126));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::SeekMs(42_126)));
+    assert!(stop_flag.load(Ordering::SeqCst));
+
+    let clamped_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":999}"#);
+    assert!(clamped_seek.starts_with("HTTP/1.1 200 OK"), "got: {clamped_seek}");
+    let clamped_json = parse_json_body(&clamped_seek);
+    assert_eq!(clamped_json.get("position_s").and_then(JsonValue::as_f64), Some(120.0));
+    assert_eq!(shared.take_pending_command(), Some(ControlCommand::SeekMs(120_000)));
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

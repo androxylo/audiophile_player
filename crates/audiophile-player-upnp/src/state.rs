@@ -360,41 +360,62 @@ impl UpnpRendererState {
         let Some(target_s) = crate::xml::parse_upnp_duration(target) else {
             return Err((711, "Illegal seek target"));
         };
-        {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(cur) = st.current.as_ref() else {
-                return Err((701, "Transition not available"));
-            };
-            let clamped_s = if let Some(dur) = st.active_duration_s.or(cur.duration_s) {
-                if dur > 0.0 {
-                    target_s.min(dur)
-                } else {
-                    target_s
-                }
-            } else {
-                target_s
-            };
-            let was_active = matches!(
-                st.transport_state,
-                TransportState::Playing | TransportState::Transitioning
-            );
-            let mut req = cur.to_play_request_at(if clamped_s > 0.0 {
-                Some(clamped_s)
-            } else {
-                None
-            });
-            st.accumulated_elapsed_s = clamped_s;
-            st.playing_started_at = None;
-            if was_active {
-                let tgen = Self::bump_transport_gen(&mut st);
-                st.transport_state = TransportState::Transitioning;
-                st.transport_status = "OK".to_string();
-                req.transport_gen = Some(tgen);
-                self.control.submit_command(ControlCommand::PlayUpnp(req));
-            }
+        let req_opt = self.seek_inner(target_s)?;
+        if let Some(req) = req_opt {
+            self.control.submit_command(ControlCommand::PlayUpnp(req));
         }
         self.emit_avt_last_change();
         Ok(())
+    }
+
+    /// Engine-side seek on `CurrentURI` (used when local HTTP `/api/v1/seek` or `/api/v1/previous`
+    /// runs during UPnP playback). Updates `accumulated_elapsed_s` and returns `Some(req)` when
+    /// active (`Playing` or `Transitioning`) without enqueuing a second `ControlCommand`.
+    pub fn engine_seek_current(&self, target_s: f64) -> Option<UpnpPlayRequest> {
+        let clamped_input = if target_s.is_finite() && target_s > 0.0 {
+            target_s
+        } else {
+            0.0
+        };
+        let req_opt = self.seek_inner(clamped_input).ok()?;
+        self.emit_avt_last_change();
+        req_opt
+    }
+
+    fn seek_inner(&self, target_s: f64) -> Result<Option<UpnpPlayRequest>, (u16, &'static str)> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = st.current.as_ref() else {
+            return Err((701, "Transition not available"));
+        };
+        let clamped_s = if let Some(dur) = st.active_duration_s.or(cur.duration_s) {
+            if dur > 0.0 {
+                target_s.min(dur)
+            } else {
+                target_s
+            }
+        } else {
+            target_s
+        };
+        let was_active = matches!(
+            st.transport_state,
+            TransportState::Playing | TransportState::Transitioning
+        );
+        let mut req = cur.to_play_request_at(if clamped_s > 0.0 {
+            Some(clamped_s)
+        } else {
+            None
+        });
+        st.accumulated_elapsed_s = clamped_s;
+        st.playing_started_at = None;
+        if was_active {
+            let tgen = Self::bump_transport_gen(&mut st);
+            st.transport_state = TransportState::Transitioning;
+            st.transport_status = "OK".to_string();
+            req.transport_gen = Some(tgen);
+            Ok(Some(req))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Handle UPnP `AVTransport::Stop`. Releases the WDM-KS DAC pin immediately.

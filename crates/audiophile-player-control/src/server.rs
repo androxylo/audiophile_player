@@ -1184,10 +1184,11 @@ fn handle_api_v1(
                 ),
             }
         }
-        ("POST", route @ ("/api/v1/pause" | "/api/v1/resume" | "/api/v1/next")) => {
+        ("POST", route @ ("/api/v1/pause" | "/api/v1/resume" | "/api/v1/next" | "/api/v1/previous")) => {
             let (cmd, action) = match route {
                 "/api/v1/pause" => (ControlCommand::Pause, "pause"),
                 "/api/v1/resume" => (ControlCommand::Resume, "resume"),
+                "/api/v1/previous" => (ControlCommand::Previous, "previous"),
                 _ => (ControlCommand::Next, "next"),
             };
             shared.submit_command(cmd);
@@ -1198,6 +1199,76 @@ fn handle_api_v1(
                     ("schema", JsonValue::from("ap.action/1")),
                     ("ok", JsonValue::from(true)),
                     ("action", JsonValue::from(action)),
+                ]),
+                deadline,
+                stop,
+            );
+        }
+        ("POST", "/api/v1/seek") => {
+            const MAX_SEEK_S: f64 = 604_800.0; // 7 days
+            let body_json = match JsonValue::parse(&body_str) {
+                Ok(v) => v,
+                Err(err) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        format!("invalid JSON body: {err}"),
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            };
+            let Some(raw_pos) = body_json.get("position_s").and_then(JsonValue::as_f64) else {
+                json_err(
+                    stream,
+                    "400 Bad Request",
+                    "bad_request",
+                    "missing or non-numeric 'position_s' field",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            if !raw_pos.is_finite() || raw_pos < 0.0 || raw_pos > MAX_SEEK_S {
+                json_err(
+                    stream,
+                    "400 Bad Request",
+                    "bad_request",
+                    format!("invalid 'position_s'; expected finite number in 0..={MAX_SEEK_S}"),
+                    deadline,
+                    stop,
+                );
+                return;
+            }
+            let snap = shared.snapshot();
+            if !snap.is_playing {
+                json_err(
+                    stream,
+                    "409 Conflict",
+                    "not_playing",
+                    "cannot seek while paused",
+                    deadline,
+                    stop,
+                );
+                return;
+            }
+            let clamped_s = match snap.duration_s {
+                Some(dur) if dur.is_finite() && dur > 0.0 => raw_pos.min(dur),
+                _ => raw_pos,
+            };
+            let position_ms = (clamped_s * 1000.0).round() as u64;
+            let rounded_s = (position_ms as f64) / 1000.0;
+            shared.submit_command(ControlCommand::SeekMs(position_ms));
+            write_json_response(
+                stream,
+                "200 OK",
+                &JsonValue::obj(vec![
+                    ("schema", JsonValue::from("ap.action/1")),
+                    ("ok", JsonValue::from(true)),
+                    ("action", JsonValue::from("seek")),
+                    ("position_s", JsonValue::from(rounded_s)),
                 ]),
                 deadline,
                 stop,

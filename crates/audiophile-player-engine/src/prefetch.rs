@@ -100,6 +100,8 @@ pub enum StreamEvent {
         mode_label: PlayModeLabel,
         report: PipelineReport,
         total_duration_s: Option<f64>,
+        /// Playback start offset in seconds (non-zero after local or UPnP seek / resume).
+        position_offset_s: f64,
         /// True when the preceding track's gapless upsampler/REW tail was overlap-added onto this
         /// track's opening; prevents a mid-track skip from leaking the skipped track's ending decay.
         had_gapless_carryover: bool,

@@ -10,7 +10,7 @@ const el = {
   trackTitle: document.getElementById("track-title"),
   trackFormat: document.getElementById("track-format"),
   progressRow: document.getElementById("progress-row"),
-  progressBar: document.getElementById("progress-bar"),
+  seekSlider: document.getElementById("seek-slider"),
   timeElapsed: document.getElementById("time-elapsed"),
   timeDuration: document.getElementById("time-duration"),
   dacName: document.getElementById("dac-name"),
@@ -20,6 +20,7 @@ const el = {
   decisionReport: document.getElementById("decision-report"),
   btnPlayRandom: document.getElementById("btn-play-random"),
   btnPlaySequential: document.getElementById("btn-play-sequential"),
+  btnPrevious: document.getElementById("btn-previous"),
   btnPauseResume: document.getElementById("btn-pause-resume"),
   btnNext: document.getElementById("btn-next"),
   btnPlayFolder: document.getElementById("btn-play-folder"),
@@ -38,6 +39,8 @@ let eventSource = null;
 let pollTimer = null;
 let progressTimer = null;
 let progressAnchor = null;
+let isSeeking = false;
+let seekInFlight = false;
 let authLost = false;
 let statusInFlight = false;
 let browseSeq = 0;
@@ -164,19 +167,24 @@ async function runButtonAction(button, label, fn) {
 function applyProgress(pos, dur) {
   if (isPlaying && pos !== null) {
     el.progressRow.hidden = false;
-    el.timeElapsed.textContent = formatTime(pos);
-    if (dur !== null && dur > 0) {
-      el.progressBar.max = dur;
-      el.progressBar.value = Math.min(pos, dur);
-      el.timeDuration.textContent = formatTime(dur);
-    } else {
-      el.progressBar.removeAttribute("value");
-      el.progressBar.max = 100;
-      el.timeDuration.textContent = "—";
+    const canSeek = dur !== null && dur > 0 && !authLost;
+    el.seekSlider.disabled = !canSeek || seekInFlight;
+    if (!isSeeking) {
+      el.timeElapsed.textContent = formatTime(pos);
+      if (canSeek) {
+        el.seekSlider.max = String(dur);
+        el.seekSlider.value = String(Math.min(pos, dur));
+      } else {
+        el.seekSlider.max = "100";
+        el.seekSlider.value = "0";
+      }
     }
+    el.timeDuration.textContent = dur !== null && dur > 0 ? formatTime(dur) : "—";
   } else {
+    isSeeking = false;
     el.progressRow.hidden = true;
-    el.progressBar.value = 0;
+    el.seekSlider.disabled = true;
+    el.seekSlider.value = "0";
     el.timeElapsed.textContent = "0:00";
     el.timeDuration.textContent = "—";
   }
@@ -187,6 +195,7 @@ function tickProgressBar() {
     stopProgressTimer();
     return;
   }
+  if (isSeeking) return;
   const elapsed = Math.max(0, (performance.now() - progressAnchor.atMs) / 1000);
   let pos = progressAnchor.pos + elapsed;
   if (progressAnchor.dur !== null && progressAnchor.dur > 0 && pos > progressAnchor.dur) {
@@ -516,6 +525,59 @@ el.btnPlaySequential.addEventListener("click", () => {
 
 el.btnPlayFolder.addEventListener("click", () => {
   playCurrentFolder(el.btnPlayFolder, "sequential", "Play this folder");
+});
+
+el.btnPrevious.addEventListener("click", () => {
+  runButtonAction(el.btnPrevious, "Previous", () =>
+    apiFetch("/api/v1/previous", { method: "POST" }),
+  );
+});
+
+el.seekSlider.addEventListener("input", () => {
+  if (!isPlaying || el.seekSlider.disabled) return;
+  isSeeking = true;
+  const target = Number(el.seekSlider.value);
+  if (Number.isFinite(target) && target >= 0) {
+    el.timeElapsed.textContent = formatTime(target);
+  }
+});
+
+el.seekSlider.addEventListener("change", async () => {
+  const target = Number(el.seekSlider.value);
+  isSeeking = false;
+  if (!isPlaying || authLost || seekInFlight || !Number.isFinite(target) || target < 0) {
+    return;
+  }
+  seekInFlight = true;
+  el.seekSlider.disabled = true;
+  clearError();
+  setStatusLine(`Seeking to ${formatTime(target)}…`);
+  try {
+    const resp = await apiFetch("/api/v1/seek", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ position_s: target }),
+    });
+    const applied = typeof resp.position_s === "number" && Number.isFinite(resp.position_s)
+      ? resp.position_s
+      : target;
+    if (progressAnchor) {
+      progressAnchor = { pos: applied, dur: progressAnchor.dur, atMs: performance.now() };
+      applyProgress(applied, progressAnchor.dur);
+    }
+    setStatusLine(`Seek to ${formatTime(applied)} sent.`);
+    if (!isSseOpen()) {
+      await fetchStatus();
+    }
+  } catch (err) {
+    if (!authLost) {
+      showError(err instanceof Error ? err.message : String(err));
+      setStatusLine("Seek failed.");
+    }
+  } finally {
+    seekInFlight = false;
+    el.seekSlider.disabled = !(isPlaying && progressAnchor && progressAnchor.dur !== null && progressAnchor.dur > 0 && !authLost);
+  }
 });
 
 el.btnPauseResume.addEventListener("click", () => {

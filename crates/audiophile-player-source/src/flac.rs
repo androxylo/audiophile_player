@@ -458,6 +458,65 @@ impl FlacBlockReader {
     pub fn source_channels(&self) -> u8 {
         self.source_channels as u8
     }
+
+    /// Skip up to `frames` decoded audio frames without allocating `f64` buffers.
+    /// Disables the incremental sample MD5 hasher so a partial stream never reports a bogus
+    /// full-file digest. Returns the actual number of frames skipped (`<= frames`).
+    pub fn skip_frames(
+        &mut self,
+        frames: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<u64, String> {
+        if self.eof || frames == 0 {
+            return Ok(0);
+        }
+        self.md5_hasher = None;
+        self.finalized_md5 = None;
+        let ch = self.source_channels;
+        let chunk_frames = 4096usize;
+        let needed_cap = chunk_frames.saturating_mul(ch);
+        if self.scratch.len() < needed_cap {
+            self.scratch.resize(needed_cap, 0);
+        }
+        let mut remaining = frames;
+        let mut skipped = 0u64;
+        while remaining > 0 {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err("FLAC seek cancelled".to_string());
+            }
+            let step_frames = remaining.min(chunk_frames as u64) as usize;
+            let target_samples = step_frames * ch;
+            let mut filled = 0usize;
+            while filled < target_samples {
+                match self.reader.read(&mut self.scratch[filled..target_samples]) {
+                    Ok(0) => {
+                        self.eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        filled += n;
+                    }
+                    Err(e) => {
+                        self.saw_decode_error = true;
+                        self.eof = true;
+                        return Err(format!("FLAC seek decode error: {e}"));
+                    }
+                }
+            }
+            let got_frames = (filled / ch) as u64;
+            skipped = skipped.saturating_add(got_frames);
+            remaining = remaining.saturating_sub(got_frames);
+            if self.eof || got_frames == 0 {
+                break;
+            }
+        }
+        Ok(skipped)
+    }
+
+    /// True if the decoder has reached end-of-stream (or terminated on a decode error).
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
 }
 
 impl AudioBlockSource for FlacBlockReader {
