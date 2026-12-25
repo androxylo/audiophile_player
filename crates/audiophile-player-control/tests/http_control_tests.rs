@@ -1422,3 +1422,198 @@ fn api_v1_requires_auth_and_supports_deferred_shutdown_and_strict_body_limits() 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sse_events_require_auth_push_state_changes_cap_slots_and_exit_cleanly_on_shutdown() {
+    use audiophile_player_control::server::MAX_CONCURRENT_SSE;
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+
+    fn read_sse_headers(reader: &mut BufReader<TcpStream>) -> String {
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read SSE header line");
+            assert!(n > 0, "EOF before SSE header end; got so far: {headers:?}");
+            headers.push_str(&line);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        headers
+    }
+
+    fn read_sse_event(
+        reader: &mut BufReader<TcpStream>,
+    ) -> (Option<u64>, Option<String>, JsonValue) {
+        let mut id = None;
+        let mut event = None;
+        let mut data = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read SSE frame line");
+            assert!(n > 0, "EOF before SSE event completed");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if event.is_some() || !data.is_empty() {
+                    let parsed = JsonValue::parse(&data)
+                        .unwrap_or_else(|e| panic!("invalid SSE JSON ({e}): {data:?}"));
+                    return (id, event, parsed);
+                }
+                continue;
+            }
+            if trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(v) = trimmed.strip_prefix("id:") {
+                id = v.trim().parse::<u64>().ok();
+            } else if let Some(v) = trimmed.strip_prefix("event:") {
+                event = Some(v.trim().to_string());
+            } else if let Some(v) = trimmed.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(v.trim_start());
+            }
+        }
+    }
+
+    fn open_sse_stream(
+        addr: std::net::SocketAddr,
+        auth_header: &str,
+    ) -> (BufReader<TcpStream>, String) {
+        let port = addr.port();
+        let mut stream = TcpStream::connect(addr).expect("connect SSE");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let headers = read_sse_headers(&mut reader);
+        (reader, headers)
+    }
+
+    let dir = make_temp_music_dir("sse_events");
+    let shared = SharedControl::new(dir.clone(), "SSE Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+
+    // 1. Unauthenticated and cross-site SSE requests are rejected.
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!("GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ),
+        "HTTP/1.1 401 Unauthorized",
+        "unauthorized",
+    );
+    assert_error_envelope(
+        &http_request(
+            addr,
+            &format!(
+                "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+            ),
+        ),
+        "HTTP/1.1 403 Forbidden",
+        "forbidden",
+    );
+
+    // 2. Cookie-authenticated SSE streams headers and initial ap.status/1 snapshot.
+    let (cookie, _) = login_and_get_cookie(addr, &shared);
+    let (mut cookie_reader, headers) = open_sse_stream(addr, &format!("Cookie: {cookie}"));
+    assert!(
+        headers.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for SSE, got: {headers:?}"
+    );
+    assert!(headers.contains("Content-Type: text/event-stream; charset=utf-8"));
+    assert!(headers.contains("Cache-Control: no-cache, no-store"));
+    assert!(headers.contains("X-Accel-Buffering: no"));
+    assert!(headers.contains("Content-Security-Policy: frame-ancestors 'none'"));
+
+    let (id0, ev0, data0) = read_sse_event(&mut cookie_reader);
+    assert_eq!(ev0.as_deref(), Some("status"));
+    assert_eq!(
+        data0.get("schema").and_then(JsonValue::as_str),
+        Some("ap.status/1")
+    );
+    assert_eq!(
+        data0.get("is_playing").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 3. State transitions push immediately with monotonic event IDs.
+    let t_push = Instant::now();
+    shared.set_playing_with_timing(
+        PlayModeLabel::Random,
+        "sse_track.flac".to_string(),
+        "24/96 -> 384".to_string(),
+        None,
+        None,
+        None,
+        5.0,
+        Some(180.0),
+    );
+    let (id1, ev1, data1) = read_sse_event(&mut cookie_reader);
+    assert!(
+        t_push.elapsed() < Duration::from_millis(750),
+        "SSE push took too long: {:?}",
+        t_push.elapsed()
+    );
+    assert_eq!(ev1.as_deref(), Some("status"));
+    assert!(id1.unwrap() > id0.unwrap());
+    assert_eq!(
+        data1.get("is_playing").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        data1.get("current_track").and_then(JsonValue::as_str),
+        Some("sse_track.flac")
+    );
+    assert_eq!(
+        data1.get("duration_s").and_then(JsonValue::as_f64),
+        Some(180.0)
+    );
+
+    shared.set_paused("Paused by test");
+    let (id2, ev2, data2) = read_sse_event(&mut cookie_reader);
+    assert_eq!(ev2.as_deref(), Some("status"));
+    assert!(id2.unwrap() > id1.unwrap());
+    assert_eq!(
+        data2.get("is_playing").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 4. Cap concurrent SSE streams at MAX_CONCURRENT_SSE without starving normal API routes.
+    let mut streams = vec![cookie_reader];
+    for _ in 1..MAX_CONCURRENT_SSE {
+        let (mut r, h) = open_sse_stream(addr, &format!("Authorization: Bearer {TEST_TOKEN}"));
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "slot open failed: {h:?}");
+        let _ = read_sse_event(&mut r);
+        streams.push(r);
+    }
+    let overflow = bearer_req(addr, "GET", "/api/v1/events", TEST_TOKEN, "");
+    assert_error_envelope(&overflow, "HTTP/1.1 503 Service Unavailable", "busy");
+
+    // Normal status & pause remain responsive with all SSE slots saturated.
+    let status = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
+    assert!(status.starts_with("HTTP/1.1 200 OK"));
+    let pause = bearer_req(addr, "POST", "/api/v1/pause", TEST_TOKEN, "");
+    assert!(pause.starts_with("HTTP/1.1 200 OK"));
+
+    // 5. Server shutdown wakes all blocked SSE workers promptly.
+    let t_stop = Instant::now();
+    server.shutdown();
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(1),
+        "ControlServer::shutdown waited too long with open SSE streams: {:?}",
+        t_stop.elapsed()
+    );
+    drop(streams);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -80,6 +80,15 @@ pub const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(10);
 const RESPONSE_WRITE_CHUNK_BYTES: usize = 16 * 1024;
 /// Maximum concurrent connection worker threads.
 pub const MAX_CONCURRENT_WORKERS: usize = 16;
+/// Maximum concurrent Server-Sent Events (`GET /api/v1/events`) streams so open browser tabs
+/// can never starve normal `/api/v1/*` requests.
+pub const MAX_CONCURRENT_SSE: usize = 6;
+/// Heartbeat interval for idle SSE connections (also detects dead peers promptly).
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Check interval for lock-free live DAC peak updates while audio is playing.
+const SSE_PLAYING_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Per-write deadline on SSE streams so slow or wedged clients disconnect cleanly.
+const SSE_WRITE_DEADLINE: Duration = Duration::from_secs(2);
 /// Maximum concurrent blocking filesystem helpers allowed for a single storage root/volume
 /// (`MAX_FS_HELPERS_PER_ROOT < MAX_CONCURRENT_WORKERS`), so one stalled NAS share or dead USB
 /// drive can NEVER saturate the global helper pool and starve local drives (Review #4 Finding #3).
@@ -375,6 +384,7 @@ pub fn bind_first_available_port(
 /// Running rudimentary HTTP control server handle. Stops cleanly on [`ControlServer::shutdown`] or drop.
 pub struct ControlServer {
     addr: SocketAddr,
+    shared: Arc<SharedControl>,
     stop: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
@@ -394,18 +404,21 @@ impl ControlServer {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stop = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
+        let active_sse = Arc::new(AtomicUsize::new(0));
         let stop_bg = Arc::clone(&stop);
         let workers_bg = Arc::clone(&active_workers);
+        let shared_bg = Arc::clone(&shared);
 
         shared.record_action(format!("HTTP control server listening on http://{addr}"));
 
         let handle = thread::Builder::new()
             .name("ap-http-control".to_string())
-            .spawn(move || serve_loop(listener, port, shared, stop_bg, workers_bg))
+            .spawn(move || serve_loop(listener, port, shared_bg, stop_bg, workers_bg, active_sse))
             .map_err(|e| format!("failed spawning HTTP control thread: {e}"))?;
 
         Ok(Self {
             addr,
+            shared,
             stop,
             active_workers,
             handle: Some(handle),
@@ -422,6 +435,7 @@ impl ControlServer {
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.shared.notify_state_waiters();
         // Joining the accept loop drops the TcpListener promptly (within <= 25 ms),
         // releasing the port without blocking on stuck client worker threads.
         if let Some(h) = self.handle.take() {
@@ -442,28 +456,23 @@ impl Drop for ControlServer {
     }
 }
 
-struct WorkerSlotGuard {
-    active_workers: Arc<AtomicUsize>,
+struct SlotGuard {
+    counter: Arc<AtomicUsize>,
 }
 
-impl Drop for WorkerSlotGuard {
+impl Drop for SlotGuard {
     fn drop(&mut self) {
-        self.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn try_acquire_worker_slot(active_workers: &Arc<AtomicUsize>) -> Option<WorkerSlotGuard> {
-    let mut cur = active_workers.load(Ordering::Acquire);
-    while cur < MAX_CONCURRENT_WORKERS {
-        match active_workers.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, max: usize) -> Option<SlotGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < max {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
-                return Some(WorkerSlotGuard {
-                    active_workers: Arc::clone(active_workers),
+                return Some(SlotGuard {
+                    counter: Arc::clone(counter),
                 });
             }
             Err(observed) => cur = observed,
@@ -478,6 +487,7 @@ fn serve_loop(
     shared: Arc<SharedControl>,
     stop: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
+    active_sse: Arc<AtomicUsize>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -485,7 +495,8 @@ fn serve_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-                let Some(slot_guard) = try_acquire_worker_slot(&active_workers) else {
+                let Some(slot_guard) = try_acquire_slot(&active_workers, MAX_CONCURRENT_WORKERS)
+                else {
                     let deadline = Instant::now() + Duration::from_secs(1);
                     json_err(
                         &mut stream,
@@ -500,11 +511,12 @@ fn serve_loop(
 
                 let shared_w = Arc::clone(&shared);
                 let stop_w = Arc::clone(&stop);
+                let sse_w = Arc::clone(&active_sse);
                 let spawn_res = thread::Builder::new()
                     .name("ap-http-worker".to_string())
                     .spawn(move || {
                         let _guard = slot_guard;
-                        handle_connection(&mut stream, bound_port, &shared_w, &stop_w);
+                        handle_connection(&mut stream, bound_port, &shared_w, &sse_w, &stop_w);
                     });
                 if spawn_res.is_err() {
                     // `slot_guard` was moved into closure or dropped if spawn failed before moving;
@@ -632,6 +644,7 @@ fn handle_connection(
     stream: &mut TcpStream,
     bound_port: u16,
     shared: &SharedControl,
+    active_sse: &Arc<AtomicUsize>,
     stop: &AtomicBool,
 ) {
     let conn_deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
@@ -723,6 +736,7 @@ fn handle_connection(
             path,
             query,
             shared,
+            active_sse,
             &allowed_root,
             conn_deadline,
             stop,
@@ -968,6 +982,7 @@ fn handle_api_v1(
     path: &str,
     query: &str,
     shared: &SharedControl,
+    active_sse: &Arc<AtomicUsize>,
     allowed_root: &Path,
     deadline: Instant,
     stop: &AtomicBool,
@@ -1089,6 +1104,9 @@ fn handle_api_v1(
                 deadline,
                 stop,
             );
+        }
+        ("GET", "/api/v1/events") => {
+            stream_sse_events(stream, shared, active_sse, deadline, stop);
         }
         ("GET", "/api/v1/browse") => {
             let raw_dir_param = parse_form_param(query, "dir").filter(|s| !s.trim().is_empty());
@@ -1502,6 +1520,96 @@ fn handle_api_v1(
             deadline,
             stop,
         ),
+    }
+}
+
+fn write_sse_bytes(stream: &mut TcpStream, bytes: &[u8], stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + SSE_WRITE_DEADLINE;
+    write_all_bounded(
+        stream,
+        bytes,
+        deadline,
+        Some(stop),
+        RESPONSE_WRITE_CHUNK_BYTES,
+    )
+    .is_ok()
+        && stream.flush().is_ok()
+}
+
+fn stream_sse_events(
+    stream: &mut TcpStream,
+    shared: &SharedControl,
+    active_sse: &Arc<AtomicUsize>,
+    err_deadline: Instant,
+    stop: &AtomicBool,
+) {
+    let Some(_sse_slot) = try_acquire_slot(active_sse, MAX_CONCURRENT_SSE) else {
+        json_err(
+            stream,
+            "503 Service Unavailable",
+            "busy",
+            "too many concurrent event streams",
+            err_deadline,
+            stop,
+        );
+        return;
+    };
+
+    let head = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-store\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "X-Frame-Options: DENY\r\n",
+        "Content-Security-Policy: frame-ancestors 'none'\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    if !write_sse_bytes(stream, head.as_bytes(), stop) {
+        return;
+    }
+
+    // Read cursor before serializing so any concurrent state bump is caught on the next iteration.
+    let (mut last_seq, mut was_playing, mut last_peak_raw) = shared.state_event_cursor();
+    let initial_payload = shared.api_v1_status_json().to_compact_string();
+    let initial_frame = format!("retry: 2000\nid: {last_seq}\nevent: status\ndata: {initial_payload}\n\n");
+    if !write_sse_bytes(stream, initial_frame.as_bytes(), stop) {
+        return;
+    }
+    let mut last_write = Instant::now();
+
+    loop {
+        if stop.load(Ordering::SeqCst) || shared.is_shutdown() {
+            return;
+        }
+        let wait_timeout = if was_playing {
+            SSE_PLAYING_REFRESH_INTERVAL
+        } else {
+            SSE_KEEPALIVE_INTERVAL
+                .saturating_sub(last_write.elapsed())
+                .max(Duration::from_millis(50))
+        };
+        if shared.wait_for_state_change(last_seq, wait_timeout, stop) {
+            return;
+        }
+        let (cur_seq, cur_playing, cur_peak_raw) = shared.state_event_cursor();
+        if cur_seq != last_seq || (cur_playing && cur_peak_raw != last_peak_raw) {
+            let payload = shared.api_v1_status_json().to_compact_string();
+            let frame = format!("id: {cur_seq}\nevent: status\ndata: {payload}\n\n");
+            if !write_sse_bytes(stream, frame.as_bytes(), stop) {
+                return;
+            }
+            last_seq = cur_seq;
+            was_playing = cur_playing;
+            last_peak_raw = cur_peak_raw;
+            last_write = Instant::now();
+        } else if last_write.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+            if !write_sse_bytes(stream, b": keepalive\n\n", stop) {
+                return;
+            }
+            last_write = Instant::now();
+        }
     }
 }
 

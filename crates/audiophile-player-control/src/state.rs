@@ -169,12 +169,16 @@ struct InnerState {
     last_playback_stats: Option<JsonValue>,
     started_unix_s: u64,
     version: String,
+    state_seq: u64,
 }
 
 /// Thread-safe control hub decoupled from real-time audio pumping.
 pub struct SharedControl {
     inner: Mutex<InnerState>,
     cv: Condvar,
+    /// Separate condition variable notified on status-visible state transitions (SSE streams)
+    /// so listener wakeups never contend with the audio engine's command waiter.
+    state_cv: Condvar,
     /// Lock-free running maximum absolute 32-bit DAC sample observed for the currently audible
     /// track/stream (`0` = no non-zero audio observed yet; `2^31` = `0.00 dBFS`).
     live_output_peak_u32: Arc<AtomicU32>,
@@ -217,10 +221,59 @@ impl SharedControl {
                 last_playback_stats: None,
                 started_unix_s: audiophile_player_core::track_db::now_unix_secs(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                state_seq: 0,
             }),
             cv: Condvar::new(),
+            state_cv: Condvar::new(),
             live_output_peak_u32: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    /// Current monotonic state revision, playing flag, and raw live peak amplitude for SSE streams.
+    pub fn state_event_cursor(&self) -> (u64, bool, u32) {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let peak_raw = if st.is_playing {
+            self.live_output_peak_u32.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        (st.state_seq, st.is_playing, peak_raw)
+    }
+
+    /// Returns `true` if process shutdown has been requested.
+    pub fn is_shutdown(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown
+    }
+
+    /// Wake all SSE state-change waiters (called on HTTP server shutdown after setting `stop`).
+    pub fn notify_state_waiters(&self) {
+        let _st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.state_cv.notify_all();
+    }
+
+    /// Wait until `state_seq != last_seq`, `shutdown`, `stop`, or `timeout` elapses.
+    /// Returns `true` when the caller should terminate its SSE stream (`stop` or `shutdown`).
+    pub fn wait_for_state_change(&self, last_seq: u64, timeout: Duration, stop: &AtomicBool) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.shutdown || stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            if st.state_seq != last_seq {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next_st, _) = self
+                .state_cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
     }
 
     /// Return a lock-free `Arc<AtomicU32>` handle for updating the active track's running maximum
@@ -316,7 +369,9 @@ impl SharedControl {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        st.state_seq = st.state_seq.wrapping_add(1);
         self.cv.notify_all();
+        self.state_cv.notify_all();
     }
 
     /// Take the next queued command in FIFO order without blocking.
@@ -354,7 +409,9 @@ impl SharedControl {
             if let Some(flag) = st.sink_stop_flag.as_ref() {
                 flag.store(true, Ordering::SeqCst);
             }
+            st.state_seq = st.state_seq.wrapping_add(1);
             self.cv.notify_all();
+            self.state_cv.notify_all();
             if first {
                 st.shutdown_callback.clone()
             } else {
@@ -449,6 +506,8 @@ impl SharedControl {
     pub fn set_effective_options(&self, opts: JsonValue) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.effective_options = opts;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     /// Record the most recent completed playback sink timing/observability stats JSON
@@ -456,6 +515,8 @@ impl SharedControl {
     pub fn set_last_playback_stats(&self, stats: JsonValue) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.last_playback_stats = Some(stats);
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     /// Verify an incoming `Authorization: Bearer <token>` header in constant time.
@@ -487,6 +548,8 @@ impl SharedControl {
             st.shutdown_after_track = true;
             st.log
                 .push("Command: Graceful shutdown armed (after current track)");
+            st.state_seq = st.state_seq.wrapping_add(1);
+            self.state_cv.notify_all();
             !st.is_playing
         };
         if should_stop_now {
@@ -655,6 +718,8 @@ impl SharedControl {
         st.track_started_at = Some(Instant::now());
         st.track_position_offset_s = offset;
         st.track_duration_s = dur;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     /// Lock-free, wait-free update of the current audible track's running maximum output sample
@@ -680,11 +745,15 @@ impl SharedControl {
         st.track_position_offset_s = 0.0;
         st.track_duration_s = None;
         st.log.push(reason.as_ref());
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     pub fn record_action(&self, msg: impl AsRef<str>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.log.push(msg.as_ref());
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     /// Record the active zero-mixer output backend label (`WASAPI Exclusive`, `WASAPI Exclusive (Push)`,
@@ -692,6 +761,8 @@ impl SharedControl {
     pub fn set_output_backend(&self, label: impl Into<String>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.output_backend = label.into();
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
     }
 
     pub fn output_backend(&self) -> String {

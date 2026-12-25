@@ -1,4 +1,5 @@
 const POLL_INTERVAL_MS = 1000;
+const PROGRESS_TICK_MS = 500;
 
 const el = {
   backendLabel: document.getElementById("backend-label"),
@@ -32,7 +33,11 @@ const el = {
 
 let currentDirToken = null;
 let isPlaying = false;
+let restartPending = false;
+let eventSource = null;
 let pollTimer = null;
+let progressTimer = null;
+let progressAnchor = null;
 let authLost = false;
 let statusInFlight = false;
 let browseSeq = 0;
@@ -105,7 +110,10 @@ function extractApiError(payload, fallback) {
 function handleUnauthorized() {
   if (authLost) return;
   authLost = true;
+  disconnectEvents();
   stopPolling();
+  stopProgressTimer();
+  progressAnchor = null;
   showError("Session expired or invalid. Run `audiophile-player open` to start a new browser session.");
   setStatusLine("Signed out — run `audiophile-player open` to reconnect.");
 }
@@ -140,7 +148,9 @@ async function runButtonAction(button, label, fn) {
   try {
     await fn();
     setStatusLine(`${label} sent.`);
-    await fetchStatus();
+    if (!isSseOpen()) {
+      await fetchStatus();
+    }
   } catch (err) {
     if (!authLost) {
       showError(err instanceof Error ? err.message : String(err));
@@ -151,8 +161,72 @@ async function runButtonAction(button, label, fn) {
   }
 }
 
+function applyProgress(pos, dur) {
+  if (isPlaying && pos !== null) {
+    el.progressRow.hidden = false;
+    el.timeElapsed.textContent = formatTime(pos);
+    if (dur !== null && dur > 0) {
+      el.progressBar.max = dur;
+      el.progressBar.value = Math.min(pos, dur);
+      el.timeDuration.textContent = formatTime(dur);
+    } else {
+      el.progressBar.removeAttribute("value");
+      el.progressBar.max = 100;
+      el.timeDuration.textContent = "—";
+    }
+  } else {
+    el.progressRow.hidden = true;
+    el.progressBar.value = 0;
+    el.timeElapsed.textContent = "0:00";
+    el.timeDuration.textContent = "—";
+  }
+}
+
+function tickProgressBar() {
+  if (!isPlaying || !progressAnchor || authLost || document.visibilityState !== "visible") {
+    stopProgressTimer();
+    return;
+  }
+  const elapsed = Math.max(0, (performance.now() - progressAnchor.atMs) / 1000);
+  let pos = progressAnchor.pos + elapsed;
+  if (progressAnchor.dur !== null && progressAnchor.dur > 0 && pos > progressAnchor.dur) {
+    pos = progressAnchor.dur;
+  }
+  applyProgress(pos, progressAnchor.dur);
+}
+
+function startProgressTimer() {
+  if (authLost || progressTimer !== null || !isPlaying || !progressAnchor || document.visibilityState !== "visible") {
+    return;
+  }
+  progressTimer = window.setInterval(tickProgressBar, PROGRESS_TICK_MS);
+}
+
+function stopProgressTimer() {
+  if (progressTimer !== null) {
+    window.clearInterval(progressTimer);
+    progressTimer = null;
+  }
+}
+
+function isSseOpen() {
+  return eventSource !== null && typeof window.EventSource === "function" && eventSource.readyState === window.EventSource.OPEN;
+}
+
+function updateConnectionStatus() {
+  if (authLost) return;
+  if (restartPending) {
+    setStatusLine("Restart pending after current track.");
+  } else if (isSseOpen()) {
+    setStatusLine("Connected (live).");
+  } else {
+    setStatusLine("Connected.");
+  }
+}
+
 function renderStatus(data) {
   isPlaying = Boolean(data.is_playing);
+  restartPending = Boolean(data.restart_pending);
   const dacClaimed = Boolean(data.dac_claimed);
   const mode = typeof data.mode === "string" ? data.mode : "Paused (DAC released)";
   const backend = typeof data.output_backend === "string" ? data.output_backend : "WASAPI Exclusive";
@@ -188,22 +262,13 @@ function renderStatus(data) {
     ? data.duration_s
     : null;
   if (isPlaying && pos !== null) {
-    el.progressRow.hidden = false;
-    el.timeElapsed.textContent = formatTime(pos);
-    if (dur !== null && dur > 0) {
-      el.progressBar.max = dur;
-      el.progressBar.value = Math.min(pos, dur);
-      el.timeDuration.textContent = formatTime(dur);
-    } else {
-      el.progressBar.removeAttribute("value");
-      el.progressBar.max = 100;
-      el.timeDuration.textContent = "—";
-    }
+    progressAnchor = { pos, dur, atMs: performance.now() };
+    applyProgress(pos, dur);
+    startProgressTimer();
   } else {
-    el.progressRow.hidden = true;
-    el.progressBar.value = 0;
-    el.timeElapsed.textContent = "0:00";
-    el.timeDuration.textContent = "—";
+    progressAnchor = null;
+    stopProgressTimer();
+    applyProgress(null, null);
   }
 
   el.trackPeak.textContent = data.current_peak || "—";
@@ -224,9 +289,7 @@ function renderStatus(data) {
     if (atBottom) log.scrollTop = log.scrollHeight;
   }
 
-  if (!authLost) {
-    setStatusLine(data.restart_pending ? "Restart pending after current track." : "Connected.");
-  }
+  updateConnectionStatus();
 }
 
 async function fetchStatus() {
@@ -393,6 +456,54 @@ function stopPolling() {
   }
 }
 
+function connectEvents() {
+  if (authLost || eventSource !== null || document.visibilityState !== "visible") return;
+  if (typeof window.EventSource !== "function") {
+    startPolling();
+    return;
+  }
+  const es = new window.EventSource("/api/v1/events");
+  eventSource = es;
+
+  es.addEventListener("open", () => {
+    if (es !== eventSource || authLost) return;
+    stopPolling();
+    updateConnectionStatus();
+  });
+
+  es.addEventListener("status", (ev) => {
+    if (es !== eventSource || authLost) return;
+    let data = null;
+    try {
+      data = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (data && typeof data === "object") {
+      stopPolling();
+      renderStatus(data);
+    }
+  });
+
+  es.addEventListener("error", () => {
+    if (es !== eventSource || authLost) return;
+    if (es.readyState === window.EventSource.CLOSED) {
+      eventSource = null;
+      startPolling();
+    } else {
+      setStatusLine("Reconnecting…");
+    }
+    fetchStatus();
+  });
+}
+
+function disconnectEvents() {
+  if (eventSource !== null) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
 el.errorDismiss.addEventListener("click", clearError);
 
 el.btnPlayRandom.addEventListener("click", () => {
@@ -431,10 +542,15 @@ window.addEventListener("hashchange", () => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
-    fetchStatus();
-    startPolling();
+    fetchStatus().then(() => {
+      if (!authLost && document.visibilityState === "visible") {
+        connectEvents();
+      }
+    });
   } else {
+    disconnectEvents();
     stopPolling();
+    stopProgressTimer();
   }
 });
 
@@ -442,6 +558,6 @@ document.addEventListener("visibilitychange", () => {
   await fetchStatus();
   if (!authLost) {
     await loadBrowse(readHashDirToken());
-    startPolling();
+    connectEvents();
   }
 })();
