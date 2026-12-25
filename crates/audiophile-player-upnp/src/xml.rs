@@ -373,6 +373,45 @@ pub fn deterministic_udn(friendly_name: &str) -> String {
     )
 }
 
+/// Embedded PNG icon advertised in `/description.xml` `<iconList>` and served over HTTP.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceIcon {
+    pub url: &'static str,
+    pub mimetype: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub bytes: &'static [u8],
+}
+
+/// Device icons extracted from the application's `assets/audiophile-player.ico`.
+pub const DEVICE_ICONS: &[DeviceIcon] = &[
+    DeviceIcon {
+        url: "/icons/icon-32.png",
+        mimetype: "image/png",
+        width: 32,
+        height: 32,
+        depth: 32,
+        bytes: include_bytes!("../assets/icon-32.png"),
+    },
+    DeviceIcon {
+        url: "/icons/icon-48.png",
+        mimetype: "image/png",
+        width: 48,
+        height: 48,
+        depth: 32,
+        bytes: include_bytes!("../assets/icon-48.png"),
+    },
+    DeviceIcon {
+        url: "/icons/icon-256.png",
+        mimetype: "image/png",
+        width: 256,
+        height: 256,
+        depth: 32,
+        bytes: include_bytes!("../assets/icon-256.png"),
+    },
+];
+
 /// Render `/description.xml` for `urn:schemas-upnp-org:device:MediaRenderer:1`.
 pub fn render_device_description_xml(udn: &str, friendly_name: &str, dac_name: &str) -> String {
     let fname = xml_escape(friendly_name);
@@ -381,6 +420,17 @@ pub fn render_device_description_xml(udn: &str, friendly_name: &str, dac_name: &
     ));
     let udn_esc = xml_escape(udn);
     let version = xml_escape(env!("CARGO_PKG_VERSION"));
+    let mut icon_list_xml = String::new();
+    for icon in DEVICE_ICONS {
+        icon_list_xml.push_str(&format!(
+            "      <icon>\n        <mimetype>{}</mimetype>\n        <width>{}</width>\n        <height>{}</height>\n        <depth>{}</depth>\n        <url>{}</url>\n      </icon>\n",
+            xml_escape(icon.mimetype),
+            icon.width,
+            icon.height,
+            icon.depth,
+            xml_escape(icon.url),
+        ));
+    }
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">\n\
@@ -400,6 +450,9 @@ pub fn render_device_description_xml(udn: &str, friendly_name: &str, dac_name: &
     <serialNumber>AP-WDMKS-01</serialNumber>\n\
     <UDN>{udn_esc}</UDN>\n\
     <dlna:X_DLNADOC xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">DMR-1.50</dlna:X_DLNADOC>\n\
+    <iconList>\n\
+{icon_list_xml}\
+    </iconList>\n\
     <serviceList>\n\
       <service>\n\
         <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\n\

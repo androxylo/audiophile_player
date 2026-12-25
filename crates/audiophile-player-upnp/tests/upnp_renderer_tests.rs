@@ -16,14 +16,18 @@ use audiophile_player_upnp::xml::{
 };
 use audiophile_player_upnp::{TransportState, UpnpRendererConfig, UpnpRendererServer};
 
-fn send_raw_http(port: u16, raw_req: &str) -> String {
+fn send_raw_http_bytes(port: u16, raw_req: &str) -> Vec<u8> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect UPnP server");
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     s.write_all(raw_req.as_bytes()).unwrap();
     s.flush().unwrap();
-    let mut resp = String::new();
-    let _ = s.read_to_string(&mut resp);
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
     resp
+}
+
+fn send_raw_http(port: u16, raw_req: &str) -> String {
+    String::from_utf8(send_raw_http_bytes(port, raw_req)).expect("UTF-8 HTTP response")
 }
 
 fn soap_post(port: u16, path: &str, service_urn: &str, action: &str, args_xml: &str) -> String {
@@ -867,5 +871,119 @@ fn set_av_transport_uri_and_next_reject_loopback_and_link_local_ssrf() {
 
     assert!(srv.state().snapshot().current.is_none());
     assert!(srv.state().snapshot().next.is_none());
+    srv.shutdown();
+}
+
+#[test]
+fn serves_embedded_png_device_icons_matching_description_icon_list() {
+    use audiophile_player_upnp::xml::DEVICE_ICONS;
+
+    let shared = SharedControl::new(std::env::temp_dir(), "Icon Test DAC");
+    let mut srv = UpnpRendererServer::start(
+        shared,
+        UpnpRendererConfig {
+            friendly_name: "Icon Test".to_string(),
+            port: None,
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            enable_ssdp: false,
+        },
+    )
+    .unwrap();
+    let port = srv.port();
+
+    let desc = send_raw_http(
+        port,
+        &format!(
+            "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(desc.starts_with("HTTP/1.1 200 OK"));
+    let icon_list_pos = desc.find("<iconList>").expect("missing <iconList>");
+    let icon_list_end = desc.find("</iconList>").expect("missing </iconList>");
+    let service_list_pos = desc.find("<serviceList>").expect("missing <serviceList>");
+    assert!(
+        icon_list_pos < icon_list_end && icon_list_end < service_list_pos,
+        "<iconList> must close before <serviceList>"
+    );
+    let icon_list = &desc[icon_list_pos..icon_list_end];
+    assert_eq!(
+        icon_list.matches("<icon>").count(),
+        DEVICE_ICONS.len(),
+        "description.xml must advertise every embedded icon"
+    );
+
+    for icon in DEVICE_ICONS {
+        let expected_snippet = format!(
+            "<mimetype>{}</mimetype>\n        <width>{}</width>\n        <height>{}</height>\n        <depth>{}</depth>\n        <url>{}</url>",
+            icon.mimetype, icon.width, icon.height, icon.depth, icon.url
+        );
+        assert!(
+            icon_list.contains(&expected_snippet),
+            "missing icon metadata for {}",
+            icon.url
+        );
+
+        let get_raw = send_raw_http_bytes(
+            port,
+            &format!(
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                icon.url
+            ),
+        );
+        let sep = get_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let headers = std::str::from_utf8(&get_raw[..sep]).expect("UTF-8 headers");
+        let body = &get_raw[sep + 4..];
+
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(headers.contains(&format!("CONTENT-TYPE: {}", icon.mimetype)));
+        assert!(headers.contains(&format!("CONTENT-LENGTH: {}", icon.bytes.len())));
+        assert!(headers.contains("CACHE-CONTROL: public, max-age=86400"));
+        assert_eq!(body, icon.bytes, "icon bytes mismatch for {}", icon.url);
+
+        // Verify actual PNG magic and IHDR metadata match declared dimensions and bit depth.
+        assert_eq!(
+            &body[..8],
+            b"\x89PNG\r\n\x1a\n",
+            "invalid PNG signature for {}",
+            icon.url
+        );
+        assert_eq!(&body[12..16], b"IHDR");
+        let ihdr_w = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        let ihdr_h = u32::from_be_bytes(body[20..24].try_into().unwrap());
+        let bit_depth = body[24];
+        let color_type = body[25];
+        let channels: u32 = match color_type {
+            6 => 4, // RGBA
+            2 => 3, // RGB
+            _ => panic!("unexpected PNG color_type {color_type} for {}", icon.url),
+        };
+        assert_eq!(ihdr_w, icon.width);
+        assert_eq!(ihdr_h, icon.height);
+        assert_eq!(u32::from(bit_depth) * channels, icon.depth);
+
+        let head_raw = send_raw_http_bytes(
+            port,
+            &format!(
+                "HEAD {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                icon.url
+            ),
+        );
+        let head_sep = head_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HEAD header separator");
+        let head_headers = std::str::from_utf8(&head_raw[..head_sep]).expect("UTF-8 HEAD headers");
+        assert!(head_headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(head_headers.contains(&format!("CONTENT-LENGTH: {}", icon.bytes.len())));
+        assert!(
+            head_raw[head_sep + 4..].is_empty(),
+            "HEAD must return empty body for {}",
+            icon.url
+        );
+    }
+
     srv.shutdown();
 }

@@ -26,7 +26,7 @@ use crate::services::{
 use crate::ssdp::{SsdpService, detect_local_ipv4};
 use crate::state::UpnpRendererState;
 use crate::xml::{
-    AVTRANSPORT_SCPD_XML, CONNECTION_MANAGER_SCPD_XML, RENDERING_CONTROL_SCPD_XML,
+    AVTRANSPORT_SCPD_XML, CONNECTION_MANAGER_SCPD_XML, DEVICE_ICONS, RENDERING_CONTROL_SCPD_XML,
     deterministic_udn, render_device_description_xml,
 };
 
@@ -453,6 +453,17 @@ fn handle_connection(
                 "text/xml; charset=\"utf-8\"",
                 &[],
                 scpd_xml.as_bytes(),
+                is_head,
+            );
+            return;
+        }
+        if let Some(icon) = DEVICE_ICONS.iter().find(|icon| icon.url == path) {
+            let _ = write_http_reply(
+                stream,
+                "200 OK",
+                icon.mimetype,
+                &[("CACHE-CONTROL", "public, max-age=86400")],
+                icon.bytes,
                 is_head,
             );
             return;

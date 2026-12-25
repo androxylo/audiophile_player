@@ -9,7 +9,7 @@ code (file references are relative to `crates/`) or marked *open*. Decisions bel
 |---|---|
 | Distribution | All 11 crates on crates.io (`cargo install audiophile-player --locked` works from crates.io alone). GitHub Releases ship the Windows Inno Setup installer (`audiophile-player-setup-v0.6.0-win-x64.exe`), portable zip, and `bootstrap.ps1` (all no-Setup paths remain supported permanently). |
 | Runtime | Windows 10/11 x64 only (includes native `--tray` mode). The binary *compiles* on macOS/Linux and `help --json` works there, but `doctor` reports the OS as unsupported. |
-| Control | Programmatic interfaces: stdio MCP (`audiophile-player mcp`, 25 tools) and the authenticated localhost HTTP API (`/api/v1`, OpenAPI 3.1 at `docs/openapi.json` and `GET /api/v1/openapi.json`). Built-in single-page Web UI (Step 2) served on loopback via `audiophile-player open`. UPnP AV renderer on the LAN (SSRF-filtered; advertises `Next`). |
+| Control | Programmatic interfaces: stdio MCP (`audiophile-player mcp`, 25 tools) and the authenticated localhost HTTP API (`/api/v1`, OpenAPI 3.1 at `docs/openapi.json` and `GET /api/v1/openapi.json`). Built-in single-page Web UI (Step 2) served on loopback via `audiophile-player open`. UPnP AV renderer on the LAN (SSRF-filtered; advertises `Next` and PNG device icons). |
 | Sibling tools | `roomfir` (room-correction and crossover filters, feeds `[convolution]`), `mqa-detector` (read-only FLAC library audit, independent). Both on crates.io. |
 
 ## 2. HTTP interface review
@@ -63,7 +63,7 @@ design) and GENA eventing.
 
 | # | Gap | Effort | Status |
 |---|---|---|---|
-| 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S | Partial in v0.6.0 — `Next` advertised; device icon open |
+| 6 | Advertise `Next` in `CurrentTransportActions`. It works, but the actions list is `Play,Stop,Pause,Seek` (`upnp/src/services.rs:273`, `state.rs:888`), so control points grey the button out. Add a device icon. | S | Done on `main` (post-v0.6.0) — `Next` advertised (v0.6.0) and embedded PNG `<iconList>` (32/48/256 px) served at `/icons/icon-*.png` |
 | 7 | Server-sent events at `/api/v1/events`, fed from the same state as GENA, so clients stop polling. | M | Done on `main` (post-v0.6.0) — authenticated SSE with capped stream slots, live peak refresh, and Web UI fallback |
 | 8 | Seek and previous over HTTP. | M | Done on `main` (post-v0.6.0) — `POST /api/v1/previous`, `POST /api/v1/seek`, local FLAC frame seek, UPnP seek/restart reuse, Web UI controls |
 | 9 | HTTPS streams. Today they are rejected (`http_stream.rs`), which blocks streaming-service URLs pushed by BubbleUPnP or mconnect. | L | Open |

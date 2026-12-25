@@ -15,7 +15,7 @@ readme = "README.md"
 keywords = ["upnp", "dlna", "media-renderer", "ssdp", "audio"]
 categories = ["multimedia::audio", "network-programming"]
 rust-version.workspace = true
-include = ["/src/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/assets/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]
 # --- end crates.io metadata ---
 
 [dependencies]
