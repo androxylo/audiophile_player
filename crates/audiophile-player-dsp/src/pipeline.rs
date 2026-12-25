@@ -571,6 +571,37 @@ impl StreamingPipelineSession {
         })
     }
 
+    /// Refresh the quantizer state, effective shaper, and output bit depth in a pre-built
+    /// `Option<GaplessCarryover>` after deferred quantization finishes (e.g. pre-rendered short
+    /// tracks in Ultimate Mode where unity flush ran before `reconfigure_quantizer_for_headroom`
+    /// and block quantization).
+    pub fn refresh_carry_quantizer(&self, carry: &mut Option<GaplessCarryover>) {
+        let quantizer_state = if self.report.effective_shaper != NoiseShaperProfile::Bypass {
+            Some(self.quantizer.export_state())
+        } else {
+            None
+        };
+        if let Some(c) = carry.as_mut() {
+            c.output_bits = self.report.output_bits;
+            c.effective_shaper = self.report.effective_shaper;
+            c.quantizer_state = quantizer_state;
+        } else if quantizer_state.is_some() {
+            *carry = Some(GaplessCarryover {
+                internal_rate_hz: self.report.internal_rate_hz,
+                output_rate_hz: self.report.output_rate_hz,
+                output_bits: self.report.output_bits,
+                effective_shaper: self.report.effective_shaper,
+                upsampler: None,
+                deemphasis: None,
+                convolver: None,
+                additive_output_tail: None,
+                pre_boundary_frames: 0,
+                downsampler: None,
+                quantizer_state,
+            });
+        }
+    }
+
     /// Run Stages 2 -> 2.5 -> 3 -> 4 -> 4.5 (`upsampler -> deemphasis -> convolver -> delayer ->
     /// last-stage downsampler`) at **unity gain (`1.0`)** in pure `f64`, without quantizing yet.
     pub fn process_block_unity_f64(

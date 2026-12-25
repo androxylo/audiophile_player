@@ -792,6 +792,55 @@ fn apply_incoming_carryover(
     Some((additive_tail, had_gapless_carryover))
 }
 
+/// Quantize and push `lead` frames of Track A's held-back pre-boundary `additive_tail` onto
+/// silence AFTER `TrackStart(B)` has been queued, so the RT pump crosses `[TrackEnd(A),
+/// TrackStart(B), PcmBlock(lead), ...]` gaplessly without dropping `lead` as orphaned.
+#[allow(clippy::too_many_arguments)]
+fn push_additive_lead_block(
+    session: &mut audiophile_player_dsp::pipeline::StreamingPipelineSession,
+    buf: &BoundedBlockStreamBuffer,
+    epoch: u64,
+    lead: usize,
+    additive_tail: &mut Option<(ConvolutionTail, usize)>,
+    panic_backup_carry: &mut Option<GaplessCarryover>,
+    cleared_panic_backup: &mut bool,
+) -> bool {
+    let mut remaining = lead;
+    while remaining > 0 {
+        let Some((sr, avail)) = additive_tail
+            .as_ref()
+            .map(|(ct, off)| (ct.sample_rate_hz, ct.left.len().saturating_sub(*off)))
+        else {
+            break;
+        };
+        let take = remaining.min(avail).min(65_536);
+        if take == 0 {
+            break;
+        }
+        let zeros = StereoF64Buffer {
+            sample_rate_hz: sr,
+            left: vec![0.0; take],
+            right: vec![0.0; take],
+        };
+        match session.quantize_scaled_block(&zeros, 0.0, additive_tail) {
+            Ok(pcm) if !pcm.is_empty() => {
+                if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+                    *panic_backup_carry = None;
+                    return false;
+                }
+                if !*cleared_panic_backup {
+                    *panic_backup_carry = None;
+                    *cleared_panic_backup = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        remaining -= take;
+    }
+    true
+}
+
 /// Quantize and push any residual `additive_tail` samples onto silence if the track ended
 /// (or errored) before Track A's carried REW tail finished decaying.
 fn drain_remaining_additive_tail(
@@ -922,6 +971,7 @@ struct E3ScanHandle {
     started: Instant,
     cancel: Arc<AtomicBool>,
     allow_background: bool,
+    allow_persist: bool,
 }
 
 impl Drop for E3ScanHandle {
@@ -960,7 +1010,7 @@ impl E3ScanHandle {
             }
             let waited = wait_start.elapsed();
             if waited >= deadline {
-                self.allow_background = true;
+                self.allow_background = self.allow_persist;
                 return E3JoinResult::TimedOut {
                     elapsed_s: self.started.elapsed().as_secs_f64(),
                 };
@@ -986,6 +1036,7 @@ fn spawn_e3_peak_scan(
     file_mtime: u64,
     header_md5: Option<[u8; 16]>,
     spec: audiophile_player_core::format::StreamSpec,
+    allow_persist: bool,
 ) -> E3ScanHandle {
     // Review #10 HP-07 / UL4: cancel any previous track's lingering background E3 worker so
     // rapid skips never pile up concurrent whole-file decodes.
@@ -1117,8 +1168,8 @@ fn spawn_e3_peak_scan(
             };
             let seconds = scan.frames_scanned as f64 / f64::from(eff_rate.max(1));
 
-            // Persist peak-only upsert ONLY when uncancelled and MD5 verified (I3).
-            if md5_verified && !cancel_w.load(Ordering::Acquire) {
+            // Persist peak-only upsert ONLY when allowed, uncancelled, and MD5 verified (I3).
+            if allow_persist && md5_verified && !cancel_w.load(Ordering::Acquire) {
                 if let Some((ref root, ref rel_folder, ref file_name)) = track_loc {
                     let head_hash = file_head_4k_hash(&path_buf);
                     if let Ok(Some(merged)) = filter_db.upsert_track_peak_only_nonblocking(
@@ -1165,6 +1216,7 @@ fn spawn_e3_peak_scan(
         started,
         cancel,
         allow_background: false,
+        allow_persist,
     }
 }
 
@@ -1463,9 +1515,9 @@ where
     } else {
         0.0
     };
-    let header_short = total_duration_s.is_some_and(|d| {
-        d.is_finite() && (d - safe_offset_s).max(0.0) < f64::from(ULTIMATE_LOOKAHEAD_SECONDS)
-    });
+    let allow_learn = safe_offset_s == 0.0;
+    let header_short = total_duration_s
+        .is_some_and(|d| d.is_finite() && d < f64::from(ULTIMATE_LOOKAHEAD_SECONDS));
     if header_short {
         return stream_short_track_normal(
             pipeline,
@@ -1533,6 +1585,7 @@ where
                 file_mtime,
                 header_md5,
                 spec,
+                allow_learn,
             )
         })
     } else {
@@ -1569,9 +1622,9 @@ where
         }
     };
 
-    // --- M3 Runtime Short-Track Check (e.g. total_samples == 0 header or seek into last < 30 s) ---
+    // --- M3 Runtime Short-Track Check (e.g. total_samples == 0 header; seeks stay in Ultimate) ---
     let max_window_frames = u64::from(spec.sample_rate_hz) * u64::from(ULTIMATE_LOOKAHEAD_SECONDS);
-    if hit_eof_in_w0 && w0_frames < max_window_frames {
+    if hit_eof_in_w0 && w0_frames < max_window_frames && safe_offset_s == 0.0 {
         let actual_dur_s = w0_frames as f64 / f64::from(spec.sample_rate_hz.max(1));
         let short_dur_s = if safe_offset_s > 0.0 {
             total_duration_s.or(Some(safe_offset_s + actual_dur_s))
@@ -1775,6 +1828,7 @@ where
     // Schema-3 cache yielded an accurate `tp8x-64` peak (e.g. E3 timed out or synthetic source),
     // feed an inline `GatedPeakScanner` across W0 + W4 so EOF persistence still satisfies I1!
     let mut inline_peak_scanner = if !is_streaming
+        && allow_learn
         && ult.config.learn_on_play
         && local_path.is_some()
         && e3_scan_result.is_none()
@@ -1937,46 +1991,20 @@ where
     };
     // Review #10 CQ1: align Track A's held-back `pre_boundary_frames` with Track B's emitted
     // `w2_prering_frames` so both tracks meet at the exact nominal track boundary even if their
-    // filter lengths differ.
-    if had_gapless_carryover && pre_a_hint != w2_prering_frames {
-        if pre_a_hint > w2_prering_frames {
-            let lead = pre_a_hint - w2_prering_frames;
-            let lead_info = additive_tail.as_ref().map(|(ct, off)| {
-                (
-                    ct.sample_rate_hz,
-                    lead.min(ct.left.len().saturating_sub(*off)),
-                )
-            });
-            if let Some((sr, take)) = lead_info {
-                if take > 0 {
-                    let zeros = StereoF64Buffer {
-                        sample_rate_hz: sr,
-                        left: vec![0.0; take],
-                        right: vec![0.0; take],
-                    };
-                    if let Ok(pcm) = session.quantize_scaled_block(&zeros, 0.0, &mut additive_tail)
-                    {
-                        if !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm))
-                        {
-                            *panic_backup_carry = None;
-                            return UltimateStreamResult::Aborted;
-                        }
-                    }
-                }
+    // filter lengths differ. Trimming happens before `TrackStart(B)`; any `lead` block is pushed
+    // AFTER `TrackStart(B)` so the RT pump never drops it as orphaned.
+    if had_gapless_carryover && pre_a_hint < w2_prering_frames {
+        let mut trim = w2_prering_frames - pre_a_hint;
+        for blk in &mut w2_rendered {
+            if trim == 0 {
+                break;
             }
-        } else {
-            let mut trim = w2_prering_frames - pre_a_hint;
-            for blk in &mut w2_rendered {
-                if trim == 0 {
-                    break;
-                }
-                let n = blk.left.len().min(trim);
-                blk.left.drain(..n);
-                blk.right.drain(..n);
-                trim -= n;
-            }
-            w2_rendered.retain(|b| !b.is_empty());
+            let n = blk.left.len().min(trim);
+            blk.left.drain(..n);
+            blk.right.drain(..n);
+            trim -= n;
         }
+        w2_rendered.retain(|b| !b.is_empty());
     }
 
     if !buf.push_for_epoch(
@@ -2009,6 +2037,21 @@ where
     let mut error_warning: Option<String> = None;
     let mut whole_track_m_linear = m30_linear;
     let mut cleared_panic_backup = false;
+
+    if had_gapless_carryover
+        && pre_a_hint > w2_prering_frames
+        && !push_additive_lead_block(
+            &mut session,
+            buf,
+            epoch,
+            pre_a_hint - w2_prering_frames,
+            &mut additive_tail,
+            panic_backup_carry,
+            &mut cleared_panic_backup,
+        )
+    {
+        return UltimateStreamResult::Aborted;
+    }
 
     for (w3_idx, unity_blk) in w2_rendered.into_iter().enumerate() {
         let _ = w3_idx;
@@ -2291,7 +2334,7 @@ where
 
     // --- U5b Learn-on-Play: Persist Verified Whole-Track Results Atomically ONCE at Clean EOF ---
     let wrote_yaml =
-        if !had_error && ult.config.learn_on_play && !is_streaming && local_path.is_some() {
+        if !had_error && allow_learn && ult.config.learn_on_play && !is_streaming && local_path.is_some() {
             let accurate_source_peak = e3_scan_result
                 .map(|(s, _)| (s.sample_peak_linear, s.true_peak_dbtp))
                 .or_else(|| {
@@ -3296,6 +3339,10 @@ where
 
     // Review #10 UL1 + CQ5: apply incoming gapless carryover via the shared helper so Track A's
     // pre-scaled `additive_output_tail` overlap-adds seamlessly onto this short track's opening!
+    let pre_a_hint = incoming_carryover
+        .as_ref()
+        .filter(|c| c.output_rate_hz == session.report().output_rate_hz)
+        .map_or(0, |c| c.pre_boundary_frames);
     let Some((mut additive_tail, had_gapless_carryover)) = apply_incoming_carryover(
         pipeline,
         &mut session,
@@ -3330,6 +3377,21 @@ where
     let mut had_error = false;
     let mut error_warning: Option<String> = None;
     let mut cleared_panic_backup = false;
+
+    if had_gapless_carryover
+        && pre_a_hint > 0
+        && !push_additive_lead_block(
+            &mut session,
+            buf,
+            epoch,
+            pre_a_hint,
+            &mut additive_tail,
+            panic_backup_carry,
+            &mut cleared_panic_backup,
+        )
+    {
+        return UltimateStreamResult::Aborted;
+    }
 
     if let Some((u_blocks, ending_unity, mut raw_carry, was_gapless)) = rendered_unity {
         // Scale any pre-rendered gapless tail by the now-locked `fixed_g` (since unity flush ran
@@ -3411,6 +3473,7 @@ where
         }
 
         if was_gapless && !had_error {
+            session.refresh_carry_quantizer(&mut raw_carry);
             return UltimateStreamResult::Played {
                 next_carryover: raw_carry,
                 next_pending_end: true,
@@ -7229,6 +7292,548 @@ mod tests {
             "W4 HTTP stream cancellation must return Aborted (not Played/Failed), got {res_w4:?}"
         );
 
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn cq1_lead_block_follows_track_start_and_crosses_gaplessly_when_filter_prering_shrinks() {
+        let root = temp_dir("cq1_lead_order");
+        let music_root = root.join("music");
+        let choices_path = root.join("my-filters.yaml");
+        fs::create_dir_all(&music_root).unwrap();
+        let track_a = music_root.join("01_lp.flac");
+        let track_b = music_root.join("02_mp.flac");
+        fs::write(&track_a, b"a").unwrap();
+        fs::write(&track_b, b"b").unwrap();
+        fs::write(
+            &choices_path,
+            "schema: 2\n\ntracks:\n  \"main:01_lp.flac\":\n    filter: gauss-long-lp\n  \"main:02_mp.flac\":\n    filter: short-mp\n",
+        )
+        .unwrap();
+
+        let mut manifest = LibraryManifest::default();
+        manifest.upsert_root("main", &music_root);
+        let ult = UltimateRuntimeContext::new(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            FilterDbStore::new(root.join("filterdb")),
+            manifest,
+            choices_path,
+            FilterMode::Mine,
+        );
+        let pipeline = make_fast_ultimate_pipeline();
+
+        let src_frames_a = 44_100usize * 31;
+        let src_frames_b = 44_100usize * 31;
+        let mut src_a = SyntheticSource::sine(44_100, 31.0, 0.2, false);
+        let mut src_b = SyntheticSource::sine(44_100, 31.0, 0.2, false);
+
+        // Stream Track A (short-lp -> pre_boundary_frames > 0) while draining its blocks.
+        let buf_a = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep_a = buf_a.current_epoch();
+        let buf_a_c = Arc::clone(&buf_a);
+        let drain_a = std::thread::spawn(move || {
+            let mut frames = 0usize;
+            loop {
+                match buf_a_c.pop_for_epoch_timeout(ep_a, Duration::from_secs(60)) {
+                    Some(StreamEvent::TrackStart { .. }) => {}
+                    Some(StreamEvent::PcmBlock(b)) => frames += b.frames.len(),
+                    Some(StreamEvent::TrackEnd) => break,
+                    None => break,
+                    other => panic!("unexpected Track A event: {other:?}"),
+                }
+            }
+            frames
+        });
+        let mut carry = None;
+        let mut backup = None;
+        let mut pend = false;
+        let res_a = stream_track_ultimate(
+            &pipeline,
+            &ult,
+            &buf_a,
+            ep_a,
+            || false,
+            &mut src_a,
+            &track_a,
+            Some(&track_a),
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(31.0),
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            true,
+            16_384,
+        );
+        buf_a.close();
+        let frames_a = drain_a.join().unwrap();
+        let (carry_a, pend_a) = match res_a {
+            UltimateStreamResult::Played {
+                next_carryover,
+                next_pending_end,
+                ..
+            } => (next_carryover, next_pending_end),
+            other => panic!("Track A failed: {other:?}"),
+        };
+        let pre_a = carry_a.as_ref().expect("carry_a").pre_boundary_frames;
+        assert!(pend_a, "Track A must defer TrackEnd for gapless handoff");
+        assert!(pre_a > 0, "short-lp Track A must have pre_boundary_frames > 0");
+
+        // Stream Track B (short-mp -> w2_prering_frames == 0 < pre_a) after a sentinel block
+        // from Track A, draining via `try_pop_continuous_pcm_block_with_peak` to prove the RT pump
+        // crosses [TrackEnd, TrackStart(B), PcmBlock(lead), ...] without returning TrackEnd early!
+        let buf_b = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep_b = buf_b.current_epoch();
+        // Seed 10 s of Track A sentinel so `short-mp` clears the W2 throughput check (~3.5x RT)
+        // even under heavy parallel test contention and is NOT switched to `gauss-long-lp`.
+        let sentinel_frames = 352_800usize * 10;
+        assert!(buf_b.push_for_epoch(
+            ep_b,
+            StreamEvent::PcmBlock(audiophile_player_core::buffer::InterleavedInt32Buffer {
+                sample_rate_hz: 352_800,
+                frames: vec![[0, 0]; sentinel_frames],
+            }),
+        ));
+        let buf_b_c = Arc::clone(&buf_b);
+        let drain_b = std::thread::spawn(move || {
+            // Wait until Track B has pushed TrackStart(B) + its lead/first PcmBlock past the
+            // sentinel so the boundary test checks event ordering rather than racing startup.
+            let wait_deadline = Instant::now() + Duration::from_secs(60);
+            while buf_b_c.buffered_frames() <= sentinel_frames && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut frames = 0usize;
+            let mut boundary_crossed_gaplessly = true;
+            let mut saw_final_end = false;
+            let mut track_b_filter = None;
+            loop {
+                let (res, _) = buf_b_c.try_pop_continuous_pcm_block_with_peak(
+                    ep_b,
+                    352_800,
+                    audiophile_player_core::format::DacWireFormat::Int32,
+                    false,
+                );
+                for ev in buf_b_c.drain_completed_transitions() {
+                    if let StreamEvent::TrackStart { report, .. } = ev {
+                        track_b_filter = Some(report.dsp_plan.filter);
+                    }
+                }
+                match res {
+                    crate::prefetch::PopBlockResult::Block(b) => frames += b.frames.len(),
+                    crate::prefetch::PopBlockResult::TrackEnd => {
+                        if frames < src_frames_b * 8 {
+                            boundary_crossed_gaplessly = false;
+                            // Keep draining remaining events so Track B's producer never blocks.
+                            while let Some(ev) =
+                                buf_b_c.pop_for_epoch_timeout(ep_b, Duration::from_secs(60))
+                            {
+                                match ev {
+                                    StreamEvent::PcmBlock(b) => frames += b.frames.len(),
+                                    StreamEvent::TrackEnd => {
+                                        saw_final_end = true;
+                                        break;
+                                    }
+                                    StreamEvent::TrackStart { report, .. } => {
+                                        track_b_filter = Some(report.dsp_plan.filter);
+                                    }
+                                    other => panic!("unexpected late Track B event: {other:?}"),
+                                }
+                            }
+                        } else {
+                            saw_final_end = true;
+                        }
+                        break;
+                    }
+                    crate::prefetch::PopBlockResult::Underrun => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    crate::prefetch::PopBlockResult::StaleOrClosed => break,
+                }
+            }
+            (frames, boundary_crossed_gaplessly, saw_final_end, track_b_filter)
+        });
+        let mut carry_in = carry_a;
+        let mut backup_b = None;
+        let mut pend_b = pend_a;
+        let res_b = stream_track_ultimate(
+            &pipeline,
+            &ult,
+            &buf_b,
+            ep_b,
+            || false,
+            &mut src_b,
+            &track_b,
+            Some(&track_b),
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(31.0),
+            &mut carry_in,
+            &mut backup_b,
+            &mut pend_b,
+            false,
+            16_384,
+        );
+        assert!(matches!(res_b, UltimateStreamResult::Played { .. }));
+        let (frames_b_with_sentinel, boundary_crossed_gaplessly, saw_final_end, track_b_filter) =
+            drain_b.join().unwrap();
+        assert_eq!(
+            track_b_filter,
+            Some(FilterArchetype::ShortMp),
+            "Track B must actually run short-mp so pre_a > w2_prering_frames exercises the lead branch"
+        );
+        assert!(
+            boundary_crossed_gaplessly && saw_final_end,
+            "RT pump must cross A->B gaplessly and hit TrackEnd only once (at B's EOF)"
+        );
+        let total_frames = frames_a + (frames_b_with_sentinel - sentinel_frames);
+        assert_eq!(
+            total_frames,
+            (src_frames_a + src_frames_b) * 8,
+            "total output frames across shrinking-prering boundary must equal (N_A + N_B) * 8"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seek_in_ultimate_preserves_user_override_cached_exact_m_and_skips_learn() {
+        let root = temp_dir("seek_preserves_identity");
+        let music_root = root.join("music");
+        let choices_path = root.join("my-filters.yaml");
+        fs::create_dir_all(&music_root).unwrap();
+        let track_path = music_root.join("01_seekable.flac");
+        let amp = 10.0_f64.powf(-8.0 / 20.0);
+        write_test_sine_flac_16(&track_path, 44_100, 35, amp);
+        fs::write(
+            &choices_path,
+            "schema: 2\n\ntracks:\n  \"main:01_seekable.flac\":\n    filter: short-lp\n    note: \"override\"\n",
+        )
+        .unwrap();
+
+        let mut manifest = LibraryManifest::default();
+        manifest.upsert_root("main", &music_root);
+        let mut ult = UltimateRuntimeContext::new(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: true,
+            },
+            FilterDbStore::new(root.join("filterdb")),
+            manifest,
+            choices_path,
+            FilterMode::Mine,
+        );
+        ult.e3_scan_deadline = Duration::from_secs(30);
+        let pipeline = make_fast_ultimate_pipeline();
+
+        let run_at = |offset_s: f64| {
+            let mut src = FlacBlockReader::open(&track_path).unwrap();
+            let skip = (offset_s * 44_100.0).round() as u64;
+            if skip > 0 {
+                let _ = src.skip_frames(skip, None).unwrap();
+            }
+            let buf = BoundedBlockStreamBuffer::with_limits(
+                ULTIMATE_MAX_BUFFERED_FRAMES,
+                Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+            );
+            let ep = buf.current_epoch();
+            let buf_c = Arc::clone(&buf);
+            let h = std::thread::spawn(move || drain_track_events(&buf_c, ep));
+            let mut carry = None;
+            let mut backup = None;
+            let mut pend = false;
+            let res = stream_track_ultimate_with_w2_hook(
+                &pipeline,
+                &ult,
+                &buf,
+                ep,
+                || false,
+                &mut src,
+                &track_path,
+                Some(&track_path),
+                None,
+                None,
+                None,
+                PlayModeLabel::SingleFile,
+                Some(35.0),
+                offset_s,
+                &mut carry,
+                &mut backup,
+                &mut pend,
+                false,
+                16_384,
+                |_| {},
+            );
+            let wrote_yaml = match res {
+                UltimateStreamResult::Played { wrote_yaml, .. } => wrote_yaml,
+                other => panic!("offset={offset_s} failed: {other:?}"),
+            };
+            let (rep, _, _) = h.join().unwrap();
+            (rep, wrote_yaml)
+        };
+
+        // Run 1 (0 s): warms Schema-3 cache with exact M + tp8x-64.
+        let (rep0, wrote0) = run_at(0.0);
+        assert!(wrote0, "full play from 0 s should persist learn-on-play YAML");
+        let ur0 = rep0.ultimate_report.as_ref().expect("ultimate report at 0 s");
+        assert_eq!(ur0.active_filter.as_deref(), Some("short-lp"));
+        assert!(ur0.override_label.is_some());
+
+        // Run 2 (5 s mid-track): hits cache + keeps override, does NOT learn.
+        let (rep5, wrote5) = run_at(5.0);
+        assert!(!wrote5, "mid-track seek must NOT write learn-on-play YAML");
+        let ur5 = rep5.ultimate_report.as_ref().expect("ultimate report at 5 s");
+        assert_eq!(ur5.mode, "ultimate: cached");
+        assert_eq!(ur5.active_filter, ur0.active_filter);
+        assert_eq!(ur5.override_label, ur0.override_label);
+        assert_eq!(ur5.peak_source.as_deref(), Some("exact-M"));
+        assert!(ur5.cache_hit, "seek at 5 s must hit cached exact M");
+        assert!(
+            (ur5.fixed_gain_db - ur0.fixed_gain_db).abs() < 1e-9,
+            "seek gain {} must match full-play gain {}",
+            ur5.fixed_gain_db,
+            ur0.fixed_gain_db
+        );
+
+        // Run 3 (25 s, remaining 10 s < 30 s): stays on Ultimate path (not downgraded to normal <30 s).
+        let (rep25, wrote25) = run_at(25.0);
+        assert!(!wrote25, "seek into last <30 s must NOT write learn-on-play YAML");
+        let ur25 = rep25.ultimate_report.as_ref().expect("ultimate report at 25 s");
+        assert_eq!(ur25.mode, "ultimate: cached");
+        assert_eq!(ur25.active_filter, ur0.active_filter);
+        assert_eq!(ur25.override_label, ur0.override_label);
+        assert_eq!(ur25.peak_source.as_deref(), Some("exact-M"));
+        assert!(ur25.cache_hit, "seek at 25 s must hit cached exact M");
+        assert!(
+            (ur25.fixed_gain_db - ur0.fixed_gain_db).abs() < 1e-9,
+            "seek 25 s gain {} must match full-play gain {}",
+            ur25.fixed_gain_db,
+            ur0.fixed_gain_db
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_track_emits_incoming_pre_boundary_frames_before_b_audio() {
+        let db_root = temp_dir("short_pre_boundary");
+        let ult = UltimateRuntimeContext::for_test(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            db_root.clone(),
+        );
+        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy {
+                filter_override: Some(FilterArchetype::Null),
+                ..UpsamplerPolicy::default()
+            },
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+
+        let lead_len = 512usize;
+        let tail_l: Vec<f64> = (0..lead_len).map(|i| 0.25 + (i as f64) * 0.0001).collect();
+        let tail_r: Vec<f64> = tail_l.iter().map(|v| -v).collect();
+        let incoming = GaplessCarryover {
+            internal_rate_hz: 352_800,
+            output_rate_hz: 352_800,
+            output_bits: 24,
+            effective_shaper: NoiseShaperProfile::Bypass,
+            upsampler: None,
+            deemphasis: None,
+            convolver: None,
+            additive_output_tail: Some(ConvolutionTail {
+                sample_rate_hz: 352_800,
+                left: tail_l.clone(),
+                right: tail_r.clone(),
+            }),
+            pre_boundary_frames: lead_len,
+            downsampler: None,
+            quantizer_state: None,
+        };
+
+        let mut src = SyntheticSource::sine(352_800, 0.2, 0.05, false);
+        src.spec.bits_per_sample = 24;
+        let expected_b_frames = src.total_frames;
+
+        let buf = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep = buf.current_epoch();
+        let buf_c = Arc::clone(&buf);
+        let h = std::thread::spawn(move || {
+            let mut order = Vec::new();
+            let mut first_frames = Vec::new();
+            let mut total_frames = 0usize;
+            loop {
+                match buf_c.pop_for_epoch_timeout(ep, Duration::from_secs(30)) {
+                    Some(StreamEvent::TrackEnd) => {
+                        order.push("TrackEnd");
+                        if order.len() > 1 {
+                            break;
+                        }
+                    }
+                    Some(StreamEvent::TrackStart { .. }) => order.push("TrackStart"),
+                    Some(StreamEvent::PcmBlock(b)) => {
+                        if !matches!(order.last(), Some(&"PcmBlock")) {
+                            order.push("PcmBlock");
+                        }
+                        total_frames += b.frames.len();
+                        for f in &b.frames {
+                            if first_frames.len() < lead_len {
+                                first_frames.push(*f);
+                            }
+                        }
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            (order, first_frames, total_frames)
+        });
+
+        let mut carry = Some(incoming);
+        let mut backup = None;
+        let mut pend = true;
+        let res = stream_track_ultimate(
+            &null_pipeline,
+            &ult,
+            &buf,
+            ep,
+            || false,
+            &mut src,
+            Path::new("short_after_long.flac"),
+            None,
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(0.2),
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            false,
+            16_384,
+        );
+        assert!(matches!(res, UltimateStreamResult::Played { .. }));
+        let (order, first_frames, total_frames) = h.join().unwrap();
+        assert_eq!(
+            order,
+            vec!["TrackEnd", "TrackStart", "PcmBlock", "TrackEnd"],
+            "lead block must follow TrackStart(B), never appear before it"
+        );
+        assert_eq!(total_frames, lead_len + expected_b_frames);
+        let scale = 2_147_483_648.0_f64;
+        for (i, &[l, r]) in first_frames.iter().enumerate() {
+            let l_f = f64::from(l) / scale;
+            let r_f = f64::from(r) / scale;
+            assert!(
+                (l_f - tail_l[i]).abs() < 1e-6 && (r_f - tail_r[i]).abs() < 1e-6,
+                "frame {i} mismatch: got ({l_f}, {r_f}), expected ({}, {})",
+                tail_l[i],
+                tail_r[i]
+            );
+        }
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn short_track_prerendered_carry_refreshes_quantizer_after_reconfigure() {
+        let db_root = temp_dir("short_carry_quantizer");
+        let ult = UltimateRuntimeContext::for_test(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            db_root.clone(),
+        );
+        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy {
+                filter_override: Some(FilterArchetype::Null),
+                ..UpsamplerPolicy::default()
+            },
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+
+        let mut src = SyntheticSource::sine(352_800, 0.2, 0.99, false);
+        src.spec.bits_per_sample = 24;
+        // Hot sample peak (> -1 dBFS) forces fixed_g < 0 -> reconfigures Bypass -> noise shaper.
+        let buf = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep = buf.current_epoch();
+        let buf_c = Arc::clone(&buf);
+        let drain_h = std::thread::spawn(move || {
+            loop {
+                match buf_c.pop_for_epoch_timeout(ep, Duration::from_secs(30)) {
+                    Some(StreamEvent::TrackStart { .. }) | Some(StreamEvent::PcmBlock(_)) => {}
+                    Some(StreamEvent::TrackEnd) | None => break,
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        });
+        let mut carry = None;
+        let mut backup = None;
+        let mut pend = false;
+        let res = stream_track_ultimate(
+            &null_pipeline,
+            &ult,
+            &buf,
+            ep,
+            || false,
+            &mut src,
+            Path::new("hot_short.flac"),
+            None,
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(0.2),
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            true,
+            16_384,
+        );
+        buf.close();
+        let _ = drain_h.join();
+        let next_carry = match res {
+            UltimateStreamResult::Played {
+                next_carryover,
+                next_pending_end,
+                ..
+            } => {
+                assert!(next_pending_end);
+                next_carryover.expect("expected refreshed GaplessCarryover")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_ne!(
+            next_carry.effective_shaper,
+            NoiseShaperProfile::Bypass,
+            "pre-rendered hot short track must refresh carry effective_shaper after reconfigure"
+        );
+        assert!(
+            next_carry.quantizer_state.is_some(),
+            "pre-rendered hot short track must export post-quantization shaper state"
+        );
         let _ = fs::remove_dir_all(&db_root);
     }
 }

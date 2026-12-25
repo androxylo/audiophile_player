@@ -3788,10 +3788,8 @@ fn stream_single_track(
         };
         let skip_frames = (clamped_s * f64::from(spec.sample_rate_hz)).round().max(0.0) as u64;
         if skip_frames > 0 {
-            match source.skip_frames(skip_frames, Some(epoch_cancel)) {
-                Ok(skipped) => {
-                    actual_offset_s = (skipped as f64) / f64::from(spec.sample_rate_hz.max(1));
-                }
+            let skipped = match source.skip_frames(skip_frames, Some(epoch_cancel)) {
+                Ok(s) => s,
                 Err(err) => {
                     if ctx.ctrl.epoch() != epoch || epoch_cancel.load(Ordering::Acquire) {
                         return (TrackStreamOutcome::Aborted, None, false);
@@ -3805,20 +3803,24 @@ fn stream_single_track(
                         false,
                     );
                 }
-            }
-            if source.is_eof() {
+            };
+            actual_offset_s = (skipped as f64) / f64::from(spec.sample_rate_hz.max(1));
+            if source.is_eof()
+                || source
+                    .total_frames()
+                    .is_some_and(|total| total > 0 && skipped >= total)
+            {
+                if !ctx.finalize_prev(epoch, gapless) {
+                    return (TrackStreamOutcome::Aborted, None, false);
+                }
                 return (TrackStreamOutcome::Played, None, false);
             }
         }
     }
 
     if let Some(ref ult) = ctx.ultimate_ctx {
-        // Avoid caching/learning partial-track metrics when playback started mid-track.
-        let cache_path = if actual_offset_s > 0.0 {
-            None
-        } else {
-            Some(chosen)
-        };
+        // Keep passing the real path for overrides, cached peaks/M, and E3; `ultimate.rs` gates
+        // persistence/learning when `actual_offset_s > 0.0`.
         return dispatch_ultimate_source(
             ctx,
             ult,
@@ -3826,7 +3828,7 @@ fn stream_single_track(
             || ctx.ctrl.epoch() != epoch,
             &mut source,
             chosen,
-            cache_path,
+            Some(chosen),
             next_local_track.map(|p| (p, epoch_cancel, prescanner)),
             None,
             None,
@@ -4870,6 +4872,74 @@ mod tests {
                 bad.display()
             );
         }
+    }
+
+    #[test]
+    fn stream_single_track_seek_to_exact_end_returns_played_not_failed() {
+        use flac_codec::encode::{FlacSampleWriter, Options};
+        let root = std::env::temp_dir().join(format!(
+            "ap_seek_exact_end_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let flac_path = root.join("one_sec.flac");
+        let rate = 44_100u32;
+        let samples = vec![1000i32; (rate as usize) * 2];
+        {
+            let mut w = FlacSampleWriter::create(
+                &flac_path,
+                Options::default(),
+                rate,
+                16,
+                2,
+                Some(samples.len() as u64),
+            )
+            .unwrap();
+            w.write(&samples).unwrap();
+            w.finalize().unwrap();
+        }
+
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep0 = buf.current_epoch();
+        let init = PlayDirective::Random { root: root.clone() };
+        let ctrl = ProducerControl::new(ep0, ProducerDirective::Active(init));
+        let shared = SharedControl::new(root.clone(), "Test DAC");
+        let pipeline = AudioPipeline::new(UpsamplerPolicy::default()).unwrap();
+        let test_ctx = ProducerCtx {
+            pipeline: Arc::new(pipeline),
+            ctrl: Arc::clone(&ctrl),
+            buf: Arc::clone(&buf),
+            shared: Arc::clone(&shared),
+            upnp_state: None,
+            capture_transport: None,
+            ultimate_ctx: None,
+        };
+
+        let mut gapless = GaplessState::default();
+        let mut no_backup = None;
+        let cancel_none = Arc::new(AtomicBool::new(false));
+        let mut prescanner = NextTrackPreScanner::new();
+        let (outcome, next_tail, pending_end) = stream_single_track(
+            &test_ctx,
+            ep0,
+            &flac_path,
+            None,
+            &cancel_none,
+            &mut prescanner,
+            PlayModeLabel::SingleFile,
+            1.0,
+            &mut gapless,
+            &mut no_backup,
+            false,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(outcome, TrackStreamOutcome::Played),
+            "seeking to exact EOF must return Played (not Failed/Empty), got {outcome:?}"
+        );
+        assert!(next_tail.is_none());
+        assert!(!pending_end);
     }
 
     #[test]
@@ -6101,39 +6171,55 @@ mod tests {
         // on the primary LAN IPv4 so production SSRF blocking (loopback/link-local denied) stays
         // exercised end-to-end.
         let media_ip = audiophile_player_upnp::ssdp::detect_local_ipv4();
-        if media_ip.is_loopback() || media_ip.is_link_local() {
+        if audiophile_player_source::http_stream::is_blocked_stream_ip(
+            std::net::IpAddr::V4(media_ip),
+            audiophile_player_source::http_stream::StreamTargetPolicy::BlockLoopbackAndLinkLocal,
+        ) {
             eprintln!(
-                "skipping simulated_foobar2000_upnp_session: no non-loopback LAN IPv4 available"
+                "skipping simulated_foobar2000_upnp_session: no allowed LAN IPv4 available ({media_ip})"
             );
             return;
         }
         let media_listener = TcpListener::bind((media_ip, 0)).unwrap();
+        media_listener.set_nonblocking(true).unwrap();
         let media_port = media_listener.local_addr().unwrap().port();
+        let media_stop = Arc::new(AtomicBool::new(false));
+        let media_stop_srv = Arc::clone(&media_stop);
         let media_srv = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut s, _) = media_listener.accept().unwrap();
+            let srv_deadline = Instant::now() + Duration::from_secs(12);
+            let mut served = 0usize;
+            while served < 2 && !media_stop_srv.load(Ordering::Acquire) && Instant::now() < srv_deadline {
+                let mut s = match media_listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = s.set_nonblocking(false);
                 let mut req_buf = [0u8; 1024];
                 let n = s.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
                 if req.contains("/track1.wav") {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                    s.write_all(hdr.as_bytes()).unwrap();
+                    let _ = s.write_all(hdr.as_bytes());
                     for ch in wav_bytes.chunks(1024) {
-                        s.write_all(format!("{:x}\r\n", ch.len()).as_bytes())
-                            .unwrap();
-                        s.write_all(ch).unwrap();
-                        s.write_all(b"\r\n").unwrap();
+                        let _ = s.write_all(format!("{:x}\r\n", ch.len()).as_bytes());
+                        let _ = s.write_all(ch);
+                        let _ = s.write_all(b"\r\n");
                     }
-                    s.write_all(b"0\r\n\r\n").unwrap();
+                    let _ = s.write_all(b"0\r\n\r\n");
                 } else {
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         flac_bytes.len()
                     );
-                    s.write_all(hdr.as_bytes()).unwrap();
-                    s.write_all(&flac_bytes).unwrap();
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&flac_bytes);
                 }
                 let _ = s.flush();
+                served += 1;
             }
         });
 
@@ -6269,7 +6355,13 @@ mod tests {
             played_rates: Vec::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut iter = 0usize;
+        let mut saw_unpaused = false;
         while Instant::now() < deadline {
+            if iter > 0 && engine_state.is_paused {
+                // Never enter the unbounded wait_for_command_or_shutdown() condvar in a test.
+                break;
+            }
             step_consumer_once(
                 &mut engine_state,
                 &buf,
@@ -6279,15 +6371,34 @@ mod tests {
                 &mut sink,
                 || producer.is_finished(),
             );
+            iter += 1;
+            if !engine_state.is_paused {
+                saw_unpaused = true;
+            }
             if sink.played_rates.len() >= 2 && engine_state.is_paused {
                 break;
             }
         }
+        let recent_actions = shared.snapshot().recent_actions;
+        let final_is_paused = engine_state.is_paused;
+        let final_transport_state = upnp_state.snapshot().transport_state;
+
+        // Clean shutdown BEFORE assertions so threads/listeners never leak on failure.
+        buf.close();
+        prod_ctrl.set(
+            engine_state.active_epoch.wrapping_add(1),
+            ProducerDirective::Shutdown,
+        );
+        upnp_srv.shutdown();
+        media_stop.store(true, Ordering::Release);
+        producer.join().unwrap();
+        media_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(
             sink.played_rates.len(),
             2,
-            "both Track 1 (WAV 44.1k) and gapless NextURI Track 2 (FLAC 96k) must play"
+            "both Track 1 (WAV 44.1k) and gapless NextURI Track 2 (FLAC 96k) must play (saw_unpaused={saw_unpaused}, paused={final_is_paused}, recent_actions={recent_actions:?}, state={final_transport_state:?})"
         );
         assert_eq!(
             sink.played_rates[0].0, 352_800,
@@ -6300,24 +6411,10 @@ mod tests {
         assert!(sink.played_rates[0].1 >= 4096 * 8);
         assert!(sink.played_rates[1].1 >= 4096 * 4);
         assert!(
-            engine_state.is_paused,
+            final_is_paused,
             "after UPnP queue completes, engine must pause and release the WDM-KS DAC pin"
         );
-        assert_eq!(
-            upnp_state.snapshot().transport_state,
-            TransportState::Stopped
-        );
-
-        // Clean shutdown.
-        buf.close();
-        prod_ctrl.set(
-            engine_state.active_epoch.wrapping_add(1),
-            ProducerDirective::Shutdown,
-        );
-        upnp_srv.shutdown();
-        producer.join().unwrap();
-        media_srv.join().unwrap();
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(final_transport_state, TransportState::Stopped);
     }
 
     #[test]
