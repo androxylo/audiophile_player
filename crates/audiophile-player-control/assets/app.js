@@ -317,8 +317,13 @@ async function loadBrowse(dirToken) {
 
 function navigateToToken(token) {
   if (!token) return;
-  writeHashDirToken(token);
-  loadBrowse(token);
+  const nextHash = `#dir=${encodeURIComponent(token)}`;
+  if (window.location.hash !== nextHash) {
+    // Let the `hashchange` listener drive the single browse fetch.
+    window.location.hash = nextHash;
+  } else {
+    loadBrowse(token);
+  }
 }
 
 function playCurrentFolder(button, order, label) {
@@ -347,11 +352,11 @@ function stopPolling() {
 el.errorDismiss.addEventListener("click", clearError);
 
 el.btnPlayRandom.addEventListener("click", () => {
-  playCurrentFolder(el.btnPlayRandom, "random", "Play Random");
+  playCurrentFolder(el.btnPlayRandom, "random", "Play Folder (Random)");
 });
 
 el.btnPlaySequential.addEventListener("click", () => {
-  playCurrentFolder(el.btnPlaySequential, "sequential", "Play in Order");
+  playCurrentFolder(el.btnPlaySequential, "sequential", "Play Folder (In Order)");
 });
 
 el.btnPlayFolder.addEventListener("click", () => {

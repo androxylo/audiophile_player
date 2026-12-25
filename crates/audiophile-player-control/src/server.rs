@@ -487,12 +487,11 @@ fn serve_loop(
 
                 let Some(slot_guard) = try_acquire_worker_slot(&active_workers) else {
                     let deadline = Instant::now() + Duration::from_secs(1);
-                    write_response(
+                    json_err(
                         &mut stream,
                         "503 Service Unavailable",
-                        "text/plain; charset=utf-8",
-                        b"Too many concurrent HTTP requests",
-                        None,
+                        "busy",
+                        "too many concurrent HTTP requests",
                         deadline,
                         &stop,
                     );
@@ -640,7 +639,15 @@ fn handle_connection(
         Ok(r) => r,
         Err(err) => {
             if let Some((status, msg)) = err.http_status() {
-                text_err(stream, status, msg, conn_deadline, stop);
+                use audiophile_player_core::http1::HttpReadError;
+                let code = match err {
+                    HttpReadError::Timeout => "timeout",
+                    HttpReadError::HeaderTooLarge => "header_too_large",
+                    HttpReadError::BodyTooLarge => "payload_too_large",
+                    HttpReadError::TransferEncodingNotSupported => "not_implemented",
+                    _ => "bad_request",
+                };
+                json_err(stream, status, code, msg, conn_deadline, stop);
             }
             return;
         }
@@ -725,9 +732,10 @@ fn handle_connection(
 
     match (req.method.as_str(), path) {
         ("GET", "/login") => {
-            if req
-                .header("sec-fetch-site")
-                .is_some_and(|site| !is_allowed_fetch_site(site))
+            if req.has_duplicate_header("sec-fetch-site")
+                || req
+                    .header("sec-fetch-site")
+                    .is_some_and(|site| !is_allowed_fetch_site(site))
             {
                 text_err(
                     stream,
@@ -979,6 +987,18 @@ fn handle_api_v1(
         );
         return;
     };
+
+    if req.has_duplicate_header("origin") || req.has_duplicate_header("sec-fetch-site") {
+        json_err(
+            stream,
+            "403 Forbidden",
+            "forbidden",
+            "duplicate Origin or Sec-Fetch-Site header rejected",
+            deadline,
+            stop,
+        );
+        return;
+    }
 
     if req.method == "POST" {
         match auth {

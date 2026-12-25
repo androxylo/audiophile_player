@@ -183,10 +183,11 @@ pub enum RunMode {
         config_path: Option<PathBuf>,
         as_json: bool,
     },
-    /// Enumerate WDM-KS or WASAPI Exclusive render devices and probe 8fS support (`audiophile-player devices [--output wdm-ks|wasapi] [--json]`).
+    /// Enumerate WDM-KS or WASAPI Exclusive render devices and probe 8fS support (`audiophile-player devices [--output wdm-ks|wasapi] [--names | --json]`).
     Devices {
         output_transport: Option<OutputTransport>,
         as_json: bool,
+        names_only: bool,
     },
     /// Inspect or safely edit `config.toml` (`audiophile-player config <show|set|unset>`).
     Config(ConfigCommand),
@@ -816,11 +817,13 @@ where
 {
     let mut output_transport: Option<OutputTransport> = None;
     let mut as_json = false;
+    let mut names_only = false;
     while let Some(raw) = iter.next() {
         let arg = require_utf8_arg("devices", raw)?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("devices".to_string()))),
             "--json" => as_json = true,
+            "--names" => names_only = true,
             "--output" => {
                 let val = take_opt_str("--output", &mut iter)?;
                 output_transport = Some(OutputTransport::parse(&val)?);
@@ -831,9 +834,13 @@ where
             other => return Err(format!("unknown devices option '{other}'")),
         }
     }
+    if as_json && names_only {
+        return Err("cannot combine --json and --names on `devices`".to_string());
+    }
     Ok(RunMode::Devices {
         output_transport,
         as_json,
+        names_only,
     })
 }
 
@@ -1147,6 +1154,7 @@ mod tests {
             RunMode::Devices {
                 output_transport: Some(OutputTransport::WasapiExclusive),
                 as_json: true,
+                names_only: false,
             }
         );
 
@@ -1157,8 +1165,20 @@ mod tests {
             RunMode::Devices {
                 output_transport: Some(OutputTransport::WdmKs),
                 as_json: true,
+                names_only: false,
             }
         );
+
+        let dev_names = parse_args(["audiophile-player", "devices", "--names"]).unwrap();
+        assert_eq!(
+            dev_names,
+            RunMode::Devices {
+                output_transport: None,
+                as_json: false,
+                names_only: true,
+            }
+        );
+        assert!(parse_args(["audiophile-player", "devices", "--names", "--json"]).is_err());
 
         let play_kernel = parse_args(["audiophile-player", "--kernel"]).unwrap();
         assert!(matches!(

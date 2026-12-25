@@ -309,9 +309,34 @@ pub fn devices_report_json_for(transport: OutputTransport) -> Result<JsonValue, 
     ]))
 }
 
+/// Format probed devices JSON as one friendly name per line for installer wizards, prefixing
+/// the auto-selected device with `* `.
+pub fn format_devices_names(json: &JsonValue) -> String {
+    let Some(devs) = json.get("devices").and_then(JsonValue::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for d in devs {
+        let Some(name) = d.get("friendly_name").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let auto = d
+            .get("auto_selected")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if auto {
+            out.push_str("* ");
+        }
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn run_devices_cli(
     output_transport: Option<OutputTransport>,
     as_json: bool,
+    names_only: bool,
 ) -> Result<(), CliError> {
     let transport = match output_transport {
         Some(t) => t,
@@ -324,6 +349,10 @@ pub fn run_devices_cli(
     let json = devices_report_json_for(transport)?;
     if as_json {
         println!("{}", json.to_pretty_string());
+        return Ok(());
+    }
+    if names_only {
+        print!("{}", format_devices_names(&json));
         return Ok(());
     }
     let Some(devs) = json.get("devices").and_then(JsonValue::as_array) else {
@@ -1070,5 +1099,79 @@ pub fn run_config_cli(cmd: ConfigCommand) -> Result<(), CliError> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_devices_names_marks_only_auto_selected() {
+        let json = JsonValue::obj(vec![(
+            "devices",
+            JsonValue::Array(vec![
+                JsonValue::obj(vec![
+                    ("friendly_name", JsonValue::from("Built-in Speakers")),
+                    ("auto_selected", JsonValue::from(false)),
+                ]),
+                JsonValue::obj(vec![
+                    (
+                        "friendly_name",
+                        JsonValue::from("Speakers (3- Gungnir 2 Unison 384)"),
+                    ),
+                    ("auto_selected", JsonValue::from(true)),
+                ]),
+            ]),
+        )]);
+        assert_eq!(
+            format_devices_names(&json),
+            "Built-in Speakers\n* Speakers (3- Gungnir 2 Unison 384)\n"
+        );
+    }
+
+    #[test]
+    fn config_set_creates_missing_file_and_quotes_paths_with_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap_diag_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_path = dir.join("nested").join("config.toml");
+        assert!(!cfg_path.exists());
+
+        // Unset on missing file succeeds as a no-op without creating the file.
+        let unset_missing = config_unset_value(Some(&cfg_path), "device").unwrap();
+        assert_eq!(
+            unset_missing.get("removed").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(!cfg_path.exists());
+
+        // Set music_dir & device with spaces creates parent dirs + valid quoted TOML.
+        let music = r"D:\My Music\FLAC Library";
+        let dev = "Speakers (3- Gungnir 2 Unison 384)";
+        config_set_value(Some(&cfg_path), "music_dir", music).unwrap();
+        config_set_value(Some(&cfg_path), "device", dev).unwrap();
+        let loaded = PlayerConfig::discover_and_load(Some(&cfg_path)).unwrap();
+        assert_eq!(
+            loaded.config.player.music_dir.as_deref(),
+            Some(Path::new(music))
+        );
+        assert_eq!(loaded.config.player.device.as_deref(), Some(dev));
+
+        // Unset device removes it cleanly.
+        let unset_ok = config_unset_value(Some(&cfg_path), "device").unwrap();
+        assert_eq!(
+            unset_ok.get("removed").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let reloaded = PlayerConfig::discover_and_load(Some(&cfg_path)).unwrap();
+        assert_eq!(reloaded.config.player.device, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

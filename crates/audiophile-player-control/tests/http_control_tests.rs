@@ -605,6 +605,59 @@ fn cookie_post_requires_origin_and_sec_fetch_site_and_blocks_csrf() {
     );
     assert_error_envelope(&dup_cookie, "HTTP/1.1 401 Unauthorized", "unauthorized");
 
+    // Duplicate Cookie headers, forged ap_session, and empty ap_session must all fail closed.
+    for bad_cookie_hdr in [
+        format!("Cookie: {cookie}\r\nCookie: other=1"),
+        "Cookie: ap_session=forgeddeadbeef".to_string(),
+        "Cookie: ap_session=".to_string(),
+    ] {
+        let resp = http_request(
+            server.addr(),
+            &format!(
+                "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{bad_cookie_hdr}\r\n\r\n"
+            ),
+        );
+        assert_error_envelope(&resp, "HTTP/1.1 401 Unauthorized", "unauthorized");
+    }
+
+    // Duplicate Origin or Sec-Fetch-Site headers must be rejected with 403.
+    for dup_hdr in [
+        format!("Origin: http://127.0.0.1:{port}\r\nOrigin: https://evil.example"),
+        "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site".to_string(),
+    ] {
+        let resp = http_request(
+            server.addr(),
+            &format!(
+                "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{dup_hdr}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert_error_envelope(&resp, "HTTP/1.1 403 Forbidden", "forbidden");
+    }
+
+    // Cookie-authenticated GET without Origin / Sec-Fetch-Site headers succeeds.
+    let bare_cookie_get = http_request(
+        server.addr(),
+        &format!(
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(bare_cookie_get.starts_with("HTTP/1.1 200 OK"));
+
+    // Cross-site GET /login must be rejected without consuming the nonce.
+    let fresh_nonce = shared.issue_login_nonce().unwrap();
+    let xs_login = http_request(
+        server.addr(),
+        &format!(
+            "GET /login?nonce={fresh_nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        ),
+    );
+    assert!(xs_login.starts_with("HTTP/1.1 403 Forbidden"));
+    let ok_login = http_request(
+        server.addr(),
+        &format!("GET /login?nonce={fresh_nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert!(ok_login.starts_with("HTTP/1.1 303 See Other"));
+
     // Cross-site GET /api/v1/browse is also rejected.
     let xs_browse = http_request(
         server.addr(),
@@ -1062,6 +1115,7 @@ fn reparse_tag_detector_identifies_ntfs_junctions_and_rejects_cyclic_link_chains
     let _ = fs::remove_dir_all(&cyc_dir);
 }
 
+#[cfg(windows)]
 #[test]
 fn pause_and_next_never_touch_filesystem_and_stalled_root_returns_busy_without_starving_local() {
     use audiophile_player_control::server::{
@@ -1215,7 +1269,11 @@ fn api_v1_requires_auth_and_supports_deferred_shutdown_and_strict_body_limits() 
             "POST /api/v1/play HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"
         ),
     );
-    assert!(chunked_resp.starts_with("HTTP/1.1 501 Not Implemented"));
+    assert_error_envelope(
+        &chunked_resp,
+        "HTTP/1.1 501 Not Implemented",
+        "not_implemented",
+    );
     assert_eq!(shared.take_pending_command(), None);
 
     {
@@ -1227,7 +1285,7 @@ fn api_v1_requires_auth_and_supports_deferred_shutdown_and_strict_body_limits() 
         let _ = s.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert_error_envelope(&resp, "HTTP/1.1 400 Bad Request", "bad_request");
         assert_eq!(shared.take_pending_command(), None);
     }
 

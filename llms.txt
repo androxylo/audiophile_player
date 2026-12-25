@@ -20,6 +20,7 @@ Install: `cargo install audiophile-player --locked` (Rust 1.88+, MSVC toolchain)
 - [docs/SOUND_ENGINE.md](docs/SOUND_ENGINE.md): Upsampling filters (up to 4M taps), noise shapers, DAC bit depth, WASAPI Exclusive / WDM-KS pipeline
 - [docs/FILTER_PREFERENCES.md](docs/FILTER_PREFERENCES.md): Community listening notes and filter selection presets
 - [docs/PRODUCTIZATION.md](docs/PRODUCTIZATION.md): HTTP/UPnP interface review, web UI roadmap, combined-release options and open questions
+- [docs/WINDOWS_INSTALLER_PLAN.md](docs/WINDOWS_INSTALLER_PLAN.md): planned Inno Setup installer with tray mode (decisions, work items, acceptance)
 
 ## Machine Interfaces
 - CLI introspection: `audiophile-player help --json` (`ap.cli_spec/1`)

@@ -1266,13 +1266,13 @@ pub fn run_random_music_player(
 
     let http_server = ControlServer::start(shared.clone(), http_port)?;
     let http_url = http_server.url();
-    let login_nonce = shared.issue_login_nonce()?;
-    let ui_url = format!("{http_url}/login?nonce={login_nonce}");
 
+    // Do not persist a live login nonce in run.json; `audiophile-player open` mints a fresh
+    // short-lived single-use nonce via Bearer POST /api/v1/login-nonce (WEBUI_REVIEW P2-1).
     let run_state = RunStateFile {
         pid: std::process::id(),
         url: http_url.clone(),
-        ui_url: Some(ui_url),
+        ui_url: None,
         token: api_token,
         argv: startup_argv,
         effective_options: effective_options_json,

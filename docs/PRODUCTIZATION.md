@@ -111,7 +111,8 @@ unverified; check the license file before acting.
 
 ## 4. Future exploration paths (too large to decide now)
 
-- **Packaging:** winget or Scoop manifest pointing at signed release zips. Code-signing certificate.
+- **Packaging:** an Inno Setup installer with a tray mode is now planned in
+  [WINDOWS_INSTALLER_PLAN.md](WINDOWS_INSTALLER_PLAN.md). winget, signing and the Store come after it.
   MSI or MSIX versus the current PowerShell bootstrap.
 - **Binary distribution from crates.io:** `cargo binstall` metadata pointing at GitHub release
   assets, so you get crates.io discovery without a compiler.
@@ -179,10 +180,11 @@ loopback-only, and there are no new crate dependencies.
 - Add `/assets/**` to the crate's `include` list in `Cargo.toml`, so the crates.io package still builds.
 
 **2. Authentication: a token in a cookie, with no token in the URL**
-- When the server starts, also write a one-time **launch URL** containing a single-use nonce:
-  `http://127.0.0.1:<port>/login?nonce=…`. Put it in `run.json` (`ui_url`). Add a **new**
-  `audiophile-player open` subcommand that reads it and opens the browser; the desktop shortcut calls
-  that subcommand. Register it in `cli_spec.rs`, so `docs/CLI.md` stays in sync.
+- When the server starts, `run.json` records `url` (no live login nonce is persisted at startup). Add a
+  **new** `audiophile-player open` subcommand that calls Bearer-authenticated `POST /api/v1/login-nonce`
+  to mint a fresh single-use launch URL (`http://127.0.0.1:<port>/login?nonce=…`, 60 s TTL) and opens
+  the browser; `open --json` omits `ui_url` so transcripts never capture an unused nonce. The desktop
+  shortcut calls that subcommand. Register it in `cli_spec.rs`, so `docs/CLI.md` stays in sync.
 - `GET /login?nonce=` checks the nonce in constant time (reuse `constant_time_eq` in `state.rs`), then
   sets `Set-Cookie: ap_session=<random>; HttpOnly; SameSite=Strict; Path=/`, and redirects to `/`. The
   nonce is then invalid.
@@ -194,7 +196,7 @@ loopback-only, and there are no new crate dependencies.
 
 **3. API additions** (all under `/api/v1`, all returning JSON with a `schema` tag)
 - `GET /api/v1/browse?dir=<token>` returns `ap.browse/1`:
-  `{schema, dir:{token, display}, parent, subdirs:[{token, name}], files:[{token, name}], error}`. It wraps
+  `{schema, dir:{token, display}, parent, breadcrumbs:[{token, name}], subdirs:[{token, name}], files:[{token, name}], error}`. It wraps
   the existing `list_folder_entries_in_root` and `encode_path_token`.
 - `POST /api/v1/play` and `/api/v1/play-file` additionally accept path **tokens** (`{"dir_token": …}`,
   `{"file_token": …}`), so the browser never sends raw paths. Raw `folder` and `path` stay accepted for

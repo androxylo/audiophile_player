@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use audiophile_player_core::json::JsonValue;
 
@@ -21,6 +22,8 @@ use crate::security::normalize_allowed_root;
 const MAX_QUEUED_COMMANDS: usize = 16;
 /// Maximum number of unconsumed single-use `/login?nonce=...` tokens retained in memory.
 const MAX_ACTIVE_LOGIN_NONCES: usize = 16;
+/// Lifetime of a single-use `/login?nonce=...` token before automatic expiry (WEBUI_REVIEW P2-1).
+const LOGIN_NONCE_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of active `ap_session` cookies retained in memory (ephemeral per run).
 const MAX_ACTIVE_SESSIONS: usize = 16;
 
@@ -153,7 +156,7 @@ struct InnerState {
     shutdown_after_track: bool,
     shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     api_token: Option<String>,
-    login_nonces: VecDeque<String>,
+    login_nonces: VecDeque<(String, Instant)>,
     session_tokens: VecDeque<String>,
     effective_options: JsonValue,
     last_playback_stats: Option<JsonValue>,
@@ -367,18 +370,25 @@ impl SharedControl {
     }
 
     /// Mint a fresh single-use 256-bit login nonce for `GET /login?nonce=...`.
-    /// Stored strictly in memory so restarting the player invalidates all pending nonces.
+    /// Stored strictly in memory with a 60 s TTL so restarting or idling invalidates old nonces.
     pub fn issue_login_nonce(&self) -> Result<String, String> {
+        self.issue_login_nonce_with_ttl(LOGIN_NONCE_TTL)
+    }
+
+    fn issue_login_nonce_with_ttl(&self, ttl: Duration) -> Result<String, String> {
         let nonce = generate_random_hex_32()?;
+        let now = Instant::now();
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.login_nonces.retain(|(_, exp)| *exp > now);
         while st.login_nonces.len() >= MAX_ACTIVE_LOGIN_NONCES {
             st.login_nonces.pop_front();
         }
-        st.login_nonces.push_back(nonce.clone());
+        st.login_nonces.push_back((nonce.clone(), expires_at));
         Ok(nonce)
     }
 
-    /// Atomically validate and consume a single-use login nonce in constant time.
+    /// Atomically validate and consume a non-expired single-use login nonce in constant time.
     /// On match, mints and stores a fresh ephemeral 256-bit `ap_session` token and returns it.
     pub fn consume_login_nonce_and_create_session(
         &self,
@@ -388,9 +398,11 @@ impl SharedControl {
         if candidate.is_empty() {
             return Ok(None);
         }
+        let now = Instant::now();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.login_nonces.retain(|(_, exp)| *exp > now);
         let mut matched_idx: Option<usize> = None;
-        for (idx, stored) in st.login_nonces.iter().enumerate() {
+        for (idx, (stored, _)) in st.login_nonces.iter().enumerate() {
             if constant_time_eq(stored.as_bytes(), candidate) {
                 matched_idx = Some(idx);
             }
@@ -832,5 +844,51 @@ mod tests {
 
         ctrl.set_paused("Paused");
         assert_eq!(ctrl.snapshot().current_peak, None);
+    }
+
+    #[test]
+    fn login_nonces_expire_and_nonces_and_sessions_evict_at_16() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+
+        // Expired nonce must be rejected immediately.
+        let expired = ctrl.issue_login_nonce_with_ttl(Duration::ZERO).unwrap();
+        assert_eq!(
+            ctrl.consume_login_nonce_and_create_session(&expired)
+                .unwrap(),
+            None
+        );
+
+        // Issuing 17 valid nonces evicts the 1st.
+        let mut nonces = Vec::new();
+        for _ in 0..(MAX_ACTIVE_LOGIN_NONCES + 1) {
+            nonces.push(ctrl.issue_login_nonce().unwrap());
+        }
+        assert_eq!(
+            ctrl.consume_login_nonce_and_create_session(&nonces[0])
+                .unwrap(),
+            None,
+            "oldest nonce must be evicted once cap of 16 is exceeded"
+        );
+        assert!(
+            ctrl.consume_login_nonce_and_create_session(&nonces[1])
+                .unwrap()
+                .is_some()
+        );
+
+        // Creating 17 sessions evicts the 1st.
+        let mut sessions = Vec::new();
+        for _ in 0..(MAX_ACTIVE_SESSIONS + 1) {
+            let n = ctrl.issue_login_nonce().unwrap();
+            sessions.push(
+                ctrl.consume_login_nonce_and_create_session(&n)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert!(
+            !ctrl.verify_session_token(&sessions[0]),
+            "oldest session must be evicted once cap of 16 is exceeded"
+        );
+        assert!(ctrl.verify_session_token(&sessions[MAX_ACTIVE_SESSIONS]));
     }
 }

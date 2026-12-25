@@ -664,6 +664,18 @@ fn open_url_in_browser(url: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Build the JSON payload emitted by `audiophile-player open --json` without exposing the
+/// single-use launch nonce in transcripts or logs (WEBUI_REVIEW P2-2).
+pub fn open_cli_json_payload(pid: u32, url: &str) -> JsonValue {
+    JsonValue::obj(vec![
+        ("schema", JsonValue::from("ap.open/1")),
+        ("ok", JsonValue::from(true)),
+        ("pid", JsonValue::from(pid)),
+        ("url", JsonValue::from(url)),
+        ("opened", JsonValue::from(true)),
+    ])
+}
+
 /// Request a fresh single-use login URL from the running player and open it in the default browser.
 pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
     let Some(rs) = RunStateFile::read_default() else {
@@ -712,13 +724,7 @@ pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
     }
     open_url_in_browser(&ui_url)?;
     if as_json {
-        let out = JsonValue::obj(vec![
-            ("schema", JsonValue::from("ap.open/1")),
-            ("ok", JsonValue::from(true)),
-            ("pid", JsonValue::from(rs.pid)),
-            ("url", JsonValue::from(rs.url)),
-            ("ui_url", JsonValue::from(ui_url)),
-        ]);
+        let out = open_cli_json_payload(rs.pid, &rs.url);
         println!("{}", out.to_pretty_string());
     } else {
         println!("Opened Audiophile Player Web UI in browser ({}).", rs.url);
@@ -1192,6 +1198,19 @@ mod tests {
         assert!(!is_valid_login_ui_url(&format!(
             "http://127.0.0.1:8085/other?nonce={tok}"
         )));
+
+        // P2-2: open --json payload must NEVER leak the single-use login nonce.
+        let open_json = open_cli_json_payload(12345, "http://127.0.0.1:8085");
+        assert_eq!(
+            open_json.get("schema").and_then(JsonValue::as_str),
+            Some("ap.open/1")
+        );
+        assert_eq!(
+            open_json.get("opened").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(open_json.get("ui_url").is_none());
+        assert!(!open_json.to_compact_string().contains("nonce"));
     }
 
     #[test]
