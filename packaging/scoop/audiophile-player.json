@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/androxylo/audiophile_player/releases/download/v0.7.1/audiophile-player-v0.7.1-win-x64.zip",
-      "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS",
+      "hash": "b8b245166246e9bf3ffa1b2b50c3ed09504bec16582d8b8de45b3cd859bfe1c4",
       "extract_dir": "audiophile-player-v0.7.1-win-x64"
     }
   },
