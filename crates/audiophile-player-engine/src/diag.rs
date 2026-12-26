@@ -15,8 +15,8 @@ use std::process::Command;
 
 use audiophile_player_control::server::{DEFAULT_PORT_END, DEFAULT_PORT_START};
 use audiophile_player_core::config::{
-    ALL_KNOWN_CONFIG_KEYS, LOCAL_CONFIG_FILENAME, OutputTransport, PlayerConfig,
-    canonicalize_config_key, format_toml_value_for_key, unset_toml_key_preserving_comments,
+    ALL_KNOWN_CONFIG_KEYS, OutputTransport, PlayerConfig, canonicalize_config_key,
+    format_toml_value_for_key, unset_toml_key_preserving_comments,
     upsert_toml_key_preserving_comments, write_config_with_backup,
 };
 use audiophile_player_core::format::DacWireFormat;
@@ -113,7 +113,7 @@ fn detect_install_kind_for_exe(exe: Option<&Path>) -> &'static str {
     "source"
 }
 
-fn detect_install_kind() -> &'static str {
+pub(crate) fn detect_install_kind() -> &'static str {
     let exe = std::env::current_exe().ok();
     detect_install_kind_for_exe(exe.as_deref())
 }
@@ -1159,16 +1159,7 @@ pub fn run_doctor_cli(config_path: Option<&Path>, as_json: bool) -> Result<(), C
 /// Resolve the target config file path for `config set` / `config unset`:
 /// explicit `--config` > `./audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
 pub fn resolve_writable_config_path(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let local = PathBuf::from(LOCAL_CONFIG_FILENAME);
-    if local.is_file() {
-        return Ok(local);
-    }
-    PlayerConfig::default_user_config_path().ok_or_else(|| {
-        CliError::config("could not determine default config.toml path (%APPDATA% not set)")
-    })
+    audiophile_player_core::config::resolve_writable_config_path(explicit).map_err(CliError::config)
 }
 
 /// Build `config show` JSON payload (`schema: "ap.config/1"`).

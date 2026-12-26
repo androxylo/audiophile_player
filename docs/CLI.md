@@ -115,6 +115,7 @@ These keys exist in `config.toml` without a 1:1 standalone CLI flag:
 - `convolution.enabled`
 - `convolution.file_352800`
 - `convolution.file_384000`
+- `updates.check`
 
 Other `config.toml` entries that are tables or legacy settings:
 

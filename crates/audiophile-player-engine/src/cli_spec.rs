@@ -200,6 +200,7 @@ pub const CONFIG_ONLY_KEYS: &[&str] = &[
     "convolution.enabled",
     "convolution.file_352800",
     "convolution.file_384000",
+    "updates.check",
 ];
 
 pub const FILTER_VALUES: &[&str] = &[
@@ -1179,7 +1180,21 @@ pub fn find_config_key(key: &str) -> Option<&'static OptSpec> {
 
 /// Whether changing `key` in `config.toml` requires restarting the running player (Review #9 Q15).
 pub fn config_key_requires_restart(key: &str) -> bool {
+    if key == "updates.check" {
+        return false;
+    }
     find_config_key(key).is_none_or(|opt| opt.restart == Restart::Always)
+}
+
+/// UI apply classification derived from `cli_spec.rs` for `ap.settings/2` (`instant`, `network`, or `restart`).
+pub fn config_key_apply_kind(key: &str) -> &'static str {
+    if key == "updates.check" {
+        "instant"
+    } else if key.starts_with("upnp.") {
+        "network"
+    } else {
+        "restart"
+    }
 }
 
 /// Look up an option by `--name` or `-short` (with or without leading dashes).

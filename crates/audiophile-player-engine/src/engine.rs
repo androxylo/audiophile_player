@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use audiophile_player_control::security::validate_playable_flac_path;
 use audiophile_player_control::server::ControlServer;
 use audiophile_player_control::state::{
-    ControlCommand, PlayModeLabel, SharedControl, StreamCaptureRequest, UpnpPlayRequest,
+    ControlCommand, EngineStatusInfo, PlayModeLabel, RestartWhen, SharedControl,
+    StreamCaptureRequest, UpnpPlayRequest,
 };
 use audiophile_player_core::buffer::DEFAULT_SOURCE_BLOCK_FRAMES;
 use std::str::FromStr;
@@ -296,6 +297,7 @@ struct EngineState<'a> {
     prod_ctrl: &'a ProducerControl,
     shared: &'a SharedControl,
     upnp_state: Option<Arc<UpnpRendererState>>,
+    upnp_state_handle: Option<Arc<UpnpStateHandle>>,
     capture_transport: Option<SharedCaptureTransport>,
     /// Review #9 E2: when startup DAC rate probing hits `DeviceBusy`, keep a handle to the
     /// shared `DacOutputCapabilities` + configured `max_rate_hz` so the consumer re-probes on the
@@ -405,8 +407,22 @@ impl<'a> EngineState<'a> {
             prod_ctrl,
             shared,
             upnp_state,
+            upnp_state_handle: None,
             capture_transport,
             deferred_dac_probe: None,
+        }
+    }
+
+    fn with_upnp_handle(mut self, handle: Arc<UpnpStateHandle>) -> Self {
+        self.upnp_state_handle = Some(handle);
+        self
+    }
+
+    fn current_upnp_state(&self) -> Option<Arc<UpnpRendererState>> {
+        if let Some(ref h) = self.upnp_state_handle {
+            h.get()
+        } else {
+            self.upnp_state.clone()
         }
     }
 
@@ -587,7 +603,7 @@ impl<'a> EngineState<'a> {
 
     fn notify_upnp_preempted(&self) -> Option<u64> {
         if matches!(self.last_play, PlayDirective::UpnpStream { .. })
-            && let Some(ref upnp) = self.upnp_state
+            && let Some(upnp) = self.current_upnp_state()
         {
             return Some(upnp.engine_mark_preempted());
         }
@@ -598,7 +614,7 @@ impl<'a> EngineState<'a> {
         if !matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
             return;
         }
-        if let Some(upnp) = self.upnp_state.as_deref() {
+        if let Some(upnp) = self.current_upnp_state() {
             if let Some(req) = upnp.current_play_request_for_uri(uri, transport_gen) {
                 self.last_play = PlayDirective::UpnpStream { request: req };
             }
@@ -683,7 +699,7 @@ impl<'a> EngineState<'a> {
                 }
                 if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
                     if let Some(next_req) = self
-                        .upnp_state
+                        .current_upnp_state()
                         .as_deref()
                         .and_then(UpnpRendererState::engine_take_next_for_gapless)
                     {
@@ -766,7 +782,7 @@ impl<'a> EngineState<'a> {
                     return DispatchOutcome::Rejected;
                 }
                 if let PlayDirective::UpnpStream { mut request } = base_play {
-                    if let Some(upnp) = self.upnp_state.as_deref() {
+                    if let Some(upnp) = self.current_upnp_state() {
                         if let Some(restarted) = upnp.engine_seek_current(0.0) {
                             self.start_directive(
                                 PlayDirective::UpnpStream { request: restarted },
@@ -841,7 +857,7 @@ impl<'a> EngineState<'a> {
                 }
                 let target_s = (position_ms as f64) / 1000.0;
                 if let PlayDirective::UpnpStream { mut request } = base_play {
-                    if let Some(upnp) = self.upnp_state.as_deref() {
+                    if let Some(upnp) = self.current_upnp_state() {
                         if let Some(seek_req) = upnp.engine_seek_current(target_s) {
                             self.start_directive(
                                 PlayDirective::UpnpStream { request: seek_req },
@@ -919,7 +935,7 @@ impl<'a> EngineState<'a> {
                 let paused_upnp_gen = if !from_upnp {
                     self.notify_upnp_preempted()
                 } else if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
-                    self.upnp_state
+                    self.current_upnp_state()
                         .as_deref()
                         .map(|u| u.current_transport_gen())
                 } else {
@@ -956,7 +972,7 @@ impl<'a> EngineState<'a> {
                         DispatchOutcome::Rejected
                     }
                     PlayDirective::UpnpStream { mut request } => {
-                        if let Some(upnp) = self.upnp_state.as_deref() {
+                        if let Some(upnp) = self.current_upnp_state() {
                             let Some(resumed_req) =
                                 upnp.engine_begin_local_resume_current(self.paused_upnp_gen)
                             else {
@@ -1280,8 +1296,23 @@ pub(crate) fn run_random_music_player_for_tray(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_random_music_player_inner(
+struct UpnpStateHandle(std::sync::RwLock<Option<Arc<UpnpRendererState>>>);
+
+impl UpnpStateHandle {
+    fn new(initial: Option<Arc<UpnpRendererState>>) -> Arc<Self> {
+        Arc::new(Self(std::sync::RwLock::new(initial)))
+    }
+
+    fn get(&self) -> Option<Arc<UpnpRendererState>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, next: Option<Arc<UpnpRendererState>>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+}
+
+struct StartupCliOverrides {
     config_path: Option<PathBuf>,
     music_dir_override: Option<PathBuf>,
     device_filter: Option<String>,
@@ -1297,29 +1328,279 @@ fn run_random_music_player_inner(
     capture_disabled: bool,
     trace_wavert: bool,
     ultimate_override: UltimateCliOverride,
-    startup_argv: Vec<String>,
-    controller: &'static ShutdownController,
-    mut tray_ready: Option<std::sync::mpsc::SyncSender<crate::tray::TrayInit>>,
-) -> Result<(), CliError> {
-    // Enforce single running engine instance (`Local\AudiophilePlayer.Engine`, exit code 5).
-    // In tray mode, a second launch opens the running Web UI and exits 0 instead.
-    let _instance_guard = match SingleInstanceGuard::acquire() {
-        Ok(guard) => guard,
-        Err(err) if tray_ready.is_some() && err.code == crate::exit_codes::EXIT_INSTANCE_STATE => {
-            return crate::lifecycle::run_open_cli(false);
-        }
-        Err(err) => return Err(err),
-    };
+}
 
-    let loaded_cfg =
-        PlayerConfig::discover_and_load(config_path.as_deref()).map_err(CliError::config)?;
-    let effective_conv = rew_override.unwrap_or_else(|| loaded_cfg.config.convolution.clone());
+impl StartupCliOverrides {
+    fn locked_fields(&self) -> crate::control_backend::CliLockedFields {
+        crate::control_backend::CliLockedFields {
+            music_dir: self.music_dir_override.is_some(),
+            device: self.device_filter.is_some(),
+            output: self.output_transport_override.is_some(),
+            ultimate: self.ultimate_override.enabled.is_some(),
+            max_rate: self.max_rate_override.is_some(),
+            filter: self.quantizer_override.filter.is_some(),
+            shaper: self.quantizer_override.shaper.is_some(),
+            dac_bits: self.quantizer_override.dac_bits.is_some(),
+            opt: self.optimization_explicit,
+            upnp_enabled: self.upnp_override.disabled,
+            upnp_name: self.upnp_override.friendly_name.is_some(),
+            capture_enabled: self.capture_disabled,
+        }
+    }
+
+    fn cli_effective_snapshot(&self) -> crate::control_backend::CliEffectiveSnapshot {
+        let opt_label = if self.optimization_explicit {
+            Some(
+                match self.optimization {
+                    OptimizationLevel::Normal => "normal",
+                    OptimizationLevel::High => "high",
+                    OptimizationLevel::Extreme => "extreme",
+                }
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        crate::control_backend::CliEffectiveSnapshot {
+            music_dir: self
+                .music_dir_override
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            device: self.device_filter.clone(),
+            output: self
+                .output_transport_override
+                .map(|o| o.as_str().to_string()),
+            ultimate: self.ultimate_override.enabled,
+            max_rate: self.max_rate_override,
+            filter: self.quantizer_override.filter.map(|f| {
+                f.map(|x| x.to_string())
+                    .unwrap_or_else(|| "auto".to_string())
+            }),
+            shaper: self.quantizer_override.shaper.map(|s| {
+                s.map(|x| x.to_string())
+                    .unwrap_or_else(|| "auto".to_string())
+            }),
+            dac_bits: self.quantizer_override.dac_bits,
+            opt: opt_label,
+            upnp_enabled: self.upnp_override.disabled.then_some(false),
+            upnp_name: self.upnp_override.friendly_name.clone(),
+            capture_enabled: self.capture_disabled.then_some(false),
+        }
+    }
+}
+
+type UpnpConfigKey = (bool, String, Option<u16>, Option<std::net::Ipv4Addr>);
+
+fn resolve_upnp_config(
+    cfg: &PlayerConfig,
+    upnp_override: &UpnpCliOverride,
+) -> Result<(bool, bool, UpnpRendererConfig, UpnpConfigKey), CliError> {
+    let upnp_explicit = upnp_override.port.is_some()
+        || upnp_override.bind_ip.is_some()
+        || cfg.upnp.port.is_some()
+        || cfg.upnp.bind_ip.is_some();
+    let upnp_enabled = cfg.upnp.enabled && !upnp_override.disabled;
+    let cfg_bind_ip = cfg
+        .upnp
+        .bind_ip
+        .as_deref()
+        .map(|s| {
+            s.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| CliError::config(format!("invalid [upnp] bind_ip '{s}'")))
+        })
+        .transpose()?;
+    let friendly_name = upnp_override
+        .friendly_name
+        .clone()
+        .unwrap_or_else(|| cfg.upnp.friendly_name.clone());
+    let port = upnp_override.port.or(cfg.upnp.port);
+    let bind_ip = upnp_override.bind_ip.or(cfg_bind_ip);
+    let key = (upnp_enabled, friendly_name.clone(), port, bind_ip);
+    Ok((
+        upnp_enabled,
+        upnp_explicit,
+        UpnpRendererConfig {
+            friendly_name,
+            port,
+            bind_ip,
+            enable_ssdp: true,
+        },
+        key,
+    ))
+}
+
+struct SupervisorHub {
+    shared: Arc<SharedControl>,
+    upnp_server: Mutex<Option<UpnpRendererServer>>,
+    upnp_state_handle: Arc<UpnpStateHandle>,
+    upnp_override: UpnpCliOverride,
+    restart_now: AtomicBool,
+    restart_after_track: AtomicBool,
+    last_upnp_key: Mutex<Option<UpnpConfigKey>>,
+}
+
+impl SupervisorHub {
+    fn new(
+        shared: Arc<SharedControl>,
+        upnp_state_handle: Arc<UpnpStateHandle>,
+        upnp_override: UpnpCliOverride,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            upnp_server: Mutex::new(None),
+            upnp_state_handle,
+            upnp_override,
+            restart_now: AtomicBool::new(false),
+            restart_after_track: AtomicBool::new(false),
+            last_upnp_key: Mutex::new(None),
+        })
+    }
+
+    fn is_restart_now(&self) -> bool {
+        self.restart_now.load(Ordering::SeqCst)
+    }
+
+    fn take_restart_now(&self) -> bool {
+        self.restart_now.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_restart_after_track(&self) -> bool {
+        self.restart_after_track.swap(false, Ordering::SeqCst)
+    }
+
+    fn clear_restart_flags(&self) {
+        self.restart_now.store(false, Ordering::SeqCst);
+        self.restart_after_track.store(false, Ordering::SeqCst);
+        self.shared.set_restart_pending(false);
+    }
+
+    fn start_or_reconcile_upnp(
+        &self,
+        cfg: &PlayerConfig,
+        force_restart: bool,
+    ) -> Result<(), CliError> {
+        let (upnp_enabled, upnp_explicit, effective_upnp_cfg, key) =
+            resolve_upnp_config(cfg, &self.upnp_override)?;
+        let mut key_guard = self.last_upnp_key.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_restart && key_guard.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let mut srv_guard = self.upnp_server.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut old) = srv_guard.take() {
+            old.shutdown();
+        }
+        self.upnp_state_handle.set(None);
+        let new_srv = if upnp_enabled {
+            match UpnpRendererServer::start(Arc::clone(&self.shared), effective_upnp_cfg) {
+                Ok(srv) => Some(srv),
+                Err(err) if upnp_explicit => return Err(err.into()),
+                Err(err) => {
+                    eprintln!(
+                        "  [upnp warning] could not start UPnP renderer ({err}); continuing without UPnP"
+                    );
+                    self.shared
+                        .record_action(format!("UPnP renderer disabled after bind error: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(ref srv) = new_srv {
+            self.upnp_state_handle.set(Some(Arc::clone(srv.state())));
+        }
+        *srv_guard = new_srv;
+        *key_guard = Some(key);
+        Ok(())
+    }
+
+    fn log_upnp_status(&self) {
+        let guard = self.upnp_server.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref upnp) = *guard {
+            println!(
+                "UPnP renderer: '{}' ({}, {})",
+                upnp.friendly_name(),
+                upnp.location_url(),
+                upnp.udn()
+            );
+        } else {
+            println!("UPnP renderer: disabled");
+        }
+    }
+
+    fn shutdown_upnp(&self) {
+        let mut srv_guard = self.upnp_server.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut old) = srv_guard.take() {
+            old.shutdown();
+        }
+        self.upnp_state_handle.set(None);
+    }
+}
+
+impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
+    fn request_engine_restart(&self, when: RestartWhen) -> RestartWhen {
+        let playing = self.shared.snapshot().is_playing;
+        if when == RestartWhen::Now || !playing {
+            self.restart_now.store(true, Ordering::SeqCst);
+            self.restart_after_track.store(false, Ordering::SeqCst);
+            self.shared.set_restart_pending(false);
+            self.shared
+                .set_engine_status(EngineStatusInfo::restarting());
+            self.shared.notify_engine_waiter(true);
+            RestartWhen::Now
+        } else {
+            self.restart_after_track.store(true, Ordering::SeqCst);
+            self.shared.set_restart_pending(true);
+            self.shared.notify_engine_waiter(false);
+            RestartWhen::AfterTrack
+        }
+    }
+
+    fn restart_network_services(&self, cfg: &PlayerConfig) -> Result<(), String> {
+        let was_upnp_playing = self.shared.snapshot().mode == PlayModeLabel::UpnpRenderer;
+        self.start_or_reconcile_upnp(cfg, true)
+            .map_err(|e| e.message)?;
+        if was_upnp_playing {
+            self.shared.submit_command(ControlCommand::PauseUpnp);
+        }
+        Ok(())
+    }
+}
+
+struct PreparedGeneration {
+    loaded_cfg: audiophile_player_core::config::LoadedPlayerConfig,
+    effective_max_rate: Option<u32>,
+    optimization: OptimizationLevel,
+    music_dir: PathBuf,
+    ultimate_ctx: Option<UltimateRuntimeContext>,
+    sink: HardwareAudioSink,
+    dac_name: String,
+    stop_handle: Arc<AtomicBool>,
+    backend_label: &'static str,
+    deferred_probe_needed: bool,
+    shared_dac_caps: Arc<std::sync::RwLock<audiophile_player_core::format::DacOutputCapabilities>>,
+    pipeline: AudioPipeline,
+    resolved_filters_mode: Option<audiophile_player_core::user_filters::FilterMode>,
+    capture_enabled: bool,
+    http_port: Option<u16>,
+    effective_options_json: JsonValue,
+}
+
+fn prepare_engine_generation(
+    overrides: &StartupCliOverrides,
+) -> Result<PreparedGeneration, CliError> {
+    let loaded_cfg = PlayerConfig::discover_and_load(overrides.config_path.as_deref())
+        .map_err(CliError::config)?;
+    let effective_conv = overrides
+        .rew_override
+        .clone()
+        .unwrap_or_else(|| loaded_cfg.config.convolution.clone());
     effective_conv.validate_paths().map_err(CliError::config)?;
 
     // Merge `[player]` saved defaults with explicit CLI flags (CLI always wins, including explicit
     // `--filter auto` and `--max-taps <default>`; Review #9 E3).
-    let mut merged_policy = upsampler_policy;
-    merged_policy.filter_override = match quantizer_override.filter {
+    let mut merged_policy = overrides.upsampler_policy;
+    merged_policy.filter_override = match overrides.quantizer_override.filter {
         Some(explicit) => explicit,
         None => match loaded_cfg.config.player.filter.as_deref() {
             Some(cfg_f) if !cfg_f.eq_ignore_ascii_case("auto") => {
@@ -1328,20 +1609,23 @@ fn run_random_music_player_inner(
             _ => None,
         },
     };
-    if let Some(cli_taps) = quantizer_override.max_taps {
+    if let Some(cli_taps) = overrides.quantizer_override.max_taps {
         merged_policy.max_taps = cli_taps;
     } else if let Some(cfg_taps) = loaded_cfg.config.player.max_taps {
         merged_policy.max_taps = cfg_taps;
     }
     let effective_policy = resolve_upsampler_policy(
         merged_policy,
-        quantizer_override,
+        overrides.quantizer_override,
         &loaded_cfg.config.quantizer,
     )
     .map_err(CliError::config)?;
 
-    let device_filter = device_filter.or_else(|| loaded_cfg.config.player.device.clone());
-    let effective_output = match output_transport_override {
+    let device_filter = overrides
+        .device_filter
+        .clone()
+        .or_else(|| loaded_cfg.config.player.device.clone());
+    let effective_output = match overrides.output_transport_override {
         Some(t) => t,
         None => match loaded_cfg.config.player.output.as_deref() {
             Some(raw) => audiophile_player_core::config::OutputTransport::parse(raw)
@@ -1349,33 +1633,42 @@ fn run_random_music_player_inner(
             None => audiophile_player_core::config::OutputTransport::default(),
         },
     };
-    let effective_max_rate = max_rate_override.or(loaded_cfg.config.player.max_rate);
-    let http_port = http_port.or(loaded_cfg.config.player.port);
-    let (optimization, optimization_explicit) = if !optimization_explicit {
+    let effective_max_rate = overrides
+        .max_rate_override
+        .or(loaded_cfg.config.player.max_rate);
+    let http_port = overrides.http_port.or(loaded_cfg.config.player.port);
+    let (optimization, optimization_explicit) = if !overrides.optimization_explicit {
         if let Some(ref cfg_opt) = loaded_cfg.config.player.opt {
             (
                 crate::cli_args::parse_optimization_level(cfg_opt).map_err(CliError::config)?,
                 true,
             )
         } else {
-            (optimization, false)
+            (overrides.optimization, false)
         }
     } else {
-        (optimization, true)
+        (overrides.optimization, true)
     };
 
     let effective_ultimate = UltimateConfig {
-        enabled: ultimate_override
+        enabled: overrides
+            .ultimate_override
             .enabled
             .unwrap_or(loaded_cfg.config.ultimate.enabled),
-        genre_rules: ultimate_override
+        genre_rules: overrides
+            .ultimate_override
             .genre_rules
             .unwrap_or(loaded_cfg.config.ultimate.genre_rules),
-        learn_on_play: ultimate_override
+        learn_on_play: overrides
+            .ultimate_override
             .learn_on_play
             .unwrap_or(loaded_cfg.config.ultimate.learn_on_play),
     };
-    let music_dir = match music_dir_override.or(loaded_cfg.config.player.music_dir.clone()) {
+    let music_dir = match overrides
+        .music_dir_override
+        .clone()
+        .or_else(|| loaded_cfg.config.player.music_dir.clone())
+    {
         Some(dir) => dir,
         None => default_user_music_dir()
             .ok_or_else(|| CliError::config("could not resolve default ~/Music directory"))?,
@@ -1395,9 +1688,9 @@ fn run_random_music_player_inner(
     let ultimate_ctx = if effective_ultimate.enabled {
         let mut db_env = audiophile_player_core::filter_db::DbEnv::resolve(
             &loaded_cfg.config,
-            ultimate_override.filterdb_dir.as_deref(),
-            ultimate_override.choices_file.as_deref(),
-            ultimate_override.trackdb_dir.as_deref(),
+            overrides.ultimate_override.filterdb_dir.as_deref(),
+            overrides.ultimate_override.choices_file.as_deref(),
+            overrides.ultimate_override.trackdb_dir.as_deref(),
             Some(&music_dir),
             audiophile_player_dsp::analysis::DETECTOR_VERSION,
         );
@@ -1407,7 +1700,8 @@ fn run_random_music_player_inner(
         db_env
             .validate_writable_paths_outside_roots()
             .map_err(CliError::config)?;
-        let filter_mode = ultimate_override
+        let filter_mode = overrides
+            .ultimate_override
             .filter_mode
             .unwrap_or(loaded_cfg.config.filters.mode);
         Some(UltimateRuntimeContext::new(
@@ -1421,43 +1715,17 @@ fn run_random_music_player_inner(
         None
     };
 
-    let upnp_explicit = upnp_override.port.is_some()
-        || upnp_override.bind_ip.is_some()
-        || loaded_cfg.config.upnp.port.is_some()
-        || loaded_cfg.config.upnp.bind_ip.is_some();
-    let upnp_enabled = loaded_cfg.config.upnp.enabled && !upnp_override.disabled;
-    let cfg_bind_ip = loaded_cfg
-        .config
-        .upnp
-        .bind_ip
-        .as_deref()
-        .map(|s| {
-            s.parse::<std::net::Ipv4Addr>()
-                .map_err(|_| CliError::config(format!("invalid [upnp] bind_ip '{s}'")))
-        })
-        .transpose()?;
-    let effective_upnp_cfg = UpnpRendererConfig {
-        friendly_name: upnp_override
-            .friendly_name
-            .unwrap_or(loaded_cfg.config.upnp.friendly_name),
-        port: upnp_override.port.or(loaded_cfg.config.upnp.port),
-        bind_ip: upnp_override.bind_ip.or(cfg_bind_ip),
-        enable_ssdp: true,
-    };
-
-    let mut sink = HardwareAudioSink::open_best(
+    let sink = HardwareAudioSink::open_best(
         effective_output,
         device_filter.as_deref(),
         optimization,
-        trace_wavert,
+        overrides.trace_wavert,
     )
     .map_err(|e| CliError::device(e.to_string()))?;
     let dac_name = sink.friendly_name().to_string();
     let stop_handle = sink.stop_handle();
     let backend_label = effective_output.display_label();
 
-    // Probe DAC output capabilities (native 352.8/384 kHz tried first -> 2 probes, zero downsampling
-    // on 8fS DACs; < 8fS DACs automatically get last-stage pure-f64 anti-aliasing downsampling).
     let mut deferred_probe_needed = false;
     let dac_caps = match sink.probe_capabilities(effective_max_rate).unwrap() {
         Ok(caps) => {
@@ -1490,11 +1758,11 @@ fn run_random_music_player_inner(
     .map_err(CliError::config)?
     .with_shared_dac_capabilities(Arc::clone(&shared_dac_caps));
 
-    let api_token = generate_api_token_hex()?;
     let resolved_filters_mode = ultimate_ctx
         .as_ref()
         .map(|u| u.filter_mode.resolve(u.user_filters.path().is_file()));
-    let capture_enabled = loaded_cfg.config.capture.enabled && !capture_disabled;
+    let capture_enabled = loaded_cfg.config.capture.enabled && !overrides.capture_disabled;
+    let upnp_enabled = loaded_cfg.config.upnp.enabled && !overrides.upnp_override.disabled;
     let effective_options_json = build_effective_options_json(
         &dac_name,
         effective_output,
@@ -1509,19 +1777,268 @@ fn run_random_music_player_inner(
         capture_enabled,
     );
 
-    let shared = SharedControl::new(music_dir.clone(), dac_name.clone());
-    shared.set_output_backend(backend_label);
+    Ok(PreparedGeneration {
+        loaded_cfg,
+        effective_max_rate,
+        optimization,
+        music_dir,
+        ultimate_ctx,
+        sink,
+        dac_name,
+        stop_handle,
+        backend_label,
+        deferred_probe_needed,
+        shared_dac_caps,
+        pipeline,
+        resolved_filters_mode,
+        capture_enabled,
+        http_port,
+        effective_options_json,
+    })
+}
+
+fn spawn_capture_monitor(
+    capture_enabled: bool,
+    shared: &Arc<SharedControl>,
+) -> Option<StreamCaptureMonitor> {
+    if !capture_enabled {
+        return None;
+    }
+    let shared_for_cap = Arc::clone(shared);
+    let shared_for_blk = Arc::clone(shared);
+    Some(StreamCaptureMonitor::start(
+        move |ev| {
+            shared_for_cap.submit_command(ControlCommand::PlayStreamCapture(
+                StreamCaptureRequest {
+                    generation: ev.generation,
+                    sample_rate_hz: ev.sample_rate_hz,
+                    channels: ev.channels,
+                    bits_per_sample: ev.bits_per_sample,
+                    valid_bits_per_sample: ev.valid_bits_per_sample,
+                    caller_name: ev.caller_name,
+                    caller_pid: ev.caller_pid,
+                },
+            ));
+        },
+        move |delta, proc_name, pid, stage| {
+            let msg = format!(
+                "Blocked {delta} Windows mixer (shared-mode) attempt(s) from {proc_name} (PID {pid}) at {stage}"
+            );
+            eprintln!("  [capture zero-mixer] {msg}");
+            shared_for_blk.record_action(msg);
+        },
+    ))
+}
+
+struct ResumePlan {
+    was_playing: bool,
+    last_play: PlayDirective,
+    last_started_track: Option<PathBuf>,
+    position_s: f64,
+    old_music_dir: PathBuf,
+    after_track: bool,
+}
+
+fn build_resumed_directive(
+    resume: Option<ResumePlan>,
+    new_music_dir: &Path,
+) -> (PlayDirective, bool) {
+    let Some(plan) = resume else {
+        return (
+            PlayDirective::Random {
+                root: new_music_dir.to_path_buf(),
+            },
+            false,
+        );
+    };
+    if !plan.was_playing {
+        return (
+            PlayDirective::Random {
+                root: new_music_dir.to_path_buf(),
+            },
+            true,
+        );
+    }
+    if new_music_dir != plan.old_music_dir.as_path() {
+        return (
+            PlayDirective::Random {
+                root: new_music_dir.to_path_buf(),
+            },
+            false,
+        );
+    }
+    let track_valid = plan
+        .last_started_track
+        .as_deref()
+        .is_some_and(|p| validate_playable_flac_path(p, Some(new_music_dir)).is_ok());
+
+    if plan.after_track {
+        return match plan.last_play {
+            PlayDirective::Sequential {
+                root, folder_only, ..
+            } => (
+                PlayDirective::Sequential {
+                    root,
+                    seq_gen: 1,
+                    start_after: plan.last_started_track,
+                    folder_only,
+                    skip_count: 0,
+                },
+                false,
+            ),
+            PlayDirective::Random { root } => (PlayDirective::Random { root }, false),
+            _ => (
+                PlayDirective::Random {
+                    root: new_music_dir.to_path_buf(),
+                },
+                true,
+            ),
+        };
+    }
+
+    if matches!(
+        plan.last_play,
+        PlayDirective::UpnpStream { .. } | PlayDirective::StreamCapture { .. }
+    ) {
+        return (
+            PlayDirective::Random {
+                root: new_music_dir.to_path_buf(),
+            },
+            true,
+        );
+    }
+
+    if track_valid && let Some(track) = plan.last_started_track {
+        let then = match plan.last_play {
+            PlayDirective::Random { root } => PlayDirective::Random { root },
+            PlayDirective::Sequential {
+                root, folder_only, ..
+            } => PlayDirective::Sequential {
+                root,
+                seq_gen: 1,
+                start_after: Some(track.clone()),
+                folder_only,
+                skip_count: 0,
+            },
+            PlayDirective::SingleFile { file } => PlayDirective::SingleFile { file },
+            _ => PlayDirective::Random {
+                root: new_music_dir.to_path_buf(),
+            },
+        };
+        let pos_ms = if plan.position_s.is_finite() && plan.position_s > 0.0 {
+            (plan.position_s * 1000.0).round() as u64
+        } else {
+            0
+        };
+        if pos_ms >= 500 {
+            return (
+                PlayDirective::SeekThen {
+                    track,
+                    seek_offset_ms: pos_ms,
+                    then: Box::new(then),
+                },
+                false,
+            );
+        }
+        return (
+            PlayDirective::ResumeThen {
+                track,
+                then: Box::new(then),
+            },
+            false,
+        );
+    }
+
+    (
+        PlayDirective::Random {
+            root: new_music_dir.to_path_buf(),
+        },
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_random_music_player_inner(
+    config_path: Option<PathBuf>,
+    music_dir_override: Option<PathBuf>,
+    device_filter: Option<String>,
+    output_transport_override: Option<audiophile_player_core::config::OutputTransport>,
+    max_rate_override: Option<u32>,
+    optimization: OptimizationLevel,
+    optimization_explicit: bool,
+    http_port: Option<u16>,
+    upsampler_policy: UpsamplerPolicy,
+    quantizer_override: QuantizerCliOverride,
+    rew_override: Option<ConvolutionConfig>,
+    upnp_override: UpnpCliOverride,
+    capture_disabled: bool,
+    trace_wavert: bool,
+    ultimate_override: UltimateCliOverride,
+    startup_argv: Vec<String>,
+    controller: &'static ShutdownController,
+    mut tray_ready: Option<std::sync::mpsc::SyncSender<crate::tray::TrayInit>>,
+) -> Result<(), CliError> {
+    // Enforce single running engine instance (`Local\AudiophilePlayer.Engine`, exit code 5).
+    // In tray mode, a second launch opens the running Web UI and exits 0 instead.
+    let _instance_guard = match SingleInstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(err) if tray_ready.is_some() && err.code == crate::exit_codes::EXIT_INSTANCE_STATE => {
+            return crate::lifecycle::run_open_cli(false);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let overrides = StartupCliOverrides {
+        config_path,
+        music_dir_override,
+        device_filter,
+        output_transport_override,
+        max_rate_override,
+        optimization,
+        optimization_explicit,
+        http_port,
+        upsampler_policy,
+        quantizer_override,
+        rew_override,
+        upnp_override: upnp_override.clone(),
+        capture_disabled,
+        trace_wavert,
+        ultimate_override,
+    };
+
+    // Host initialization: load initial config, open DAC, start HTTP ControlServer ONCE so
+    // in-process engine restarts preserve the bound port and session cookie.
+    let initial_gen = prepare_engine_generation(&overrides)?;
+    let api_token = generate_api_token_hex()?;
+
+    let shared = SharedControl::new(initial_gen.music_dir.clone(), initial_gen.dac_name.clone());
+    shared.set_output_backend(initial_gen.backend_label);
     shared.set_api_token(api_token.clone());
-    shared.set_effective_options(effective_options_json.clone());
+    shared.set_effective_options(initial_gen.effective_options_json.clone());
+    shared.set_engine_status(EngineStatusInfo::starting());
     shared.attach_shutdown_callback(Arc::new(move || {
         controller.trigger(ShutdownSignal::ApiShutdown);
     }));
-    shared.attach_sink_stop_flag(stop_handle.clone());
-    controller.attach_stop_flag(stop_handle.clone());
+    shared.attach_sink_stop_flag(initial_gen.stop_handle.clone());
+    controller.attach_stop_flag(initial_gen.stop_handle.clone());
     controller.attach_shared_control(shared.clone());
     crate::signals::spawn_named_shutdown_event_watcher(controller);
 
-    let http_server = ControlServer::start(shared.clone(), http_port)?;
+    let upnp_state_handle = UpnpStateHandle::new(None);
+    let supervisor = SupervisorHub::new(
+        Arc::clone(&shared),
+        Arc::clone(&upnp_state_handle),
+        upnp_override,
+    );
+    let control_backend = Arc::new(crate::control_backend::EngineControlBackend::new(
+        overrides.config_path.clone(),
+        overrides.locked_fields(),
+        overrides.cli_effective_snapshot(),
+        Arc::clone(&supervisor) as Arc<dyn crate::control_backend::EngineSupervisorHooks>,
+    ));
+    shared.attach_backend(control_backend);
+
+    let mut http_server = ControlServer::start(shared.clone(), initial_gen.http_port)?;
     let http_url = http_server.url();
 
     // Do not persist a live login nonce in run.json; `audiophile-player open` mints a fresh
@@ -1532,7 +2049,7 @@ fn run_random_music_player_inner(
         ui_url: None,
         token: api_token,
         argv: startup_argv,
-        effective_options: effective_options_json,
+        effective_options: initial_gen.effective_options_json.clone(),
         started_unix_s: now_unix_secs(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
@@ -1547,204 +2064,253 @@ fn run_random_music_player_inner(
 
     // Review #5 Finding #21: explicit UPnP port/bind failures abort cleanly (and RunStateGuard
     // removes run.json); default zero-config UPnP bind failure logs a warning and continues!
-    let upnp_server = if upnp_enabled {
-        match UpnpRendererServer::start(shared.clone(), effective_upnp_cfg) {
-            Ok(srv) => Some(srv),
-            Err(err) if upnp_explicit => return Err(err.into()),
-            Err(err) => {
-                eprintln!(
-                    "  [upnp warning] could not start UPnP renderer ({err}); continuing without UPnP"
-                );
-                shared.record_action(format!("UPnP renderer disabled after bind error: {err}"));
-                None
+    supervisor.start_or_reconcile_upnp(&initial_gen.loaded_cfg.config, true)?;
+
+    let mut pending_gen: Option<PreparedGeneration> = Some(initial_gen);
+    let mut pending_resume: Option<ResumePlan> = None;
+
+    // Supervisor loop: each iteration runs one EngineGen (DSP producer + capture monitor + DAC sink)
+    // while keeping ControlServer, SharedControl, RunStateGuard, and session cookies alive.
+    while controller.current_signal().is_none() {
+        let mut cur_gen = match pending_gen.take() {
+            Some(g) => g,
+            None => {
+                supervisor.clear_restart_flags();
+                shared.set_engine_status(EngineStatusInfo::restarting());
+                match prepare_engine_generation(&overrides) {
+                    Ok(g) => {
+                        if let Err(err) =
+                            supervisor.start_or_reconcile_upnp(&g.loaded_cfg.config, false)
+                        {
+                            eprintln!("  [upnp warning] {}", err.message);
+                            shared.record_action(format!("UPnP restart error: {}", err.message));
+                        }
+                        shared.set_allowed_root(g.music_dir.clone());
+                        shared.set_dac_name(g.dac_name.clone());
+                        shared.set_output_backend(g.backend_label);
+                        shared.set_effective_options(g.effective_options_json.clone());
+                        shared.attach_sink_stop_flag(g.stop_handle.clone());
+                        controller.attach_stop_flag(g.stop_handle.clone());
+                        g
+                    }
+                    Err(err) => {
+                        eprintln!("  [restart error] {}", err.message);
+                        shared.record_action(format!("Settings reload failed: {}", err.message));
+                        shared.set_engine_status(EngineStatusInfo::error(err.message));
+                        loop {
+                            if controller.current_signal().is_some() {
+                                break;
+                            }
+                            if supervisor.is_restart_now() {
+                                break;
+                            }
+                            let _ = shared.wait_for_command_or_interrupt(|| {
+                                supervisor.is_restart_now() || controller.current_signal().is_some()
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
-        }
-    } else {
-        None
-    };
-    let upnp_state = upnp_server.as_ref().map(|s| Arc::clone(s.state()));
-
-    // Start opt-in exclusive kernel stream capture watcher (\\.\ApExclusiveAudio).
-    // Quietly parks if the virtual ACX driver is not installed; preempts automatically when Tidal
-    // Desktop opens in Exclusive Mode (hard zero-mixer gate enforced in kernel & user mode).
-    let capture_monitor = if capture_enabled {
-        let shared_for_cap = Arc::clone(&shared);
-        let shared_for_blk = Arc::clone(&shared);
-        Some(StreamCaptureMonitor::start(
-            move |ev| {
-                shared_for_cap.submit_command(ControlCommand::PlayStreamCapture(
-                    StreamCaptureRequest {
-                        generation: ev.generation,
-                        sample_rate_hz: ev.sample_rate_hz,
-                        channels: ev.channels,
-                        bits_per_sample: ev.bits_per_sample,
-                        valid_bits_per_sample: ev.valid_bits_per_sample,
-                        caller_name: ev.caller_name,
-                        caller_pid: ev.caller_pid,
-                    },
-                ));
-            },
-            move |delta, proc_name, pid, stage| {
-                let msg = format!(
-                    "Blocked {delta} Windows mixer (shared-mode) attempt(s) from {proc_name} (PID {pid}) at {stage}"
-                );
-                eprintln!("  [capture zero-mixer] {msg}");
-                shared_for_blk.record_action(msg);
-            },
-        ))
-    } else {
-        None
-    };
-    let capture_transport = capture_monitor.as_ref().map(|m| m.transport());
-
-    println!(
-        "audiophile-player v{} started ({backend_label}, streaming blocks, opt={optimization:?}, DAC='{dac_name}', music='{}').",
-        env!("CARGO_PKG_VERSION"),
-        music_dir.display()
-    );
-    if !dac_caps.is_native_8fs()
-        || dac_caps
-            .target_for_352800
-            .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
-        || dac_caps
-            .target_for_384000
-            .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
-    {
-        let fmt_t = |t: Option<audiophile_player_core::format::DacRateTarget>| match t {
-            Some(v) => format!("{} Hz {}", v.sample_rate_hz, v.wire_format.label()),
-            None => "unsupported".to_string(),
         };
+
+        let capture_monitor = spawn_capture_monitor(cur_gen.capture_enabled, &shared);
+        let capture_transport = capture_monitor.as_ref().map(|m| m.transport());
+
         println!(
-            "DAC output ceiling (main DSP locked at 8fS f64, last-stage f64 downsample): 352.8k -> {}, 384k -> {}",
-            fmt_t(dac_caps.target_for_352800),
-            fmt_t(dac_caps.target_for_384000),
+            "audiophile-player v{} started ({}, streaming blocks, opt={:?}, DAC='{}', music='{}').",
+            env!("CARGO_PKG_VERSION"),
+            cur_gen.backend_label,
+            cur_gen.optimization,
+            cur_gen.dac_name,
+            cur_gen.music_dir.display()
         );
-    }
-    match &loaded_cfg.source_path {
-        Some(path) => println!("Config file: {}", path.display()),
-        None => println!("Config file: none (using built-in defaults; convolution disabled)"),
-    }
-    println!("Web control: {}", http_server.url());
-    if let Some(ref upnp) = upnp_server {
-        println!(
-            "UPnP renderer: '{}' ({}, {})",
-            upnp.friendly_name(),
-            upnp.location_url(),
-            upnp.udn()
-        );
-    } else {
-        println!("UPnP renderer: disabled");
-    }
-    match capture_monitor.as_ref() {
-        Some(mon) if mon.is_driver_connected() => {
+        let dac_caps = *cur_gen
+            .shared_dac_caps
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !dac_caps.is_native_8fs()
+            || dac_caps
+                .target_for_352800
+                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
+            || dac_caps
+                .target_for_384000
+                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
+        {
+            let fmt_t = |t: Option<audiophile_player_core::format::DacRateTarget>| match t {
+                Some(v) => format!("{} Hz {}", v.sample_rate_hz, v.wire_format.label()),
+                None => "unsupported".to_string(),
+            };
             println!(
-                "Exclusive capture: READY (\\\\.\\ApExclusiveAudio -> 'Line (Audiophile Player)' in Tidal Exclusive Mode; Windows mixer blocked)"
+                "DAC output ceiling (main DSP locked at 8fS f64, last-stage f64 downsample): 352.8k -> {}, 384k -> {}",
+                fmt_t(dac_caps.target_for_352800),
+                fmt_t(dac_caps.target_for_384000),
             );
         }
-        Some(_) => {
-            println!("Exclusive capture: waiting for opt-in ACX driver (\\\\.\\ApExclusiveAudio)");
+        match &cur_gen.loaded_cfg.source_path {
+            Some(path) => println!("Config file: {}", path.display()),
+            None => println!("Config file: none (using built-in defaults; convolution disabled)"),
         }
-        None => {
-            println!("Exclusive capture: disabled");
+        println!("Web control: {}", http_server.url());
+        supervisor.log_upnp_status();
+        match capture_monitor.as_ref() {
+            Some(mon) if mon.is_driver_connected() => {
+                println!(
+                    "Exclusive capture: READY (\\\\.\\ApExclusiveAudio -> 'Line (Audiophile Player)' in Tidal Exclusive Mode; Windows mixer blocked)"
+                );
+            }
+            Some(_) => {
+                println!(
+                    "Exclusive capture: waiting for opt-in ACX driver (\\\\.\\ApExclusiveAudio)"
+                );
+            }
+            None => {
+                println!("Exclusive capture: disabled");
+            }
         }
-    }
-    if let Some(ref ult) = ultimate_ctx {
-        let eff_mode = resolved_filters_mode.map_or("off", |m| m.as_str());
-        println!(
-            "Ultimate mode: ENABLED ({}s look-ahead, full-tail REW, VirtualLock RAM, genre_rules={}, learn_on_play={}, filters={}, filterdb='{}')",
-            ULTIMATE_MAX_BUFFERED_SECONDS,
-            ult.config.genre_rules,
-            ult.config.learn_on_play,
-            eff_mode,
-            ult.filter_db.root_dir().display()
-        );
-    }
-    println!("Press Ctrl+C or Ctrl+Break to stop gracefully.");
-    let _ = io::stdout().flush();
+        if let Some(ref ult) = cur_gen.ultimate_ctx {
+            let eff_mode = cur_gen.resolved_filters_mode.map_or("off", |m| m.as_str());
+            println!(
+                "Ultimate mode: ENABLED ({}s look-ahead, full-tail REW, VirtualLock RAM, genre_rules={}, learn_on_play={}, filters={}, filterdb='{}')",
+                ULTIMATE_MAX_BUFFERED_SECONDS,
+                ult.config.genre_rules,
+                ult.config.learn_on_play,
+                eff_mode,
+                ult.filter_db.root_dir().display()
+            );
+        }
+        println!("Press Ctrl+C or Ctrl+Break to stop gracefully.");
+        let _ = io::stdout().flush();
 
-    let stream_buf = if ultimate_ctx.is_some() {
-        BoundedBlockStreamBuffer::with_limits_and_pinning(
-            ULTIMATE_MAX_BUFFERED_FRAMES,
-            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
-            true,
-        )
-    } else {
-        BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES)
-    };
-    let initial_epoch = stream_buf.current_epoch();
-    let initial_dir = PlayDirective::Random {
-        root: music_dir.clone(),
-    };
-    let prod_ctrl = ProducerControl::new(
-        initial_epoch,
-        ProducerDirective::Active(initial_dir.clone()),
-    );
-
-    // Dedicated background streaming DSP Producer thread (24 s normal / 30 s VirtualLock ultimate).
-    let buf_bg = Arc::clone(&stream_buf);
-    let ctrl_bg = Arc::clone(&prod_ctrl);
-    let shared_bg = Arc::clone(&shared);
-    let upnp_bg = upnp_state.clone();
-    let capture_bg = capture_transport.clone();
-    let producer_thread = thread::Builder::new()
-        .name("ap-dsp-stream".to_string())
-        .spawn(move || {
-            producer_loop_with_sources(
-                pipeline,
-                ctrl_bg,
-                buf_bg,
-                shared_bg,
-                upnp_bg,
-                capture_bg,
-                ultimate_ctx,
+        let stream_buf = if cur_gen.ultimate_ctx.is_some() {
+            BoundedBlockStreamBuffer::with_limits_and_pinning(
+                ULTIMATE_MAX_BUFFERED_FRAMES,
+                Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+                true,
             )
-        })
-        .map_err(|e| format!("failed spawning DSP streaming thread: {e}"))?;
+        } else {
+            BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES)
+        };
+        let initial_epoch = stream_buf.current_epoch();
+        let (initial_dir, start_paused) =
+            build_resumed_directive(pending_resume.take(), &cur_gen.music_dir);
+        let prod_ctrl = ProducerControl::new(
+            initial_epoch,
+            if start_paused {
+                ProducerDirective::Paused
+            } else {
+                ProducerDirective::Active(initial_dir.clone())
+            },
+        );
 
-    let mut state = EngineState::with_sources(
-        initial_epoch,
-        initial_dir,
-        &stream_buf,
-        &prod_ctrl,
-        &shared,
-        upnp_state,
-        capture_transport,
-    );
-    if deferred_probe_needed {
-        state = state.with_deferred_dac_probe(Arc::clone(&shared_dac_caps), effective_max_rate);
-    }
+        let buf_bg = Arc::clone(&stream_buf);
+        let ctrl_bg = Arc::clone(&prod_ctrl);
+        let shared_bg = Arc::clone(&shared);
+        let upnp_handle_bg = Arc::clone(&upnp_state_handle);
+        let capture_bg = capture_transport.clone();
+        let pipeline_bg = cur_gen.pipeline;
+        let ult_bg = cur_gen.ultimate_ctx;
+        let producer_thread = thread::Builder::new()
+            .name("ap-dsp-stream".to_string())
+            .spawn(move || {
+                producer_loop_with_sources_and_handle(
+                    pipeline_bg,
+                    ctrl_bg,
+                    buf_bg,
+                    shared_bg,
+                    None,
+                    Some(upnp_handle_bg),
+                    capture_bg,
+                    ult_bg,
+                )
+            })
+            .map_err(|e| format!("failed spawning DSP streaming thread: {e}"))?;
 
-    while controller.current_signal().is_none() {
-        match step_consumer_once(
-            &mut state,
+        let mut state = EngineState::with_sources(
+            initial_epoch,
+            initial_dir,
             &stream_buf,
+            &prod_ctrl,
             &shared,
+            None,
+            capture_transport,
+        )
+        .with_upnp_handle(Arc::clone(&upnp_state_handle));
+        if start_paused {
+            state.is_paused = true;
+            shared.set_paused("Paused — settings applied (DAC released)");
+        }
+        if cur_gen.deferred_probe_needed {
+            state = state.with_deferred_dac_probe(
+                Arc::clone(&cur_gen.shared_dac_caps),
+                cur_gen.effective_max_rate,
+            );
+        }
+
+        shared.set_engine_status(EngineStatusInfo::running());
+
+        let mut restart_after_track = false;
+        let mut restart_requested = false;
+        while controller.current_signal().is_none() {
+            match step_consumer_once(
+                &mut state,
+                &stream_buf,
+                &shared,
+                controller,
+                Some(supervisor.as_ref()),
+                &cur_gen.stop_handle,
+                &mut cur_gen.sink,
+                || producer_thread.is_finished(),
+            ) {
+                ConsumerStepResult::Continue => {}
+                ConsumerStepResult::RestartNow => {
+                    restart_requested = true;
+                    break;
+                }
+                ConsumerStepResult::RestartAfterTrack => {
+                    restart_requested = true;
+                    restart_after_track = true;
+                    break;
+                }
+                ConsumerStepResult::Exit => break,
+            }
+        }
+
+        if restart_requested && controller.current_signal().is_none() {
+            let snap = shared.snapshot();
+            pending_resume = Some(ResumePlan {
+                was_playing: !state.is_paused && (snap.is_playing || restart_after_track),
+                last_play: state.last_play.clone().unwrap_then(),
+                last_started_track: state.last_started_track.clone(),
+                position_s: snap.position_s.unwrap_or(0.0),
+                old_music_dir: cur_gen.music_dir.clone(),
+                after_track: restart_after_track,
+            });
+        }
+
+        let active_epoch = state.active_epoch;
+        drop(state);
+        if let Some(mon) = capture_monitor {
+            mon.stop();
+        }
+        stream_buf.close();
+        prod_ctrl.set(active_epoch.wrapping_add(1), ProducerDirective::Shutdown);
+        drop(cur_gen.sink);
+        let _ = join_producer_bounded(
+            producer_thread,
             controller,
-            &stop_handle,
-            &mut sink,
-            || producer_thread.is_finished(),
-        ) {
-            ConsumerStepResult::Continue => {}
-            ConsumerStepResult::Exit => break,
+            Duration::from_millis(2500),
+            Duration::from_millis(1200),
+        );
+
+        if !restart_requested || controller.current_signal().is_some() {
+            break;
         }
     }
 
     run_state_guard.remove_now();
-    if let Some(mon) = capture_monitor {
-        mon.stop();
-    }
-    teardown_player_resources_with_upnp(
-        &stream_buf,
-        &prod_ctrl,
-        state.active_epoch,
-        http_server,
-        upnp_server,
-        sink,
-        producer_thread,
-        controller,
-        Duration::from_millis(2500),
-        Duration::from_millis(1200),
-    );
+    supervisor.shutdown_upnp();
+    http_server.shutdown();
 
     if let Some(sig) = controller.current_signal() {
         print_shutdown_banner(sig);
@@ -2054,6 +2620,7 @@ pub fn run_sequential_folder_with_sink<S: BlockStreamAudioSink>(
             &stream_buf,
             &shared,
             controller,
+            None,
             &stop_handle,
             sink,
             || producer_thread.is_finished(),
@@ -2075,6 +2642,8 @@ pub fn run_sequential_folder_with_sink<S: BlockStreamAudioSink>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsumerStepResult {
     Continue,
+    RestartNow,
+    RestartAfterTrack,
     Exit,
 }
 
@@ -2198,12 +2767,16 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
     stream_buf: &Arc<BoundedBlockStreamBuffer>,
     shared: &SharedControl,
     controller: &ShutdownController,
+    supervisor: Option<&SupervisorHub>,
     stop_handle: &AtomicBool,
     sink: &mut S,
     producer_finished: impl Fn() -> bool,
 ) -> ConsumerStepResult {
     if controller.current_signal().is_some() {
         return ConsumerStepResult::Exit;
+    }
+    if supervisor.is_some_and(SupervisorHub::take_restart_now) {
+        return ConsumerStepResult::RestartNow;
     }
 
     if let Some(cmd) = shared.take_pending_command() {
@@ -2213,12 +2786,21 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
 
     if state.is_paused {
         // DAC WDM-KS pin is completely closed & released — Audirvana can play freely!
-        return match shared.wait_for_command_or_shutdown() {
+        return match shared.wait_for_command_or_interrupt(|| {
+            supervisor.is_some_and(SupervisorHub::is_restart_now)
+                || controller.current_signal().is_some()
+        }) {
             Some(cmd) => {
                 let _ = state.dispatch(cmd);
                 ConsumerStepResult::Continue
             }
-            None => ConsumerStepResult::Exit,
+            None => {
+                if supervisor.is_some_and(SupervisorHub::take_restart_now) {
+                    ConsumerStepResult::RestartNow
+                } else {
+                    ConsumerStepResult::Exit
+                }
+            }
         };
     }
 
@@ -2234,6 +2816,9 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
     if controller.current_signal().is_some() {
         return ConsumerStepResult::Exit;
     }
+    if supervisor.is_some_and(SupervisorHub::take_restart_now) {
+        return ConsumerStepResult::RestartNow;
+    }
     // If a command arrived right as `pop_for_epoch_timeout` returned, put the popped event
     // back at the front before dispatching so a late `Next` does not double-skip a TrackStart.
     if let Some(cmd) = shared.take_pending_command() {
@@ -2246,15 +2831,15 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
         StreamEvent::EndOfQueue(msg) => {
             if let PlayDirective::UpnpStream { ref request } = state.last_play {
                 let transport_gen = request.transport_gen;
-                if let Some(next_req) = state
-                    .upnp_state
+                let cur_upnp = state.current_upnp_state();
+                if let Some(next_req) = cur_upnp
                     .as_deref()
                     .and_then(|u| u.engine_take_next_for_gapless_for_gen(transport_gen))
                 {
                     state.start_directive(PlayDirective::UpnpStream { request: next_req }, true);
                     return ConsumerStepResult::Continue;
                 }
-                if let Some(ref upnp) = state.upnp_state {
+                if let Some(ref upnp) = cur_upnp {
                     upnp.engine_mark_finished_for_gen(transport_gen);
                     state.paused_upnp_gen = Some(upnp.current_transport_gen());
                 }
@@ -2266,7 +2851,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
         StreamEvent::FatalError(msg) => {
             if let PlayDirective::UpnpStream { ref request } = state.last_play {
                 let transport_gen = request.transport_gen;
-                if let Some(ref upnp) = state.upnp_state {
+                if let Some(upnp) = state.current_upnp_state() {
                     upnp.engine_mark_error_for_gen(transport_gen, &msg);
                     state.paused_upnp_gen = Some(upnp.current_transport_gen());
                 }
@@ -2314,6 +2899,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                     aborted_prebuffer = true;
                     break;
                 }
+                if supervisor.is_some_and(SupervisorHub::is_restart_now) {
+                    aborted_prebuffer = true;
+                    break;
+                }
                 if let Some(cmd) = shared.take_pending_command() {
                     pending_cmd = Some(cmd);
                     aborted_prebuffer = true;
@@ -2347,6 +2936,9 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
             }
 
             if aborted_prebuffer || state.is_paused || controller.current_signal().is_some() {
+                if supervisor.is_some_and(SupervisorHub::take_restart_now) {
+                    return ConsumerStepResult::RestartNow;
+                }
                 return ConsumerStepResult::Continue;
             }
 
@@ -2398,7 +2990,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                     );
                     if mode_label == PlayModeLabel::UpnpRenderer
                         && let (Some(ng), Some(uri)) = (upnp_next_gen, upnp_uri.as_deref())
-                        && let Some(req) = state.upnp_state.as_deref().and_then(|u| {
+                        && let Some(req) = state.current_upnp_state().as_deref().and_then(|u| {
                             u.engine_play_request_for_prefetched(uri, ng, upnp_transport_gen)
                         })
                     {
@@ -2412,9 +3004,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
             // Record the track actually started by the consumer (not producer decode-ahead).
             state.record_anchor(path.clone());
             state.just_skipped_track = false;
+            let cur_upnp_start = state.current_upnp_state();
             publish_track_start_ui(
                 shared,
-                state.upnp_state.as_deref(),
+                cur_upnp_start.as_deref(),
                 &path,
                 upnp_uri.as_deref(),
                 upnp_next_gen,
@@ -2450,7 +3043,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                     Vec<(PathBuf, Option<(String, Option<u64>)>)>,
                 > = Mutex::new(Vec::new());
                 let active_wire_fmt = report.wire_format;
-                let upnp_ref = state.upnp_state.as_deref();
+                let cur_upnp_loop = state.current_upnp_state();
+                let upnp_ref = cur_upnp_loop.as_deref();
 
                 let play_res = thread::scope(|s| {
                     let done_ref = &stream_done;
@@ -2508,7 +3102,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         out_rate,
                         active_wire_fmt,
                         move || {
-                            let stop_after = shared.is_shutdown_after_track();
+                            let stop_after =
+                                shared.is_shutdown_after_track() || shared.is_restart_pending();
                             match buf_for_stream.try_pop_continuous_pcm_block_with_peak(
                                 ep_for_stream,
                                 out_rate,
@@ -2552,9 +3147,10 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         had_gapless_carryover: _,
                     } = ev
                     {
+                        let cur_upnp_drain = state.current_upnp_state();
                         publish_track_start_ui(
                             shared,
-                            state.upnp_state.as_deref(),
+                            cur_upnp_drain.as_deref(),
                             &next_path,
                             next_uri.as_deref(),
                             next_gen,
@@ -2636,14 +3232,25 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                             eprintln!("  [timing warn] {warn_msg}");
                             shared.record_action(warn_msg);
                         }
-                        if hit_track_end.load(Ordering::SeqCst) && shared.is_shutdown_after_track()
-                        {
-                            println!(
-                                "  [shutdown] Current track finished — completing deferred graceful shutdown..."
-                            );
-                            let _ = io::stdout().flush();
-                            controller.trigger(ShutdownSignal::ApiShutdown);
-                            return ConsumerStepResult::Exit;
+                        if supervisor.is_some_and(SupervisorHub::take_restart_now) {
+                            return ConsumerStepResult::RestartNow;
+                        }
+                        if hit_track_end.load(Ordering::SeqCst) {
+                            if shared.is_shutdown_after_track() {
+                                println!(
+                                    "  [shutdown] Current track finished — completing deferred graceful shutdown..."
+                                );
+                                let _ = io::stdout().flush();
+                                controller.trigger(ShutdownSignal::ApiShutdown);
+                                return ConsumerStepResult::Exit;
+                            }
+                            if supervisor.is_some_and(SupervisorHub::take_restart_after_track) {
+                                println!(
+                                    "  [restart] Current track finished — restarting sound engine in-process..."
+                                );
+                                let _ = io::stdout().flush();
+                                return ConsumerStepResult::RestartAfterTrack;
+                            }
                         }
                         if !hit_track_end.load(Ordering::SeqCst)
                             && controller.current_signal().is_none()
@@ -2715,6 +3322,7 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
 /// 2. Shut down UPnP MediaRenderer (`ssdp:byebye`) & HTTP server.
 /// 3. Drop the audio sink (releases WDM-KS DAC pin immediately).
 /// 4. Join the producer thread with a bounded deadline (never hangs on stalled NAS / FFT).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn teardown_player_resources_with_upnp<S>(
     stream_buf: &BoundedBlockStreamBuffer,
@@ -2807,11 +3415,19 @@ struct ProducerCtx {
     buf: Arc<BoundedBlockStreamBuffer>,
     shared: Arc<SharedControl>,
     upnp_state: Option<Arc<UpnpRendererState>>,
+    upnp_state_handle: Option<Arc<UpnpStateHandle>>,
     capture_transport: Option<SharedCaptureTransport>,
     ultimate_ctx: Option<UltimateRuntimeContext>,
 }
 
 impl ProducerCtx {
+    fn current_upnp_state(&self) -> Option<Arc<UpnpRendererState>> {
+        if let Some(ref h) = self.upnp_state_handle {
+            h.get()
+        } else {
+            self.upnp_state.clone()
+        }
+    }
     /// Drain any carried gapless tail and emit a pending `TrackEnd` for `epoch`.
     /// Returns `false` if the buffer epoch changed/closed mid-push.
     fn finalize_prev(&self, epoch: u64, gapless: &mut GaplessState) -> bool {
@@ -2891,12 +3507,36 @@ fn producer_loop_with_upnp(
 /// Background streaming DSP Producer: reads bounded blocks from `FlacBlockReader`,
 /// `HttpAudioSource` (UPnP), or `StreamCaptureSource`, processes them incrementally through
 /// `StreamingPipelineSession`, and feeds `BoundedBlockStreamBuffer` with strictly bounded RAM.
+#[cfg(any(test, feature = "verify"))]
 fn producer_loop_with_sources(
     pipeline: AudioPipeline,
     ctrl: Arc<ProducerControl>,
     buf: Arc<BoundedBlockStreamBuffer>,
     shared: Arc<SharedControl>,
     upnp_state: Option<Arc<UpnpRendererState>>,
+    capture_transport: Option<SharedCaptureTransport>,
+    ultimate_ctx: Option<UltimateRuntimeContext>,
+) {
+    producer_loop_with_sources_and_handle(
+        pipeline,
+        ctrl,
+        buf,
+        shared,
+        upnp_state,
+        None,
+        capture_transport,
+        ultimate_ctx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn producer_loop_with_sources_and_handle(
+    pipeline: AudioPipeline,
+    ctrl: Arc<ProducerControl>,
+    buf: Arc<BoundedBlockStreamBuffer>,
+    shared: Arc<SharedControl>,
+    upnp_state: Option<Arc<UpnpRendererState>>,
+    upnp_state_handle: Option<Arc<UpnpStateHandle>>,
     capture_transport: Option<SharedCaptureTransport>,
     ultimate_ctx: Option<UltimateRuntimeContext>,
 ) {
@@ -2908,6 +3548,7 @@ fn producer_loop_with_sources(
         buf,
         shared,
         upnp_state,
+        upnp_state_handle,
         capture_transport,
         ultimate_ctx,
     };
@@ -3193,7 +3834,7 @@ fn run_upnp_directive(
             TrackStreamOutcome::Played => {
                 gapless.update(next_carry, next_pend);
                 if let Some(next_req) = ctx
-                    .upnp_state
+                    .current_upnp_state()
                     .as_deref()
                     .and_then(|u| u.engine_peek_next_for_prefetch(last_prefetched_gen))
                 {
@@ -4831,6 +5472,7 @@ mod tests {
             buf: Arc::clone(&buf),
             shared: Arc::clone(&shared),
             upnp_state: None,
+            upnp_state_handle: None,
             capture_transport: None,
             ultimate_ctx: None,
         };
@@ -4910,6 +5552,7 @@ mod tests {
             buf: Arc::clone(&buf),
             shared: Arc::clone(&shared),
             upnp_state: None,
+            upnp_state_handle: None,
             capture_transport: None,
             ultimate_ctx: None,
         };
@@ -5991,6 +6634,7 @@ mod tests {
                 &buf,
                 &shared,
                 &controller,
+                None,
                 &stop_flag,
                 &mut mock_sink,
                 || false,
@@ -6007,6 +6651,7 @@ mod tests {
                 &buf,
                 &shared,
                 &controller,
+                None,
                 &stop_flag,
                 &mut mock_sink,
                 || false,
@@ -6091,6 +6736,7 @@ mod tests {
                 &buf2,
                 &shared2,
                 &controller,
+                None,
                 &stop_flag2,
                 &mut sink2,
                 || false,
@@ -6382,6 +7028,7 @@ mod tests {
                 &buf,
                 &shared,
                 &controller,
+                None,
                 &stop_flag,
                 &mut sink,
                 || producer.is_finished(),
@@ -6520,6 +7167,7 @@ mod tests {
                 &buf,
                 &shared,
                 &controller,
+                None,
                 &stop_flag,
                 &mut sink,
                 || false,
@@ -6691,6 +7339,7 @@ mod tests {
                 &buf,
                 &shared,
                 &controller,
+                None,
                 &stop_flag,
                 &mut sink,
                 || false,
@@ -6913,6 +7562,7 @@ mod tests {
             buf: Arc::clone(&buf),
             shared: shared_test,
             upnp_state: None,
+            upnp_state_handle: None,
             capture_transport: None,
             ultimate_ctx: None,
         };
@@ -8464,5 +9114,92 @@ mod tests {
 
         upnp_srv.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_restart_transitions_engine_status_and_preserves_port_and_cookie() {
+        use crate::control_backend::EngineSupervisorHooks;
+        use audiophile_player_control::state::EngineStatusInfo;
+        use audiophile_player_control::state::RestartWhen;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap_supervisor_cookie_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shared = SharedControl::new(dir.clone(), "Mock DAC");
+        shared.set_api_token("deadbeef".to_string());
+        shared.set_engine_status(EngineStatusInfo::running());
+        let handle = UpnpStateHandle::new(None);
+        let hub = SupervisorHub::new(Arc::clone(&shared), handle, UpnpCliOverride::default());
+        let mut srv = ControlServer::start(Arc::clone(&shared), None).unwrap();
+        let port = srv.addr().port();
+
+        let nonce = shared.issue_login_nonce().unwrap();
+        let mut s = TcpStream::connect(srv.addr()).unwrap();
+        write!(
+            s,
+            "GET /login?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let mut login_resp = String::new();
+        s.read_to_string(&mut login_resp).unwrap();
+        let cookie = login_resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.split(';').next().unwrap().trim().to_string())
+            })
+            .unwrap();
+
+        let eff = hub.request_engine_restart(RestartWhen::Now);
+        assert_eq!(eff, RestartWhen::Now);
+        assert!(hub.take_restart_now());
+        assert_eq!(
+            shared
+                .api_v1_status_json()
+                .get("engine")
+                .and_then(|e| e.get("state"))
+                .and_then(JsonValue::as_str),
+            Some("restarting")
+        );
+
+        hub.clear_restart_flags();
+        shared.set_engine_status(EngineStatusInfo::running());
+
+        assert_eq!(srv.addr().port(), port);
+        let mut s2 = TcpStream::connect(srv.addr()).unwrap();
+        write!(
+            s2,
+            "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        )
+        .unwrap();
+        let mut st_resp = String::new();
+        s2.read_to_string(&mut st_resp).unwrap();
+        assert!(
+            st_resp.starts_with("HTTP/1.1 200 OK"),
+            "session cookie must stay valid across in-process restart: {st_resp}"
+        );
+        let body = st_resp.split_once("\r\n\r\n").unwrap().1;
+        let parsed = JsonValue::parse(body).unwrap();
+        assert_eq!(
+            parsed
+                .get("engine")
+                .and_then(|e| e.get("state"))
+                .and_then(JsonValue::as_str),
+            Some("running")
+        );
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,7 +50,7 @@ use crate::security::{
     normalized_paths_equal, validate_path_syntax_for_root, validate_path_within_root,
     validate_playable_flac_path,
 };
-use crate::state::{ControlCommand, SharedControl};
+use crate::state::{BackendError, ControlCommand, RestartWhen, SharedControl};
 
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_JS: &str = include_str!("../assets/app.js");
@@ -66,8 +66,8 @@ pub const DEFAULT_PORT_END: u16 = 8199;
 
 /// Maximum allowed HTTP request header block size (8 KiB).
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
-/// Maximum allowed HTTP request body size (24 KiB).
-pub const MAX_BODY_BYTES: usize = 24 * 1024;
+/// Maximum allowed HTTP request body size (64 KiB, `ap-10` convention).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Overall wall-clock deadline for reading a single HTTP request (prevents trickle slowloris).
 pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(5);
 /// Maximum time a worker will wait on a blocking filesystem browse/validation operation
@@ -569,22 +569,64 @@ fn json_err(
     deadline: Instant,
     stop: &AtomicBool,
 ) {
+    json_err_with_fields(stream, status, code, msg, &[], deadline, stop);
+}
+
+fn json_err_with_fields(
+    stream: &mut TcpStream,
+    status: &str,
+    code: &str,
+    msg: impl Into<String>,
+    fields: &[(String, String)],
+    deadline: Instant,
+    stop: &AtomicBool,
+) {
+    let mut err_entries = vec![
+        ("code", JsonValue::from(code)),
+        ("message", JsonValue::from(msg.into())),
+    ];
+    if !fields.is_empty() {
+        let field_map = fields
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::from(v.as_str())))
+            .collect();
+        err_entries.push(("fields", JsonValue::Object(field_map)));
+    }
     write_json_response(
         stream,
         status,
         &JsonValue::obj(vec![
             ("ok", JsonValue::from(false)),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("code", JsonValue::from(code)),
-                    ("message", JsonValue::from(msg.into())),
-                ]),
-            ),
+            ("error", JsonValue::obj(err_entries)),
         ]),
         deadline,
         stop,
     );
+}
+
+fn write_backend_error(
+    stream: &mut TcpStream,
+    err: BackendError,
+    deadline: Instant,
+    stop: &AtomicBool,
+) {
+    json_err_with_fields(
+        stream,
+        err.status,
+        &err.code,
+        err.message,
+        &err.fields,
+        deadline,
+        stop,
+    );
+}
+
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1107,6 +1149,20 @@ fn handle_api_v1(
     }
 
     let body_str = req.body_lossy();
+    if req.method == "POST"
+        && (!body_str.is_empty() || req.header("content-type").is_some())
+        && !is_json_content_type(req.header("content-type"))
+    {
+        json_err(
+            stream,
+            "415 Unsupported Media Type",
+            "unsupported_media_type",
+            "expected Content-Type: application/json",
+            deadline,
+            stop,
+        );
+        return;
+    }
     match (req.method.as_str(), path) {
         ("GET", "/api/v1/status") => {
             write_json_response(
@@ -1563,6 +1619,140 @@ fn handle_api_v1(
                     deadline,
                     stop,
                 ),
+            }
+        }
+        ("GET", "/api/v1/settings") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route GET /api/v1/settings",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.settings_get() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/settings") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/settings",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let body_json = match JsonValue::parse(&body_str) {
+                Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+                Ok(_) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        "settings JSON body must be an object",
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        format!("invalid JSON body: {err}"),
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            };
+            match backend.settings_apply(&body_json) {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/engine/restart") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/engine/restart",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let mut when = "now".to_string();
+            if !body_str.trim().is_empty() {
+                let parsed = match JsonValue::parse(&body_str) {
+                    Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+                    Ok(_) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "restart JSON body must be an object",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid JSON body: {err}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                };
+                if let Some(raw_when) = parsed.get("when") {
+                    if let Some(w) = raw_when.as_str() {
+                        when = w.to_string();
+                    } else if !matches!(raw_when, JsonValue::Null) {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "invalid 'when' field: expected 'now' or 'after_track'",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            }
+            let restart_when = match when.trim().to_ascii_lowercase().as_str() {
+                "" | "now" => RestartWhen::Now,
+                "after_track" | "after-track" => RestartWhen::AfterTrack,
+                _ => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        format!("invalid 'when' value '{when}'; expected 'now' or 'after_track'"),
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            };
+            match backend.restart_engine(restart_when) {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
             }
         }
         ("POST", "/api/v1/shutdown") => {

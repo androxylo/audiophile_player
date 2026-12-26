@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use audiophile_player_core::json::JsonValue;
@@ -150,12 +150,155 @@ pub struct ControlSnapshot {
     pub recent_actions: Vec<String>,
 }
 
+/// Requested timing for an in-process engine restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartWhen {
+    Now,
+    AfterTrack,
+}
+
+impl RestartWhen {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::AfterTrack => "after_track",
+        }
+    }
+}
+
+/// Structured engine lifecycle status exposed as `status.engine` (`ap-10` Step 1c).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineStatusInfo {
+    pub state: String,
+    pub detail: Option<String>,
+    pub wanted_dac: Option<String>,
+    pub retry_in_s: Option<u64>,
+    pub attempts: u32,
+    pub since_unix_s: u64,
+}
+
+impl EngineStatusInfo {
+    fn now(state: &str) -> Self {
+        Self {
+            state: state.to_string(),
+            detail: None,
+            wanted_dac: None,
+            retry_in_s: None,
+            attempts: 0,
+            since_unix_s: audiophile_player_core::track_db::now_unix_secs(),
+        }
+    }
+
+    pub fn starting() -> Self {
+        Self::now("starting")
+    }
+
+    pub fn running() -> Self {
+        Self::now("running")
+    }
+
+    pub fn restarting() -> Self {
+        Self::now("restarting")
+    }
+
+    pub fn error(detail: impl Into<String>) -> Self {
+        let mut s = Self::now("error");
+        s.detail = Some(detail.into());
+        s
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("state", JsonValue::from(self.state.as_str())),
+            ("detail", JsonValue::opt_str(self.detail.as_deref())),
+            ("wanted_dac", JsonValue::opt_str(self.wanted_dac.as_deref())),
+            (
+                "retry_in_s",
+                self.retry_in_s.map_or(JsonValue::Null, JsonValue::from),
+            ),
+            ("attempts", JsonValue::from(self.attempts)),
+            ("since_unix_s", JsonValue::from(self.since_unix_s)),
+        ])
+    }
+}
+
+/// Structured error returned by [`ControlBackend`] methods.
+#[derive(Debug, Clone)]
+pub struct BackendError {
+    pub status: &'static str,
+    pub code: String,
+    pub message: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl BackendError {
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            code: "bad_request".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: "409 Conflict",
+            code: "conflict".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn invalid_settings(message: impl Into<String>, fields: Vec<(String, String)>) -> Self {
+        Self {
+            status: "422 Unprocessable Entity",
+            code: "invalid_settings".to_string(),
+            message: message.into(),
+            fields,
+        }
+    }
+
+    pub fn busy(message: impl Into<String>) -> Self {
+        Self {
+            status: "504 Gateway Timeout",
+            code: "busy".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: "500 Internal Server Error",
+            code: "internal_error".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: "404 Not Found",
+            code: "not_found".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
+}
+
+/// Narrow backend trait keeping `audiophile-player-control` decoupled from `audiophile-player-engine`.
+pub trait ControlBackend: Send + Sync {
+    fn settings_get(&self) -> Result<JsonValue, BackendError>;
+    fn settings_apply(&self, body: &JsonValue) -> Result<JsonValue, BackendError>;
+    fn restart_engine(&self, when: RestartWhen) -> Result<JsonValue, BackendError>;
+}
+
 struct InnerState {
     is_playing: bool,
     mode: PlayModeLabel,
     dac_name: String,
     output_backend: String,
-    allowed_root: PathBuf,
     active_folder: PathBuf,
     current_track: Option<String>,
     current_format: Option<String>,
@@ -170,6 +313,8 @@ struct InnerState {
     sink_stop_flag: Option<Arc<AtomicBool>>,
     shutdown: bool,
     shutdown_after_track: bool,
+    restart_pending: bool,
+    engine_status: Option<EngineStatusInfo>,
     shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     api_token: Option<String>,
     login_nonces: VecDeque<(String, Instant)>,
@@ -184,6 +329,8 @@ struct InnerState {
 /// Thread-safe control hub decoupled from real-time audio pumping.
 pub struct SharedControl {
     inner: Mutex<InnerState>,
+    allowed_root: RwLock<PathBuf>,
+    backend: RwLock<Option<Arc<dyn ControlBackend>>>,
     cv: Condvar,
     /// Separate condition variable notified on status-visible state transitions (SSE streams)
     /// so listener wakeups never contend with the audio engine's command waiter.
@@ -207,8 +354,7 @@ impl SharedControl {
                 mode: PlayModeLabel::Paused,
                 dac_name: dac_name.into(),
                 output_backend: "WASAPI Exclusive".to_string(),
-                allowed_root: allowed_root.clone(),
-                active_folder: allowed_root,
+                active_folder: allowed_root.clone(),
                 current_track: None,
                 current_format: None,
                 current_decision: None,
@@ -222,6 +368,8 @@ impl SharedControl {
                 sink_stop_flag: None,
                 shutdown: false,
                 shutdown_after_track: false,
+                restart_pending: false,
+                engine_status: None,
                 shutdown_callback: None,
                 api_token: None,
                 login_nonces: VecDeque::new(),
@@ -232,10 +380,25 @@ impl SharedControl {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 state_seq: 0,
             }),
+            allowed_root: RwLock::new(allowed_root),
+            backend: RwLock::new(None),
             cv: Condvar::new(),
             state_cv: Condvar::new(),
             live_output_peak_u32: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    /// Attach the optional settings / supervisor backend for `/api/v1/settings` and `/api/v1/engine/restart`.
+    pub fn attach_backend(&self, backend: Arc<dyn ControlBackend>) {
+        *self.backend.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+    }
+
+    /// Retrieve the attached [`ControlBackend`], if any.
+    pub fn backend(&self) -> Option<Arc<dyn ControlBackend>> {
+        self.backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Current monotonic state revision, playing flag, and raw live peak amplitude for SSE streams.
@@ -298,8 +461,78 @@ impl SharedControl {
 
     /// Configured root folder that HTTP browsing and `/api/v1/play*` paths are confined to.
     pub fn allowed_root(&self) -> PathBuf {
+        self.allowed_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Atomically swap the allowed music root after an in-process settings change.
+    pub fn set_allowed_root(&self, new_root: PathBuf) {
+        let normalized = normalize_allowed_root(&new_root);
+        *self.allowed_root.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_folder = normalized;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Update the active DAC friendly name shown in status.
+    pub fn set_dac_name(&self, name: impl Into<String>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.dac_name = name.into();
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Update structured engine lifecycle status exposed in `status.engine`.
+    pub fn set_engine_status(&self, info: EngineStatusInfo) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.engine_status = Some(info);
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Set whether an in-process engine restart is pending at track end.
+    pub fn set_restart_pending(&self, pending: bool) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.restart_pending = pending;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// True when an in-process engine restart is queued for the end of the current track.
+    pub fn is_restart_pending(&self) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.allowed_root.clone()
+        st.restart_pending
+    }
+
+    /// Wake paused engine waiters and SSE listeners (optionally tripping the active sink stop flag).
+    pub fn notify_engine_waiter(&self, trip_sink_stop: bool) {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if trip_sink_stop && let Some(flag) = st.sink_stop_flag.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.cv.notify_all();
+        self.state_cv.notify_all();
+    }
+
+    /// Block cleanly at 0% CPU while paused until a command arrives, shutdown starts, or
+    /// `should_interrupt()` returns `true` (used by in-process engine restarts).
+    pub fn wait_for_command_or_interrupt(
+        &self,
+        should_interrupt: impl Fn() -> bool,
+    ) -> Option<ControlCommand> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.shutdown || should_interrupt() {
+                return None;
+            }
+            if let Some(cmd) = st.pending_commands.pop_front() {
+                return Some(cmd);
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Attach the active audio sink's `stop_handle()` so Pause / mode switch interrupts immediately.
@@ -635,17 +868,25 @@ impl SharedControl {
     /// Build the structured `/api/v1/status` JSON payload (`schema: "ap.status/1"`).
     pub fn api_v1_status_json(&self) -> JsonValue {
         let snap = self.snapshot();
-        let (effective_options, last_playback_stats, restart_pending, started_unix_s, version) = {
+        let (
+            effective_options,
+            last_playback_stats,
+            restart_pending,
+            engine_status,
+            started_unix_s,
+            version,
+        ) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.effective_options.clone(),
                 st.last_playback_stats.clone(),
-                st.shutdown_after_track,
+                st.shutdown_after_track || st.restart_pending,
+                st.engine_status.clone(),
                 st.started_unix_s,
                 st.version.clone(),
             )
         };
-        JsonValue::obj(vec![
+        let mut fields = vec![
             ("schema", JsonValue::from("ap.status/1")),
             ("running", JsonValue::from(true)),
             ("pid", JsonValue::from(std::process::id())),
@@ -697,7 +938,11 @@ impl SharedControl {
                         .collect(),
                 ),
             ),
-        ])
+        ];
+        if let Some(ref eng) = engine_status {
+            fields.push(("engine", eng.to_json()));
+        }
+        JsonValue::obj(fields)
     }
 
     pub fn set_playing(&self, mode: PlayModeLabel, track: String, format: String) {

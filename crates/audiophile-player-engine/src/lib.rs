@@ -9,6 +9,7 @@
 
 pub mod cli_args;
 pub mod cli_spec;
+pub mod control_backend;
 pub mod diag;
 pub mod engine;
 pub mod exit_codes;

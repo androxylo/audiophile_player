@@ -448,3 +448,118 @@ fn parses_player_section_and_comment_preserving_config_editor_roundtrips() {
     assert_eq!(parsed2.player.device, None);
     assert!(step4.contains("# Preferred DAC"));
 }
+
+#[test]
+fn updates_check_defaults_true_and_write_config_keys_is_atomic_with_revision() {
+    use audiophile_player_core::config::{
+        canonicalize_config_key, config_revision, write_config_keys,
+    };
+
+    assert!(PlayerConfig::default().updates.check);
+    assert_eq!(
+        canonicalize_config_key("update_check"),
+        Some("updates.check")
+    );
+    assert_eq!(
+        canonicalize_config_key("update-check"),
+        Some("updates.check")
+    );
+    let parsed_off = PlayerConfig::from_toml_str("[updates]\ncheck = false\n").unwrap();
+    assert!(!parsed_off.updates.check);
+    assert_eq!(
+        parsed_off.get_value_str("updates.check").as_deref(),
+        Some("false")
+    );
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ap_cfg_write_keys_{}_{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let orig = "# Keep this header\n[player]\ndevice = 'Old'\n[updates]\n# Keep inline comment\ncheck = true\n";
+    std::fs::write(&cfg_path, orig).unwrap();
+
+    let rev0 = config_revision(orig.as_bytes());
+    assert_eq!(rev0.len(), 16);
+    assert_ne!(rev0, config_revision(orig.replace("Old", "Olb").as_bytes()));
+
+    // Invalid batch leaves original file untouched (no partial write).
+    let err = write_config_keys(
+        &cfg_path,
+        &[
+            ("player.device", Some("New DAC")),
+            ("quantizer.dac_bits", Some("17")),
+        ],
+    );
+    assert!(err.is_err());
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), orig);
+
+    // Valid multi-key batch writes atomically, creates .bak, preserves comments.
+    let rev1 = write_config_keys(
+        &cfg_path,
+        &[
+            ("player.device", Some("Gungnir 2")),
+            ("updates.check", Some("false")),
+            ("player.max_rate", None),
+        ],
+    )
+    .unwrap();
+    assert_ne!(rev1, rev0);
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert_eq!(rev1, config_revision(saved.as_bytes()));
+    assert!(saved.contains("# Keep this header"));
+    assert!(saved.contains("# Keep inline comment"));
+    assert!(saved.contains("device = 'Gungnir 2'"));
+    assert!(saved.contains("check = false"));
+    assert!(dir.join("config.toml.bak").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_windows_music_dir_syntax_table() {
+    use audiophile_player_core::config::validate_windows_music_dir_syntax_str;
+
+    for ok in [
+        r"D:\Music",
+        r"C:\Users\demo\Music\FLAC",
+        "C:/FLAC",
+        r"\\NAS\Music",
+        r"\\192.168.1.10\Share\Audio",
+    ] {
+        assert!(
+            validate_windows_music_dir_syntax_str(ok).is_ok(),
+            "expected valid path: {ok}"
+        );
+    }
+
+    let too_long = format!(r"C:\{}", "a".repeat(1005));
+    for bad in [
+        "",
+        "   ",
+        "Music",
+        r".\Music",
+        "C:foo",
+        r"\\?\C:\Music",
+        r"\\.\pipe\ap_fake",
+        r"\\NAS",
+        r"\\NAS\",
+        r"C:\Music\bad?name",
+        r"C:\Music\bad*name",
+        r"C:\Music\a:b",
+        r"C:\Music\CON",
+        r"C:\Music\NUL.flac",
+        r"C:\Music\..\other",
+        "C:\\Music\x07bell",
+        "C:\\Music\nnewline",
+        too_long.as_str(),
+    ] {
+        assert!(
+            validate_windows_music_dir_syntax_str(bad).is_err(),
+            "expected invalid path to be rejected: {bad:?}"
+        );
+    }
+}

@@ -1846,6 +1846,9 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
         ("/api/v1/previous", "post"),
         ("/api/v1/seek", "post"),
         ("/api/v1/login-nonce", "post"),
+        ("/api/v1/settings", "get"),
+        ("/api/v1/settings", "post"),
+        ("/api/v1/engine/restart", "post"),
         ("/api/v1/shutdown", "post"),
     ] {
         let item = paths
@@ -2195,11 +2198,99 @@ fn response_schema<'a>(
         .unwrap_or_else(|| panic!("missing application/json schema for {method} {route} {status}"))
 }
 
+struct StubBackend {
+    revision: std::sync::Mutex<String>,
+}
+
+impl StubBackend {
+    fn new(rev: &str) -> Arc<Self> {
+        Arc::new(Self {
+            revision: std::sync::Mutex::new(rev.to_string()),
+        })
+    }
+}
+
+impl audiophile_player_control::state::ControlBackend for StubBackend {
+    fn settings_get(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        let rev = self.revision.lock().unwrap().clone();
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.settings/2")),
+            ("revision", JsonValue::from(rev)),
+            ("config_file", JsonValue::from(r"C:\Test\config.toml")),
+            ("install_kind", JsonValue::from("source")),
+            (
+                "values",
+                JsonValue::obj(vec![("autostart", JsonValue::from(false))]),
+            ),
+            ("choices", JsonValue::Object(Vec::new())),
+            ("fields", JsonValue::Object(Vec::new())),
+        ]))
+    }
+
+    fn settings_apply(
+        &self,
+        body: &JsonValue,
+    ) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        let mut rev = self.revision.lock().unwrap();
+        if let Some(base) = body.get("base_revision").and_then(JsonValue::as_str)
+            && base != rev.as_str()
+        {
+            return Err(audiophile_player_control::state::BackendError::conflict(
+                "Settings were changed elsewhere.",
+            ));
+        }
+        if body
+            .get("values")
+            .and_then(|v| v.get("music_dir"))
+            .and_then(JsonValue::as_str)
+            == Some("bad")
+        {
+            return Err(
+                audiophile_player_control::state::BackendError::invalid_settings(
+                    "Some settings need fixing.",
+                    vec![("music_dir".to_string(), "Bad folder.".to_string())],
+                ),
+            );
+        }
+        *rev = "rev-2".to_string();
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.settings_result/1")),
+            ("ok", JsonValue::from(true)),
+            (
+                "saved",
+                JsonValue::Array(vec![JsonValue::from("autostart")]),
+            ),
+            (
+                "hot_applied",
+                JsonValue::Array(vec![JsonValue::from("autostart")]),
+            ),
+            ("restart", JsonValue::from("none")),
+            ("revision", JsonValue::from(rev.as_str())),
+            ("checks", JsonValue::Object(Vec::new())),
+            ("warnings", JsonValue::Object(Vec::new())),
+        ]))
+    }
+
+    fn restart_engine(
+        &self,
+        when: audiophile_player_control::state::RestartWhen,
+    ) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.action/1")),
+            ("ok", JsonValue::from(true)),
+            ("action", JsonValue::from("restart")),
+            ("when", JsonValue::from(when.as_str())),
+        ]))
+    }
+}
+
 #[test]
 fn openapi_get_responses_conform_to_spec_schemas() {
     let dir = make_temp_music_dir("openapi_conformance");
     let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.attach_backend(StubBackend::new("rev-1"));
     shared.set_api_token(TEST_TOKEN.to_string());
+    shared.set_engine_status(audiophile_player_control::state::EngineStatusInfo::running());
     shared.set_playing(
         audiophile_player_control::state::PlayModeLabel::Random,
         "Track 01".to_string(),
@@ -2311,4 +2402,195 @@ fn openapi_get_responses_conform_to_spec_schemas() {
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_api_enforces_json_body_limits_csrf_conflict_validation_and_swaps_root_keeping_session()
+{
+    let root_a = make_temp_music_dir("settings_root_a");
+    let root_b = make_temp_music_dir("settings_root_b");
+    fs::write(root_a.join("old.flac"), b"").unwrap();
+    fs::write(root_b.join("new.flac"), b"").unwrap();
+
+    let shared = SharedControl::new(root_a.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.attach_backend(StubBackend::new("rev-1"));
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+    let (cookie, _) = login_and_get_cookie(addr, &shared);
+
+    // 1. Both Cookie and Bearer work on GET /api/v1/settings.
+    let get_cookie = http_request(
+        addr,
+        &format!(
+            "GET /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(get_cookie.starts_with("HTTP/1.1 200 OK"), "{get_cookie}");
+    assert_eq!(
+        parse_json_body(&get_cookie)
+            .get("schema")
+            .and_then(JsonValue::as_str),
+        Some("ap.settings/2")
+    );
+    let get_bearer = bearer_req(addr, "GET", "/api/v1/settings", TEST_TOKEN, "");
+    assert!(get_bearer.starts_with("HTTP/1.1 200 OK"));
+
+    // 2. 415 on form-encoded POST and non-empty POST without Content-Type.
+    let form_post = http_request(
+        addr,
+        &format!(
+            "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b"
+        ),
+    );
+    assert_error_envelope(
+        &form_post,
+        "HTTP/1.1 415 Unsupported Media Type",
+        "unsupported_media_type",
+    );
+    let no_ct_post = http_request(
+        addr,
+        &format!(
+            "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    assert_error_envelope(
+        &no_ct_post,
+        "HTTP/1.1 415 Unsupported Media Type",
+        "unsupported_media_type",
+    );
+
+    // 3. 413 on >64 KiB POST body (Windows sends RST if the server replies 413 & closes before
+    // draining unread body bytes, so read until EOF or ConnectionReset).
+    let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(65 * 1024));
+    let mut s413 = TcpStream::connect(addr).unwrap();
+    let req413 = format!(
+        "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{oversized}",
+        oversized.len()
+    );
+    let _ = s413.write_all(req413.as_bytes());
+    let _ = s413.flush();
+    let mut buf413 = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match s413.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf413.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !buf413.is_empty() => {
+                break;
+            }
+            Err(e) => panic!("unexpected read error on 413 test: {e}"),
+        }
+    }
+    let too_big = String::from_utf8_lossy(&buf413).into_owned();
+    assert_error_envelope(
+        &too_big,
+        "HTTP/1.1 413 Payload Too Large",
+        "payload_too_large",
+    );
+
+    // 4. 403 on missing Origin for cookie-authenticated POST /api/v1/settings.
+    let no_origin = http_request(
+        addr,
+        &format!(
+            "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{{\"values\":{{}}}}"
+        ),
+    );
+    assert_error_envelope(&no_origin, "HTTP/1.1 403 Forbidden", "forbidden");
+
+    // 5. 409 on stale base_revision.
+    let stale_rev = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/settings",
+        r#"{"values":{},"base_revision":"stale"}"#,
+    );
+    assert_error_envelope(&stale_rev, "HTTP/1.1 409 Conflict", "conflict");
+
+    // 6. 422 invalid_settings with error.fields map.
+    let invalid = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/settings",
+        r#"{"values":{"music_dir":"bad"}}"#,
+    );
+    assert_error_envelope(
+        &invalid,
+        "HTTP/1.1 422 Unprocessable Entity",
+        "invalid_settings",
+    );
+    let invalid_json = parse_json_body(&invalid);
+    assert_eq!(
+        invalid_json
+            .get("error")
+            .and_then(|e| e.get("fields"))
+            .and_then(|f| f.get("music_dir"))
+            .and_then(JsonValue::as_str),
+        Some("Bad folder.")
+    );
+
+    // 7. Cookie and Bearer both succeed on POST /api/v1/settings and /api/v1/engine/restart.
+    let ok_save = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/settings",
+        r#"{"values":{"autostart":true},"base_revision":"rev-1"}"#,
+    );
+    assert!(ok_save.starts_with("HTTP/1.1 200 OK"), "{ok_save}");
+    let ok_restart_cookie = cookie_post(
+        addr,
+        &cookie,
+        "/api/v1/engine/restart",
+        r#"{"when":"after_track"}"#,
+    );
+    assert!(
+        ok_restart_cookie.starts_with("HTTP/1.1 200 OK"),
+        "{ok_restart_cookie}"
+    );
+    let ok_restart_bearer = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/engine/restart",
+        TEST_TOKEN,
+        r#"{"when":"now"}"#,
+    );
+    assert!(
+        ok_restart_bearer.starts_with("HTTP/1.1 200 OK"),
+        "{ok_restart_bearer}"
+    );
+
+    // 8. Swapping allowed_root keeps same port & session cookie (200 OK) and rejects old-root token.
+    let old_token = encode_path_token(&root_a);
+    shared.set_allowed_root(root_b.clone());
+    assert_eq!(server.addr().port(), port);
+    let browse_new = http_request(
+        addr,
+        &format!(
+            "GET /api/v1/browse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(browse_new.starts_with("HTTP/1.1 200 OK"), "{browse_new}");
+    let new_files = parse_json_body(&browse_new);
+    assert_eq!(
+        new_files
+            .get("files")
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("new.flac")
+    );
+    let browse_old = http_request(
+        addr,
+        &format!(
+            "GET /api/v1/browse?dir={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n",
+            url_encode(&old_token)
+        ),
+    );
+    assert_error_envelope(&browse_old, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root_a);
+    let _ = fs::remove_dir_all(&root_b);
 }

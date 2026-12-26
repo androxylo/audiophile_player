@@ -404,6 +404,19 @@ impl PlayerSectionConfig {
     }
 }
 
+/// Automatic update-check configuration loaded from `[updates]` in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdatesConfig {
+    /// Periodically check GitHub releases for updates (`true` by default).
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
+}
+
 /// Top-level user configuration file (`config.toml` / `audiophile-player.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayerConfig {
@@ -415,6 +428,7 @@ pub struct PlayerConfig {
     pub ultimate: UltimateConfig,
     pub trackdb: TrackDbConfig,
     pub filters: FiltersConfig,
+    pub updates: UpdatesConfig,
 }
 
 /// Canonical dotted TOML keys supported by `PlayerConfig` (verified against `cli_spec.rs` in tests).
@@ -446,6 +460,7 @@ pub const ALL_KNOWN_CONFIG_KEYS: &[&str] = &[
     "filters.mode",
     "filters.dir",
     "filters.choices_file",
+    "updates.check",
 ];
 
 /// Map a canonical dotted key or convenient shorthand (e.g. `device`, `music_dir`, `filter`)
@@ -472,6 +487,7 @@ pub fn canonicalize_config_key(raw: &str) -> Option<&'static str> {
         "genre_rules" | "genre-rules" => Some("ultimate.genre_rules"),
         "learn_on_play" | "learn-on-play" => Some("ultimate.learn_on_play"),
         "filters" => Some("filters.mode"),
+        "update_check" | "update-check" => Some("updates.check"),
         _ => None,
     }
 }
@@ -529,6 +545,7 @@ impl PlayerConfig {
             TrackDb,
             Filters,
             FiltersRoots,
+            Updates,
         }
 
         let mut active_section = Section::None;
@@ -544,6 +561,7 @@ impl PlayerConfig {
         let mut ultimate = UltimateConfig::default();
         let mut trackdb = TrackDbConfig::default();
         let mut filters = FiltersConfig::default();
+        let mut updates = UpdatesConfig::default();
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -569,9 +587,10 @@ impl PlayerConfig {
                     "trackdb" => Section::TrackDb,
                     "filters" => Section::Filters,
                     "filters.roots" => Section::FiltersRoots,
+                    "updates" => Section::Updates,
                     other => {
                         return Err(format!(
-                            "config line {line_no}: unknown section '[{other}]' (supported: [player], [convolution], [quantizer], [upnp], [capture], [ultimate], [trackdb], [filters], [filters.roots])"
+                            "config line {line_no}: unknown section '[{other}]' (supported: [player], [convolution], [quantizer], [upnp], [capture], [ultimate], [trackdb], [filters], [filters.roots], [updates])"
                         ));
                     }
                 };
@@ -586,7 +605,7 @@ impl PlayerConfig {
 
             if active_section == Section::None {
                 return Err(format!(
-                    "config line {line_no}: key-value entry outside a section (expected [player], [convolution], [quantizer], [upnp], [capture], [ultimate], [trackdb], [filters], or [filters.roots])"
+                    "config line {line_no}: key-value entry outside a section (expected [player], [convolution], [quantizer], [upnp], [capture], [ultimate], [trackdb], [filters], [filters.roots], or [updates])"
                 ));
             }
 
@@ -934,6 +953,16 @@ impl PlayerConfig {
                     };
                     filters.roots.insert(root_name.to_string(), path);
                 }
+                Section::Updates => match key {
+                    "check" => {
+                        updates.check = parse_toml_bool(val, line_no, "check")?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "config line {line_no}: unknown key '{other}' in [updates] (allowed: check)"
+                        ));
+                    }
+                },
             }
         }
 
@@ -952,6 +981,7 @@ impl PlayerConfig {
             ultimate,
             trackdb,
             filters,
+            updates,
         };
         cfg.validate_writable_db_paths()?;
         Ok(cfg)
@@ -1224,6 +1254,7 @@ impl PlayerConfig {
                 .choices_file
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            "updates.check" => Some(self.updates.check.to_string()),
             _ => None,
         }
     }
@@ -1239,7 +1270,8 @@ pub fn format_toml_value_for_key(canonical_key: &str, raw_value: &str) -> Result
         | "capture.enabled"
         | "ultimate.enabled"
         | "ultimate.genre_rules"
-        | "ultimate.learn_on_play" => match val.to_ascii_lowercase().as_str() {
+        | "ultimate.learn_on_play"
+        | "updates.check" => match val.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok("true".to_string()),
             "false" | "0" | "no" | "off" => Ok("false".to_string()),
             _ => Err(format!(
@@ -1341,8 +1373,11 @@ pub fn format_toml_value_for_key(canonical_key: &str, raw_value: &str) -> Result
         }
         // General strings & filesystem paths
         "player.device" => Ok(toml_quote_string(val)),
-        "player.music_dir"
-        | "convolution.dir"
+        "player.music_dir" => {
+            validate_music_dir_syntax_str(val)?;
+            Ok(toml_quote_string(val))
+        }
+        "convolution.dir"
         | "convolution.file"
         | "convolution.file_352800"
         | "convolution.file_384000"
@@ -1369,6 +1404,239 @@ pub fn validate_local_path_syntax_str(raw: &str, label: &str) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+fn is_reserved_dos_segment(seg: &str) -> bool {
+    let stripped = seg.trim_end_matches([' ', '.']);
+    let stem = stripped
+        .split('.')
+        .next()
+        .unwrap_or(stripped)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strictly validate a Windows `player.music_dir` path (absolute drive `X:\...` or UNC
+/// `\\server\share...`), rejecting relative paths, drive-relative paths (`C:foo`), Win32
+/// device/verbatim prefixes (`\\.\`, `\\?\`), forbidden characters, control characters,
+/// traversal (`..`), reserved DOS device names, and paths longer than 1000 chars.
+pub fn validate_windows_music_dir_syntax_str(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Choose the folder that holds your music.".to_string());
+    }
+    if trimmed.chars().count() > 1000 {
+        return Err("That path is too long.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Folder names can't contain control characters.".to_string());
+    }
+    if trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with("//./")
+        || trimmed.starts_with("//?/")
+        || matches!(trimmed, r"\\." | r"\\?" | "//." | "//?")
+    {
+        return Err("Device and verbatim paths aren't supported.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err("Folder names can't contain < > : \" | ? or *.".to_string());
+    }
+
+    let bytes = trimmed.as_bytes();
+    let is_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = trimmed.starts_with(r"\\") || trimmed.starts_with("//");
+
+    let segments_str = if is_drive_abs {
+        let rest = &trimmed[2..];
+        if rest.contains(':') {
+            return Err("Folder names can't contain < > : \" | ? or *.".to_string());
+        }
+        rest
+    } else if is_unc {
+        let rest = &trimmed[2..];
+        if rest.contains(':') {
+            return Err("Folder names can't contain < > : \" | ? or *.".to_string());
+        }
+        let mut parts = rest.split(['\\', '/']);
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty()
+            || matches!(server, "." | "?" | "..")
+            || share.is_empty()
+            || matches!(share, "." | "..")
+        {
+            return Err(
+                "Use a full folder path that starts with a drive letter, like D:\\Music (or a network path like \\\\NAS\\Music)."
+                    .to_string(),
+            );
+        }
+        if is_reserved_dos_segment(server) || is_reserved_dos_segment(share) {
+            return Err("Folder names can't use reserved Windows device names.".to_string());
+        }
+        rest
+    } else {
+        return Err(
+            "Use a full folder path that starts with a drive letter, like D:\\Music (or a network path like \\\\NAS\\Music)."
+                .to_string(),
+        );
+    };
+
+    for seg in segments_str.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let stripped = seg.trim_end_matches([' ', '.']);
+        if stripped.is_empty() || seg == "." || seg == ".." || stripped == "." || stripped == ".." {
+            return Err("Folder paths can't contain '.' or '..' segments.".to_string());
+        }
+        if is_reserved_dos_segment(seg) {
+            return Err("Folder names can't use reserved Windows device names.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Platform-aware validator for `player.music_dir`.
+/// On Windows, enforces [`validate_windows_music_dir_syntax_str`]. On non-Windows hosts, accepts
+/// either a valid Windows drive/UNC path or an absolute POSIX path without control chars or `..`.
+pub fn validate_music_dir_syntax_str(raw: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        validate_windows_music_dir_syntax_str(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Choose the folder that holds your music.".to_string());
+        }
+        if trimmed.chars().count() > 1000 {
+            return Err("That path is too long.".to_string());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("Folder names can't contain control characters.".to_string());
+        }
+        if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+            for seg in trimmed.split('/') {
+                if seg == ".." {
+                    return Err("Folder paths can't contain '.' or '..' segments.".to_string());
+                }
+            }
+            return Ok(());
+        }
+        validate_windows_music_dir_syntax_str(trimmed)
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hex revision digest (16 lowercase hex chars) for optimistic
+/// concurrency on `config.toml` updates without adding cryptographic dependencies.
+pub fn config_revision(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Resolve the target config file path for CLI/API writes:
+/// explicit `--config` > `./audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
+pub fn resolve_writable_config_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let local = PathBuf::from(LOCAL_CONFIG_FILENAME);
+    if local.is_file() {
+        return Ok(local);
+    }
+    PlayerConfig::default_user_config_path().ok_or_else(|| {
+        "could not determine default config.toml path (%APPDATA% not set)".to_string()
+    })
+}
+
+/// Apply a batch of validated `(canonical_key, value_or_unset)` changes in memory, validate the
+/// resulting TOML, and persist it ONCE atomically (`.bak` backup + `.tmp` rename).
+/// Returns the new [`config_revision`] hex string.
+pub fn write_config_keys(path: &Path, updates: &[(&str, Option<&str>)]) -> Result<String, String> {
+    let existing_bytes = if path.is_file() {
+        Some(fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?)
+    } else {
+        None
+    };
+    if updates.is_empty() {
+        return Ok(config_revision(existing_bytes.as_deref().unwrap_or(b"")));
+    }
+    let mut content = match existing_bytes {
+        Some(ref bytes) => String::from_utf8(bytes.clone())
+            .map_err(|e| format!("config file '{}' is not valid UTF-8: {e}", path.display()))?,
+        None => String::new(),
+    };
+    let mut modified = false;
+    for &(raw_key, val_opt) in updates {
+        let canonical = canonicalize_config_key(raw_key)
+            .ok_or_else(|| format!("unknown config key '{raw_key}'"))?;
+        match val_opt {
+            Some(raw_value) => {
+                let toml_val = format_toml_value_for_key(canonical, raw_value)?;
+                let existing_opt = if content.is_empty() {
+                    None
+                } else {
+                    Some(content.as_str())
+                };
+                content = upsert_toml_key_preserving_comments(existing_opt, canonical, &toml_val)?;
+                modified = true;
+            }
+            None => {
+                if !content.is_empty() {
+                    let (next, removed) = unset_toml_key_preserving_comments(&content, canonical)?;
+                    if removed {
+                        content = next;
+                        modified = true;
+                    }
+                }
+            }
+        }
+    }
+    if !modified {
+        return Ok(config_revision(existing_bytes.as_deref().unwrap_or(b"")));
+    }
+    write_config_with_backup(path, &content)?;
+    Ok(config_revision(content.as_bytes()))
 }
 
 /// Purely lexical containment check: returns `true` iff `candidate` equals or lies inside `root`

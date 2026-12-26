@@ -350,6 +350,17 @@ pub fn read_autostart_entry() -> Option<String> {
     None
 }
 
+/// Query whether the per-user Windows autostart entry (`HKCU\...\Run\AudiophilePlayer`) is set.
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    win32::reg_read_autostart().is_some()
+}
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
 /// Enable or disable the per-user Windows autostart entry pointing to the current executable.
 #[cfg(windows)]
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), CliError> {

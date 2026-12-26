@@ -306,6 +306,85 @@
         }
       }
     },
+    "/api/v1/settings": {
+      "get": {
+        "operationId": "settings_get",
+        "summary": "Read editable player settings, choices, lock state, and config revision",
+        "responses": {
+          "200": {
+            "description": "Settings document (ap.settings/2).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SettingsResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "post": {
+        "operationId": "settings_apply",
+        "summary": "Validate (dry_run) or atomically save and apply a partial settings update",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SettingsPatchRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validation or save result (ap.settings_result/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SettingsResultResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
+    "/api/v1/engine/restart": {
+      "post": {
+        "operationId": "engine_restart",
+        "summary": "Restart the audio engine in-process while keeping the HTTP port and session cookie",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/EngineRestartRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Restart scheduled (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EngineRestartResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
     "/api/v1/shutdown": {
       "post": {
         "operationId": "shutdown",
@@ -399,6 +478,30 @@
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
         }
+      },
+      "NotFound": {
+        "description": "Route not available (code: not_found).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Conflict": {
+        "description": "Optimistic concurrency revision mismatch (code: conflict).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "Non-JSON POST body rejected (code: unsupported_media_type).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "UnprocessableEntity": {
+        "description": "One or more settings failed validation (code: invalid_settings).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
       }
     },
     "schemas": {
@@ -412,7 +515,8 @@
             "required": ["code", "message"],
             "properties": {
               "code": { "type": "string" },
-              "message": { "type": "string" }
+              "message": { "type": "string" },
+              "fields": { "type": "object" }
             }
           }
         }
@@ -468,7 +572,74 @@
           "recent_actions": {
             "type": "array",
             "items": { "type": "string" }
-          }
+          },
+          "engine": { "$ref": "#/components/schemas/EngineStatusInfo" }
+        }
+      },
+      "EngineStatusInfo": {
+        "type": "object",
+        "required": ["state", "detail", "wanted_dac", "retry_in_s", "attempts", "since_unix_s"],
+        "properties": {
+          "state": { "type": "string" },
+          "detail": { "type": ["string", "null"] },
+          "wanted_dac": { "type": ["string", "null"] },
+          "retry_in_s": { "type": ["integer", "null"], "minimum": 0 },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "since_unix_s": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "SettingsResponse": {
+        "type": "object",
+        "required": ["schema", "revision", "config_file", "install_kind", "values", "choices", "fields"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.settings/2" },
+          "revision": { "type": "string" },
+          "config_file": { "type": "string" },
+          "install_kind": { "type": "string" },
+          "values": { "type": "object" },
+          "choices": { "type": "object" },
+          "fields": { "type": "object" }
+        }
+      },
+      "SettingsPatchRequest": {
+        "type": "object",
+        "required": ["values"],
+        "properties": {
+          "values": { "type": "object" },
+          "apply": { "type": "string", "enum": ["now", "after_track", "after-track"] },
+          "dry_run": { "type": "boolean" },
+          "base_revision": { "type": "string" }
+        }
+      },
+      "SettingsResultResponse": {
+        "type": "object",
+        "required": ["schema", "ok"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.settings_result/1" },
+          "ok": { "type": "boolean", "const": true },
+          "dry_run": { "type": "boolean" },
+          "saved": { "type": "array", "items": { "type": "string" } },
+          "hot_applied": { "type": "array", "items": { "type": "string" } },
+          "restart": { "type": "string", "enum": ["none", "now", "after_track", "network"] },
+          "revision": { "type": "string" },
+          "checks": { "type": "object" },
+          "warnings": { "type": "object" }
+        }
+      },
+      "EngineRestartRequest": {
+        "type": "object",
+        "properties": {
+          "when": { "type": "string", "enum": ["now", "after_track", "after-track"], "default": "now" }
+        }
+      },
+      "EngineRestartResponse": {
+        "type": "object",
+        "required": ["schema", "ok", "action", "when"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.action/1" },
+          "ok": { "type": "boolean", "const": true },
+          "action": { "type": "string", "const": "restart" },
+          "when": { "type": "string", "enum": ["now", "after_track"] }
         }
       },
       "BrowseDir": {

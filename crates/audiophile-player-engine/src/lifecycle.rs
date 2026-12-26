@@ -1091,6 +1091,64 @@ pub fn restart_running_instance_with_clears(
 ) -> Result<JsonValue, CliError> {
     let (old_rs, old_status) = query_running_status()?;
 
+    // Fast path (`ap-10` Step 1c): when no CLI flags are being added or cleared, request an
+    // in-process engine restart so the HTTP port and browser session cookie survive.
+    if new_flags.is_empty() && clear_flags.is_empty() {
+        let when_str = if after_track { "after_track" } else { "now" };
+        let body = JsonValue::obj(vec![("when", JsonValue::from(when_str))]);
+        if let Ok((code, _)) = api_v1_request(
+            &old_rs.url,
+            &old_rs.token,
+            "POST",
+            "/api/v1/engine/restart",
+            Some(&body),
+        ) && code < 400
+        {
+            let was_playing = old_status
+                .get("is_playing")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let old_options = old_status
+                .get("effective_options")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+            let mut new_options = old_options.clone();
+            if !after_track {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if let Ok((st_code, st_val)) =
+                        api_v1_request(&old_rs.url, &old_rs.token, "GET", "/api/v1/status", None)
+                        && st_code < 400
+                    {
+                        let eng_state = st_val
+                            .get("engine")
+                            .and_then(|e| e.get("state"))
+                            .and_then(JsonValue::as_str);
+                        if let Some(opts) = st_val.get("effective_options") {
+                            new_options = opts.clone();
+                        }
+                        if eng_state != Some("restarting") {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            return Ok(JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.restart/1")),
+                ("ok", JsonValue::from(true)),
+                ("in_process", JsonValue::from(true)),
+                ("old_pid", JsonValue::from(old_rs.pid)),
+                ("new_pid", JsonValue::from(old_rs.pid)),
+                ("url", JsonValue::from(old_rs.url)),
+                ("when", JsonValue::from(when_str)),
+                ("resumed", JsonValue::from(was_playing)),
+                ("old_options", old_options),
+                ("new_options", new_options),
+            ]));
+        }
+    }
+
     // Review #9 Q1: compute AND validate the merged playback argv BEFORE stopping the running
     // player so invalid options (`--version`, `scan`, `--idle`, `--dac-bits 17`, bad config)
     // NEVER leave the player stopped!
