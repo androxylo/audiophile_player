@@ -1437,6 +1437,12 @@ struct SupervisorHub {
     restart_now: AtomicBool,
     restart_after_track: AtomicBool,
     last_upnp_key: Mutex<Option<UpnpConfigKey>>,
+    active_dac: std::sync::RwLock<
+        Option<(
+            String,
+            audiophile_player_core::format::DacOutputCapabilities,
+        )>,
+    >,
 }
 
 impl SupervisorHub {
@@ -1453,7 +1459,20 @@ impl SupervisorHub {
             restart_now: AtomicBool::new(false),
             restart_after_track: AtomicBool::new(false),
             last_upnp_key: Mutex::new(None),
+            active_dac: std::sync::RwLock::new(None),
         })
+    }
+
+    fn set_active_dac(
+        &self,
+        name: String,
+        caps: audiophile_player_core::format::DacOutputCapabilities,
+    ) {
+        *self.active_dac.write().unwrap_or_else(|e| e.into_inner()) = Some((name, caps));
+    }
+
+    fn clear_active_dac(&self) {
+        *self.active_dac.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn is_restart_now(&self) -> bool {
@@ -1564,6 +1583,23 @@ impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
             self.shared.submit_command(ControlCommand::PauseUpnp);
         }
         Ok(())
+    }
+
+    fn active_dac_info(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<audiophile_player_core::format::DacOutputCapabilities>,
+    ) {
+        match self
+            .active_dac
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            Some((name, caps)) => (Some(name), Some(caps)),
+            None => (None, None),
+        }
     }
 }
 
@@ -2095,6 +2131,7 @@ fn run_random_music_player_inner(
                     }
                     Err(err) => {
                         eprintln!("  [restart error] {}", err.message);
+                        supervisor.clear_active_dac();
                         shared.record_action(format!("Settings reload failed: {}", err.message));
                         shared.set_engine_status(EngineStatusInfo::error(err.message));
                         loop {
@@ -2129,6 +2166,7 @@ fn run_random_music_player_inner(
             .shared_dac_caps
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        supervisor.set_active_dac(cur_gen.dac_name.clone(), dac_caps);
         if !dac_caps.is_native_8fs()
             || dac_caps
                 .target_for_352800

@@ -155,7 +155,7 @@ pub fn classify_wasapi_hr(
 /// Real Windows WASAPI `endpoint_id` values are opaque GUIDs (`{0.0.0.00000000}.{GUID}`), so
 /// live exclusion checks both the immutable driver adapter name (`PKEY_DeviceInterface_FriendlyName`)
 /// and `friendly_name`, keeping the `endpoint_id` check as a secondary guard for symbolic/SWD IDs.
-fn is_own_virtual_endpoint(dev: &WasapiRenderDevice) -> bool {
+pub fn is_own_virtual_endpoint(dev: &WasapiRenderDevice) -> bool {
     let matches_marker = |s: &str| {
         let lower = s.to_ascii_lowercase();
         lower.contains("audiophile player")
@@ -1183,6 +1183,59 @@ pub fn enumerate_wasapi_render_devices() -> Result<Vec<WasapiRenderDevice>, Outp
     ))
 }
 
+/// Enumerate eligible active WASAPI render endpoints excluding Audiophile Player's own virtual
+/// capture endpoint (never opens any audio device or activates `IAudioClient`).
+pub fn enumerate_eligible_wasapi_render_devices() -> Result<Vec<WasapiRenderDevice>, OutputError> {
+    Ok(enumerate_wasapi_render_devices()?
+        .into_iter()
+        .filter(|d| !is_own_virtual_endpoint(d))
+        .collect())
+}
+
+/// Return the endpoint ID of the default Windows console audio render device without opening it.
+#[cfg(windows)]
+pub fn default_wasapi_render_endpoint_id() -> Option<String> {
+    win::default_render_endpoint_id()
+}
+
+#[cfg(not(windows))]
+pub fn default_wasapi_render_endpoint_id() -> Option<String> {
+    None
+}
+
+/// Background `IMMNotificationClient` watcher that bumps a generation counter (and invokes an
+/// optional callback) whenever Windows audio endpoints are added, removed, change state, or
+/// switch default. No-op on non-Windows targets.
+pub struct WasapiDeviceChangeWatcher {
+    #[cfg(windows)]
+    inner: win::DeviceChangeWatcherInner,
+}
+
+impl WasapiDeviceChangeWatcher {
+    pub fn start(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            win::DeviceChangeWatcherInner::start(on_change).map(|inner| Self { inner })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on_change;
+            None
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        #[cfg(windows)]
+        {
+            self.inner.generation()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+}
+
 /// Probe whether a specific WASAPI render endpoint accepts `(sample_rate_hz, wire_format)` in
 /// strictly Exclusive Mode (`AUDCLNT_SHAREMODE_EXCLUSIVE`).
 #[cfg(windows)]
@@ -1293,7 +1346,10 @@ pub mod wasapi_com {
 mod win {
     use super::*;
 
-    // Immutable Microsoft COM IIDs (Windows SDK mmdeviceapi.h / propsys.h / audioclient.h).
+    // Immutable Microsoft COM IIDs (Windows SDK mmdeviceapi.h / propsys.h / audioclient.h / unknwn.h).
+    const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+    const IID_IMMNOTIFICATION_CLIENT: GUID =
+        GUID::from_u128(0x7991eec9_7e89_4d85_8390_6c703cec60c0);
     const IID_IMMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
     const IID_IAUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
     const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
@@ -1335,6 +1391,10 @@ mod win {
         ) -> HRESULT,
         get_device:
             unsafe extern "system" fn(*mut c_void, PCWSTR, *mut *mut IMMDeviceRaw) -> HRESULT,
+        register_endpoint_notification_callback:
+            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+        unregister_endpoint_notification_callback:
+            unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
     }
 
     #[repr(C)]
@@ -1713,6 +1773,265 @@ mod win {
 
     pub(super) fn enumerate_render_endpoints() -> Result<Vec<WasapiRenderDevice>, OutputError> {
         enumerate_endpoints_by_flow(eRender)
+    }
+
+    pub(super) fn default_render_endpoint_id() -> Option<String> {
+        let _com = ComGuard::init_mta().ok()?;
+        let enumerator = create_device_enumerator().ok()?;
+        let mut dev_raw: *mut IMMDeviceRaw = core::ptr::null_mut();
+        // eConsole = 0
+        let hr = unsafe {
+            let vtbl = (*enumerator.as_ptr()).vtbl;
+            ((*vtbl).get_default_audio_endpoint)(
+                enumerator.as_ptr().cast::<c_void>(),
+                eRender,
+                0,
+                &mut dev_raw,
+            )
+        };
+        if hr < 0 {
+            return None;
+        }
+        let dev = unsafe { ComPtr::from_raw(dev_raw) }?;
+        read_endpoint_id(&dev).ok()
+    }
+
+    #[inline]
+    fn guids_equal(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    #[repr(C)]
+    struct IMMNotificationClientVtbl {
+        base: IUnknownVtbl,
+        on_device_state_changed: unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT,
+        on_device_added: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        on_device_removed: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        on_default_device_changed:
+            unsafe extern "system" fn(*mut c_void, EDataFlow, ERole, PCWSTR) -> HRESULT,
+        on_property_value_changed:
+            unsafe extern "system" fn(*mut c_void, PCWSTR, PROPERTYKEY) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct NotificationClientCom {
+        vtbl: *const IMMNotificationClientVtbl,
+        ref_count: std::sync::atomic::AtomicU32,
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl NotificationClientCom {
+        fn bump(&self) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            if let Some(ref cb) = self.on_change {
+                cb();
+            }
+        }
+    }
+
+    const E_NOINTERFACE_HR: HRESULT = 0x8000_4002_u32 as i32;
+    const E_POINTER_HR: HRESULT = 0x8000_4003_u32 as i32;
+
+    unsafe extern "system" fn nc_query_interface(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if this.is_null() || riid.is_null() || ppv.is_null() {
+            return E_POINTER_HR;
+        }
+        let iid = unsafe { &*riid };
+        if guids_equal(iid, &IID_IUNKNOWN) || guids_equal(iid, &IID_IMMNOTIFICATION_CLIENT) {
+            unsafe {
+                *ppv = this;
+                nc_add_ref(this);
+            }
+            S_OK
+        } else {
+            unsafe {
+                *ppv = core::ptr::null_mut();
+            }
+            E_NOINTERFACE_HR
+        }
+    }
+
+    unsafe extern "system" fn nc_add_ref(this: *mut c_void) -> u32 {
+        let client = unsafe { &*this.cast::<NotificationClientCom>() };
+        client.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn nc_release(this: *mut c_void) -> u32 {
+        let client = unsafe { &*this.cast::<NotificationClientCom>() };
+        let prev = client.ref_count.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe {
+                drop(Box::from_raw(this.cast::<NotificationClientCom>()));
+            }
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+
+    unsafe extern "system" fn nc_on_device_state_changed(
+        this: *mut c_void,
+        _device_id: PCWSTR,
+        _new_state: u32,
+    ) -> HRESULT {
+        if !this.is_null() {
+            unsafe { (*this.cast::<NotificationClientCom>()).bump() };
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn nc_on_device_added(this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
+        if !this.is_null() {
+            unsafe { (*this.cast::<NotificationClientCom>()).bump() };
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn nc_on_device_removed(
+        this: *mut c_void,
+        _device_id: PCWSTR,
+    ) -> HRESULT {
+        if !this.is_null() {
+            unsafe { (*this.cast::<NotificationClientCom>()).bump() };
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn nc_on_default_device_changed(
+        this: *mut c_void,
+        _flow: EDataFlow,
+        _role: ERole,
+        _default_device_id: PCWSTR,
+    ) -> HRESULT {
+        if !this.is_null() {
+            unsafe { (*this.cast::<NotificationClientCom>()).bump() };
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn nc_on_property_value_changed(
+        this: *mut c_void,
+        _device_id: PCWSTR,
+        _key: PROPERTYKEY,
+    ) -> HRESULT {
+        if !this.is_null() {
+            unsafe { (*this.cast::<NotificationClientCom>()).bump() };
+        }
+        S_OK
+    }
+
+    static NOTIFICATION_CLIENT_VTBL: IMMNotificationClientVtbl = IMMNotificationClientVtbl {
+        base: IUnknownVtbl {
+            query_interface: nc_query_interface,
+            add_ref: nc_add_ref,
+            release: nc_release,
+        },
+        on_device_state_changed: nc_on_device_state_changed,
+        on_device_added: nc_on_device_added,
+        on_device_removed: nc_on_device_removed,
+        on_default_device_changed: nc_on_default_device_changed,
+        on_property_value_changed: nc_on_property_value_changed,
+    };
+
+    pub(super) struct DeviceChangeWatcherInner {
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DeviceChangeWatcherInner {
+        pub(super) fn start(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Self> {
+            let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+
+            let gen_bg = Arc::clone(&generation);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("ap-mmdev-watch".to_string())
+                .spawn(move || {
+                    let Ok(_com) = ComGuard::init_mta() else {
+                        let _ = ready_tx.send(false);
+                        return;
+                    };
+                    let Ok(enumerator) = create_device_enumerator() else {
+                        let _ = ready_tx.send(false);
+                        return;
+                    };
+                    let client_raw = Box::into_raw(Box::new(NotificationClientCom {
+                        vtbl: &NOTIFICATION_CLIENT_VTBL,
+                        ref_count: std::sync::atomic::AtomicU32::new(1),
+                        generation: gen_bg,
+                        on_change,
+                    }));
+                    let hr = unsafe {
+                        let vtbl = (*enumerator.as_ptr()).vtbl;
+                        ((*vtbl).register_endpoint_notification_callback)(
+                            enumerator.as_ptr().cast::<c_void>(),
+                            client_raw.cast::<c_void>(),
+                        )
+                    };
+                    if hr < 0 {
+                        unsafe {
+                            nc_release(client_raw.cast::<c_void>());
+                        }
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                    let _ = ready_tx.send(true);
+
+                    let (lock, cv) = &*stop_bg;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(done);
+
+                    unsafe {
+                        let vtbl = (*enumerator.as_ptr()).vtbl;
+                        let _ = ((*vtbl).unregister_endpoint_notification_callback)(
+                            enumerator.as_ptr().cast::<c_void>(),
+                            client_raw.cast::<c_void>(),
+                        );
+                        nc_release(client_raw.cast::<c_void>());
+                    }
+                })
+                .ok()?;
+
+            if ready_rx.recv().ok() == Some(true) {
+                Some(Self {
+                    generation,
+                    stop,
+                    handle: Some(handle),
+                })
+            } else {
+                let _ = handle.join();
+                None
+            }
+        }
+
+        pub(super) fn generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for DeviceChangeWatcherInner {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.stop;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cv.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     pub fn enumerate_capture_endpoints() -> Result<Vec<WasapiRenderDevice>, OutputError> {
@@ -2238,4 +2557,19 @@ mod win {
         assert!(AUDCLNT_E_DEVICE_INVALIDATED == 0x8889_0004_u32 as i32);
         assert!(E_INVALIDARG == 0x8007_0057_u32 as i32);
     };
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    #[test]
+    fn device_change_watcher_starts_and_drops_cleanly() {
+        let watcher = WasapiDeviceChangeWatcher::start(None);
+        if let Some(w) = watcher {
+            let _gen = w.generation();
+            drop(w);
+        }
+        let _default_id = default_wasapi_render_endpoint_id();
+    }
 }

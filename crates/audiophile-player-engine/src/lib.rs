@@ -141,6 +141,7 @@ pub fn run_cli_main() -> ExitCode {
                     ultimate_override,
                     tray: _,
                 } => {
+                    let startup_argv = tray::effective_startup_argv(&raw_argv, is_tray_launch);
                     if is_tray_launch {
                         tray::run_tray_host(controller, move |ready_tx, _notifier| {
                             engine::run_random_music_player_for_tray(
@@ -159,7 +160,7 @@ pub fn run_cli_main() -> ExitCode {
                                 capture_disabled,
                                 trace_wavert,
                                 ultimate_override,
-                                raw_argv,
+                                startup_argv,
                                 controller,
                                 ready_tx,
                             )
@@ -181,7 +182,7 @@ pub fn run_cli_main() -> ExitCode {
                             capture_disabled,
                             trace_wavert,
                             ultimate_override,
-                            raw_argv,
+                            startup_argv,
                             controller,
                         )
                     }

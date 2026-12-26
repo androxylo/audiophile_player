@@ -1846,6 +1846,8 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
         ("/api/v1/previous", "post"),
         ("/api/v1/seek", "post"),
         ("/api/v1/login-nonce", "post"),
+        ("/api/v1/devices", "get"),
+        ("/api/v1/folders", "get"),
         ("/api/v1/settings", "get"),
         ("/api/v1/settings", "post"),
         ("/api/v1/engine/restart", "post"),
@@ -2282,6 +2284,73 @@ impl audiophile_player_control::state::ControlBackend for StubBackend {
             ("when", JsonValue::from(when.as_str())),
         ]))
     }
+
+    fn devices_get(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.devices/2")),
+            ("output", JsonValue::from("wasapi")),
+            ("saved", JsonValue::Null),
+            ("configured", JsonValue::Null),
+            (
+                "devices",
+                JsonValue::Array(vec![JsonValue::obj(vec![
+                    ("friendly_name", JsonValue::from("Test DAC")),
+                    ("id", JsonValue::from("dev-1")),
+                    ("present", JsonValue::from(true)),
+                    ("in_use", JsonValue::from(true)),
+                    ("default", JsonValue::from(true)),
+                    ("supports_8fs", JsonValue::from(true)),
+                    ("max_rate_44k", JsonValue::from(352_800u32)),
+                    ("max_rate_48k", JsonValue::from(384_000u32)),
+                    ("supports_any_rate", JsonValue::from(true)),
+                    ("note", JsonValue::Null),
+                ])]),
+            ),
+        ]))
+    }
+
+    fn folders_list(
+        &self,
+        path: Option<&str>,
+    ) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        if path == Some(r"C:\Missing") {
+            return Err(audiophile_player_control::state::BackendError::not_found(
+                "This folder doesn't exist.",
+            ));
+        }
+        if path == Some(r"C:\Denied") {
+            return Err(audiophile_player_control::state::BackendError::forbidden(
+                "Windows won't let the player open this folder.",
+            ));
+        }
+        if path == Some(r"C:\Slow") {
+            return Err(audiophile_player_control::state::BackendError::busy(
+                "This drive took too long to respond.",
+            ));
+        }
+        let roots = JsonValue::Array(vec![JsonValue::obj(vec![
+            ("name", JsonValue::from("Local Disk (C:)")),
+            ("path", JsonValue::from(r"C:\")),
+            ("kind", JsonValue::from("drive")),
+        ])]);
+        let (path_val, parent_val, flac_val) = match path {
+            Some(p) => (
+                JsonValue::from(p),
+                JsonValue::from(r"C:\Music"),
+                JsonValue::from(4u32),
+            ),
+            None => (JsonValue::Null, JsonValue::Null, JsonValue::Null),
+        };
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.folders/1")),
+            ("path", path_val),
+            ("parent", parent_val),
+            ("roots", roots),
+            ("entries", JsonValue::Array(Vec::new())),
+            ("flac_here", flac_val),
+            ("truncated", JsonValue::from(false)),
+        ]))
+    }
 }
 
 #[test]
@@ -2593,4 +2662,107 @@ fn settings_api_enforces_json_body_limits_csrf_conflict_validation_and_swaps_roo
     server.shutdown();
     let _ = fs::remove_dir_all(&root_a);
     let _ = fs::remove_dir_all(&root_b);
+}
+
+#[test]
+fn devices_folders_and_login_view_redirect_allowlist() {
+    let root = make_temp_music_dir("dev_folders_view");
+    let shared = SharedControl::new(root.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.attach_backend(StubBackend::new("rev-1"));
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+
+    // 1. GET /api/v1/devices returns ap.devices/2.
+    let dev_resp = bearer_req(addr, "GET", "/api/v1/devices", TEST_TOKEN, "");
+    assert!(dev_resp.starts_with("HTTP/1.1 200 OK"), "{dev_resp}");
+    assert_eq!(
+        parse_json_body(&dev_resp)
+            .get("schema")
+            .and_then(JsonValue::as_str),
+        Some("ap.devices/2")
+    );
+
+    // 2. GET /api/v1/folders roots-only + literal '+' preserved in both %2B and raw '+' forms.
+    let roots_resp = bearer_req(addr, "GET", "/api/v1/folders", TEST_TOKEN, "");
+    assert!(roots_resp.starts_with("HTTP/1.1 200 OK"), "{roots_resp}");
+    assert!(parse_json_body(&roots_resp).get("path").unwrap().is_null());
+
+    for encoded in ["C%3A%5CMusic%5CA%2BB", "C%3A%5CMusic%5CA+B"] {
+        let resp = bearer_req(
+            addr,
+            "GET",
+            &format!("/api/v1/folders?path={encoded}"),
+            TEST_TOKEN,
+            "",
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert_eq!(
+            parse_json_body(&resp)
+                .get("path")
+                .and_then(JsonValue::as_str),
+            Some(r"C:\Music\A+B"),
+            "query {encoded} must preserve literal '+'"
+        );
+    }
+
+    // 3. Error propagation (404, 403, 504, and 400 on bad percent escape).
+    let r404 = bearer_req(
+        addr,
+        "GET",
+        "/api/v1/folders?path=C%3A%5CMissing",
+        TEST_TOKEN,
+        "",
+    );
+    assert_error_envelope(&r404, "HTTP/1.1 404 Not Found", "not_found");
+    let r403 = bearer_req(
+        addr,
+        "GET",
+        "/api/v1/folders?path=C%3A%5CDenied",
+        TEST_TOKEN,
+        "",
+    );
+    assert_error_envelope(&r403, "HTTP/1.1 403 Forbidden", "forbidden");
+    let r504 = bearer_req(
+        addr,
+        "GET",
+        "/api/v1/folders?path=C%3A%5CSlow",
+        TEST_TOKEN,
+        "",
+    );
+    assert_error_envelope(&r504, "HTTP/1.1 504 Gateway Timeout", "busy");
+    let r400 = bearer_req(addr, "GET", "/api/v1/folders?path=%ZZ", TEST_TOKEN, "");
+    assert_error_envelope(&r400, "HTTP/1.1 400 Bad Request", "bad_request");
+
+    // 4. GET /login?nonce=...&view=<allowlisted> redirects to /#view=<v>, invalid drops to /.
+    for (view_q, expected_loc) in [
+        ("&view=now", "/#view=now"),
+        ("&view=library", "/#view=library"),
+        ("&view=sound", "/#view=sound"),
+        ("&view=settings", "/#view=settings"),
+        ("&view=about", "/#view=about"),
+        ("&view=evil", "/"),
+        ("&view=settings%0d%0aX-Bad:1", "/"),
+        ("&view=", "/"),
+        ("", "/"),
+    ] {
+        let nonce = shared.issue_login_nonce().unwrap();
+        let resp = http_request(
+            addr,
+            &format!("GET /login?nonce={nonce}{view_q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 303 See Other"),
+            "view={view_q} expected 303, got: {resp}"
+        );
+        let expected_hdr = format!("\r\nLocation: {expected_loc}\r\n");
+        assert!(
+            resp.contains(&expected_hdr),
+            "view={view_q} expected Location '{expected_loc}', got:\n{resp}"
+        );
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }

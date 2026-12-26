@@ -38,6 +38,8 @@ pub struct TrayMenuState {
     pub toggle_label: &'static str,
     pub toggle_resumes: bool,
     pub autostart_checked: bool,
+    pub settings_label: &'static str,
+    pub settings_enabled: bool,
 }
 
 /// Format the tray icon tooltip, safely bounded to 127 UTF-16 code units.
@@ -87,7 +89,20 @@ pub fn tray_menu_state_from_snapshot(
         toggle_label,
         toggle_resumes,
         autostart_checked,
+        settings_label: "Settings…",
+        settings_enabled: true,
     }
+}
+
+/// Ensure `--tray` is preserved in `run.json`'s `startup_argv` whenever tray mode was enabled
+/// (explicitly or via zero-arg auto-tray) so `restart` with `AP_NO_AUTO_TRAY=1` keeps the tray
+/// host alive (`ap-3` B9).
+pub fn effective_startup_argv(raw_argv: &[String], is_tray_launch: bool) -> Vec<String> {
+    let mut argv = raw_argv.to_vec();
+    if is_tray_launch && !argv.iter().any(|a| a == "--tray") {
+        argv.push("--tray".to_string());
+    }
+    argv
 }
 
 /// Pure rule deciding whether launching with no CLI arguments should auto-enter tray mode.
@@ -1131,10 +1146,18 @@ mod win32 {
         }
     }
 
-    fn open_ui_in_process(shared: &SharedControl, base_url: &str, log_path: Option<&Path>) {
+    fn open_ui_in_process(
+        shared: &SharedControl,
+        base_url: &str,
+        view: Option<&str>,
+        log_path: Option<&Path>,
+    ) {
         match shared.issue_login_nonce() {
             Ok(nonce) => {
-                let ui_url = format!("{}/login?nonce={nonce}", base_url.trim_end_matches('/'));
+                let mut ui_url = format!("{}/login?nonce={nonce}", base_url.trim_end_matches('/'));
+                if let Some(v) = view {
+                    ui_url.push_str(&format!("&view={v}"));
+                }
                 if let Err(err) = crate::lifecycle::open_url_in_browser(&ui_url)
                     && let Some(lp) = log_path
                 {
@@ -1275,7 +1298,7 @@ mod win32 {
                 return;
             }
             self.last_open_at.set(Some(now));
-            open_ui_in_process(&self.shared, &self.url, self.log_path.as_deref());
+            open_ui_in_process(&self.shared, &self.url, None, self.log_path.as_deref());
         }
 
         fn remove_icon(&self, hwnd: *mut c_void) {
@@ -1302,7 +1325,7 @@ mod win32 {
             let l_toggle = wide_z(state.toggle_label);
             let l_next = wide_z("Next track");
             let l_auto = wide_z("Start with Windows");
-            let l_settings = wide_z("Settings… (coming soon)");
+            let l_settings = wide_z(state.settings_label);
             let l_logs = wide_z("Show log folder");
             let l_quit = wide_z("Quit");
             unsafe {
@@ -1318,12 +1341,12 @@ mod win32 {
                         MF_UNCHECKED
                     };
                 let _ = AppendMenuW(menu, auto_flag, IDM_AUTOSTART, l_auto.as_ptr());
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | MF_GRAYED | MF_DISABLED,
-                    IDM_SETTINGS,
-                    l_settings.as_ptr(),
-                );
+                let settings_flag = if state.settings_enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED | MF_DISABLED
+                };
+                let _ = AppendMenuW(menu, settings_flag, IDM_SETTINGS, l_settings.as_ptr());
                 let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, l_logs.as_ptr());
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                 let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, l_quit.as_ptr());
@@ -1357,7 +1380,16 @@ mod win32 {
             match cmd {
                 IDM_OPEN => {
                     self.last_open_at.set(Some(Instant::now()));
-                    open_ui_in_process(&self.shared, &self.url, self.log_path.as_deref());
+                    open_ui_in_process(&self.shared, &self.url, None, self.log_path.as_deref());
+                }
+                IDM_SETTINGS => {
+                    self.last_open_at.set(Some(Instant::now()));
+                    open_ui_in_process(
+                        &self.shared,
+                        &self.url,
+                        Some("settings"),
+                        self.log_path.as_deref(),
+                    );
                 }
                 IDM_TOGGLE_PLAY => {
                     let latest = self.shared.snapshot();
@@ -1604,7 +1636,7 @@ mod win32 {
             }
             // Open the authenticated Web UI on initial tray launch.
             ctx.last_open_at.set(Some(Instant::now()));
-            open_ui_in_process(&ctx.shared, &ctx.url, ctx.log_path.as_deref());
+            open_ui_in_process(&ctx.shared, &ctx.url, None, ctx.log_path.as_deref());
         }
         if let Some(cb) = on_hwnd_ready {
             cb(hwnd);
@@ -1790,13 +1822,38 @@ mod tests {
         assert_eq!(playing.toggle_label, "Pause");
         assert!(!playing.toggle_resumes);
         assert!(playing.autostart_checked);
+        assert!(playing.settings_enabled);
+        assert_eq!(playing.settings_label, "Settings…");
         assert_eq!(playing.tooltip, "Audiophile Player: Track 1");
 
         let paused = tray_menu_state_from_snapshot(&sample_snapshot(false, None), false);
         assert_eq!(paused.toggle_label, "Resume");
         assert!(paused.toggle_resumes);
         assert!(!paused.autostart_checked);
+        assert!(paused.settings_enabled);
+        assert_eq!(paused.settings_label, "Settings…");
         assert_eq!(paused.tooltip, "Audiophile Player: idle");
+    }
+
+    #[test]
+    fn effective_startup_argv_preserves_tray_flag() {
+        assert_eq!(
+            effective_startup_argv(&[], true),
+            vec!["--tray".to_string()]
+        );
+        assert_eq!(
+            effective_startup_argv(&["--tray".to_string()], true),
+            vec!["--tray".to_string()]
+        );
+        assert_eq!(
+            effective_startup_argv(&["--port".to_string(), "8086".to_string()], true),
+            vec![
+                "--port".to_string(),
+                "8086".to_string(),
+                "--tray".to_string()
+            ]
+        );
+        assert!(effective_startup_argv(&[], false).is_empty());
     }
 
     #[test]

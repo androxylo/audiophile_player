@@ -285,6 +285,15 @@ impl BackendError {
             fields: Vec::new(),
         }
     }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: "403 Forbidden",
+            code: "forbidden".to_string(),
+            message: message.into(),
+            fields: Vec::new(),
+        }
+    }
 }
 
 /// Narrow backend trait keeping `audiophile-player-control` decoupled from `audiophile-player-engine`.
@@ -292,6 +301,8 @@ pub trait ControlBackend: Send + Sync {
     fn settings_get(&self) -> Result<JsonValue, BackendError>;
     fn settings_apply(&self, body: &JsonValue) -> Result<JsonValue, BackendError>;
     fn restart_engine(&self, when: RestartWhen) -> Result<JsonValue, BackendError>;
+    fn devices_get(&self) -> Result<JsonValue, BackendError>;
+    fn folders_list(&self, path: Option<&str>) -> Result<JsonValue, BackendError>;
 }
 
 struct InnerState {

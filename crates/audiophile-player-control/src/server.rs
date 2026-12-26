@@ -629,6 +629,69 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+fn login_redirect_location(query: &str) -> &'static str {
+    match parse_form_param(query, "view").as_deref() {
+        Some("now") => "/#view=now",
+        Some("library") => "/#view=library",
+        Some("sound") => "/#view=sound",
+        Some("settings") => "/#view=settings",
+        Some("about") => "/#view=about",
+        _ => "/",
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse a URL query parameter decoding `%XX` sequences as UTF-8 while preserving literal `+`
+/// (so filesystem paths like `C:\Music\Rock+Roll` survive both `%2B` and unencoded `+`).
+fn parse_query_param_percent(query: &str, key: &str) -> Result<Option<String>, &'static str> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k != key {
+            continue;
+        }
+        let bytes = raw_v.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err("truncated percent-escape in query parameter");
+                }
+                let hi =
+                    hex_nibble(bytes[i + 1]).ok_or("invalid percent-escape in query parameter")?;
+                let lo =
+                    hex_nibble(bytes[i + 2]).ok_or("invalid percent-escape in query parameter")?;
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 {
+                    return Err("NUL byte not allowed in query parameter");
+                }
+                out.push(decoded);
+                i += 3;
+            } else {
+                if bytes[i] == 0 {
+                    return Err("NUL byte not allowed in query parameter");
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let s = String::from_utf8(out).map_err(|_| "query parameter is not valid UTF-8")?;
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ApiAuth {
     Bearer,
@@ -815,12 +878,13 @@ fn handle_connection(
                     let cookie_name = session_cookie_name(bound_port);
                     let cookie =
                         format!("{cookie_name}={session}; HttpOnly; SameSite=Strict; Path=/");
+                    let location = login_redirect_location(query);
                     write_response_ext(
                         stream,
                         "303 See Other",
                         "text/plain; charset=utf-8",
                         b"OK",
-                        Some("/"),
+                        Some(location),
                         "no-store",
                         UI_CSP,
                         Some(&cookie),
@@ -1619,6 +1683,54 @@ fn handle_api_v1(
                     deadline,
                     stop,
                 ),
+            }
+        }
+        ("GET", "/api/v1/devices") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route GET /api/v1/devices",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.devices_get() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("GET", "/api/v1/folders") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route GET /api/v1/folders",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let raw_path = match parse_query_param_percent(query, "path") {
+                Ok(p) => p.filter(|s| !s.trim().is_empty()),
+                Err(msg) => {
+                    json_err(
+                        stream,
+                        "400 Bad Request",
+                        "bad_request",
+                        msg,
+                        deadline,
+                        stop,
+                    );
+                    return;
+                }
+            };
+            match backend.folders_list(raw_path.as_deref()) {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
             }
         }
         ("GET", "/api/v1/settings") => {

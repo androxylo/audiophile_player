@@ -306,6 +306,55 @@
         }
       }
     },
+    "/api/v1/devices": {
+      "get": {
+        "operationId": "listDevices",
+        "summary": "List active audio render devices without opening them",
+        "responses": {
+          "200": {
+            "description": "Device list (ap.devices/2).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DevicesResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/folders": {
+      "get": {
+        "operationId": "listFolders",
+        "summary": "List drives, common folders, and subdirectories for choosing a music root",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "description": "Absolute folder path to inspect. Omit to return roots only.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Folder picker listing (ap.folders/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FoldersResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
     "/api/v1/settings": {
       "get": {
         "operationId": "settings_get",
@@ -640,6 +689,72 @@
           "ok": { "type": "boolean", "const": true },
           "action": { "type": "string", "const": "restart" },
           "when": { "type": "string", "enum": ["now", "after_track"] }
+        }
+      },
+      "DeviceEntry": {
+        "type": "object",
+        "required": ["friendly_name", "present", "in_use", "default"],
+        "properties": {
+          "friendly_name": { "type": "string" },
+          "id": { "type": ["string", "null"] },
+          "present": { "type": "boolean" },
+          "in_use": { "type": "boolean" },
+          "default": { "type": "boolean" },
+          "supports_8fs": { "type": ["boolean", "null"] },
+          "max_rate_44k": { "type": ["integer", "null"], "minimum": 0 },
+          "max_rate_48k": { "type": ["integer", "null"], "minimum": 0 },
+          "supports_any_rate": { "type": ["boolean", "null"] },
+          "note": { "type": ["string", "null"] }
+        }
+      },
+      "DevicesResponse": {
+        "type": "object",
+        "required": ["schema", "output", "saved", "devices"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.devices/2" },
+          "output": { "type": "string" },
+          "saved": { "type": ["string", "null"] },
+          "configured": { "type": ["string", "null"] },
+          "devices": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeviceEntry" }
+          }
+        }
+      },
+      "FolderRoot": {
+        "type": "object",
+        "required": ["name", "path", "kind"],
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "kind": { "type": "string", "enum": ["folder", "drive"] }
+        }
+      },
+      "FolderEntry": {
+        "type": "object",
+        "required": ["name", "path"],
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      },
+      "FoldersResponse": {
+        "type": "object",
+        "required": ["schema", "path", "parent", "roots", "entries", "flac_here", "truncated"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.folders/1" },
+          "path": { "type": ["string", "null"] },
+          "parent": { "type": ["string", "null"] },
+          "roots": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/FolderRoot" }
+          },
+          "entries": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/FolderEntry" }
+          },
+          "flac_here": { "type": ["integer", "null"], "minimum": 0 },
+          "truncated": { "type": "boolean" }
         }
       },
       "BrowseDir": {

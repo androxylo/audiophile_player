@@ -17,18 +17,29 @@ use audiophile_player_core::config::{
     is_valid_shaper_name, resolve_writable_config_path, validate_music_dir_syntax_str,
     write_config_keys,
 };
-use audiophile_player_core::format::is_valid_max_rate;
+use audiophile_player_core::format::{DacOutputCapabilities, is_valid_max_rate};
 use audiophile_player_core::json::JsonValue;
 use audiophile_player_core::user_filters::{KNOWN_FILTER_NAMES, is_known_filter_name};
-use audiophile_player_output_win::wasapi_exclusive::enumerate_wasapi_render_devices;
+use audiophile_player_output_win::wasapi_exclusive::{
+    WasapiDeviceChangeWatcher, default_wasapi_render_endpoint_id,
+    enumerate_eligible_wasapi_render_devices, enumerate_wasapi_render_devices,
+};
 use audiophile_player_output_win::wdm_ks::enumerate_wdm_ks_render_devices;
-use audiophile_player_source::library::{default_user_music_dir, is_symlink_or_mount_point};
+use audiophile_player_source::library::{
+    check_reparse_target_is_allowed, default_user_downloads_dir, default_user_music_dir,
+    extract_unc_share, is_excluded_folder_name, is_flac_path, is_symlink_or_mount_point,
+    natural_str_cmp,
+};
 
 /// Maximum FLAC files counted during a dry-run/apply `music_dir` validation walk.
 pub const FLAC_COUNT_CAP: usize = 10_000;
+/// Maximum subdirectories returned by a single `/api/v1/folders` request.
+pub const MAX_FOLDER_ENTRIES: usize = 2_000;
 const MUSIC_DIR_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const FOLDERS_TIMEOUT: Duration = Duration::from_secs(3);
 const MUSIC_DIR_WALK_BUDGET: Duration = Duration::from_millis(2500);
 const MAX_WALK_DEPTH: usize = 16;
+const DEVICE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Canonical UI field -> `(toml_config_key, is_nullable)` mapping for TOML-backed Settings fields.
 const SETTINGS_FIELDS: &[&str] = &[
@@ -165,15 +176,101 @@ pub trait EngineSupervisorHooks: Send + Sync {
     fn request_engine_restart(&self, when: RestartWhen) -> RestartWhen;
     /// Restart only the UPnP MediaRenderer using `cfg` without interrupting local playback.
     fn restart_network_services(&self, cfg: &PlayerConfig) -> Result<(), String>;
+    /// Currently active DAC friendly name and cached output capabilities (non-opening).
+    fn active_dac_info(&self) -> (Option<String>, Option<DacOutputCapabilities>) {
+        (None, None)
+    }
 }
 
-/// Backend implementing `/api/v1/settings` and `/api/v1/engine/restart`.
+#[derive(Debug, Clone)]
+struct EnumeratedDevice {
+    friendly_name: String,
+    id: Option<String>,
+    is_default: bool,
+}
+
+#[derive(Default)]
+struct DeviceListCache {
+    watcher: Option<WasapiDeviceChangeWatcher>,
+    watcher_initialized: bool,
+    last_gen: u64,
+    last_transport: Option<OutputTransport>,
+    last_refresh: Option<Instant>,
+    cached: Vec<EnumeratedDevice>,
+}
+
+impl DeviceListCache {
+    fn get_or_refresh(&mut self, transport: OutputTransport) -> Vec<EnumeratedDevice> {
+        if !self.watcher_initialized
+            && matches!(
+                transport,
+                OutputTransport::WasapiExclusive | OutputTransport::WasapiPush
+            )
+        {
+            self.watcher_initialized = true;
+            self.watcher = WasapiDeviceChangeWatcher::start(None);
+        }
+        let cur_gen = self
+            .watcher
+            .as_ref()
+            .map_or(0, WasapiDeviceChangeWatcher::generation);
+        let stale = self.cached.is_empty()
+            || self.last_transport != Some(transport)
+            || cur_gen != self.last_gen
+            || self
+                .last_refresh
+                .is_none_or(|t| t.elapsed() >= DEVICE_CACHE_TTL);
+        if stale {
+            let list = match transport {
+                OutputTransport::WdmKs => enumerate_wdm_ks_render_devices()
+                    .map(|devs| {
+                        devs.into_iter()
+                            .map(|d| EnumeratedDevice {
+                                friendly_name: d.friendly_name,
+                                id: Some(d.device_path),
+                                is_default: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                OutputTransport::WasapiExclusive | OutputTransport::WasapiPush => {
+                    let default_id = default_wasapi_render_endpoint_id();
+                    enumerate_eligible_wasapi_render_devices()
+                        .map(|devs| {
+                            devs.into_iter()
+                                .map(|d| {
+                                    let is_default = default_id
+                                        .as_deref()
+                                        .is_some_and(|def| def == d.endpoint_id);
+                                    EnumeratedDevice {
+                                        friendly_name: d.friendly_name,
+                                        id: Some(d.endpoint_id),
+                                        is_default,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+            };
+            self.cached = list;
+            self.last_gen = cur_gen;
+            self.last_transport = Some(transport);
+            self.last_refresh = Some(Instant::now());
+        }
+        self.cached.clone()
+    }
+}
+
+/// Backend implementing `/api/v1/settings`, `/api/v1/devices`, `/api/v1/folders`, and
+/// `/api/v1/engine/restart`.
 pub struct EngineControlBackend {
     config_path: Option<PathBuf>,
     locked: CliLockedFields,
     cli_effective: CliEffectiveSnapshot,
     supervisor: Arc<dyn EngineSupervisorHooks>,
     write_lock: Mutex<()>,
+    device_cache: Mutex<DeviceListCache>,
     #[cfg(test)]
     test_autostart: Mutex<bool>,
     #[cfg(test)]
@@ -195,6 +292,7 @@ impl EngineControlBackend {
             cli_effective,
             supervisor,
             write_lock: Mutex::new(()),
+            device_cache: Mutex::new(DeviceListCache::default()),
             #[cfg(test)]
             test_autostart: Mutex::new(false),
             #[cfg(test)]
@@ -218,6 +316,7 @@ impl EngineControlBackend {
             cli_effective,
             supervisor,
             write_lock: Mutex::new(()),
+            device_cache: Mutex::new(DeviceListCache::default()),
             test_autostart: Mutex::new(false),
             test_use_fake_autostart: true,
             test_devices: Some(devices),
@@ -262,6 +361,25 @@ impl EngineControlBackend {
                     .unwrap_or_default()
             }
         }
+    }
+
+    fn list_devices_cached(&self, transport: OutputTransport) -> Vec<EnumeratedDevice> {
+        #[cfg(test)]
+        if let Some(ref devs) = self.test_devices {
+            return devs
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| EnumeratedDevice {
+                    friendly_name: name.clone(),
+                    id: Some(format!("test-endpoint-{idx}")),
+                    is_default: idx == 0,
+                })
+                .collect();
+        }
+        self.device_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_refresh(transport)
     }
 
     fn resolved_config_path(&self) -> Result<PathBuf, BackendError> {
@@ -610,6 +728,279 @@ fn device_matches_any(requested: &str, available: &[String]) -> bool {
         let lower = name.to_ascii_lowercase();
         lower == needle || lower.contains(&needle)
     })
+}
+
+struct FolderPickerListing {
+    entries: Vec<(String, String)>,
+    flac_here: usize,
+    truncated: bool,
+}
+
+fn enumerate_folder_roots() -> Vec<(String, String, &'static str)> {
+    let mut roots: Vec<(String, String, &'static str)> = Vec::new();
+    if let Some(music) = default_user_music_dir()
+        && music.is_dir()
+    {
+        roots.push((
+            "Music".to_string(),
+            music.to_string_lossy().into_owned(),
+            "folder",
+        ));
+    }
+    if let Some(downloads) = default_user_downloads_dir()
+        && downloads.is_dir()
+    {
+        roots.push((
+            "Downloads".to_string(),
+            downloads.to_string_lossy().into_owned(),
+            "folder",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_FIXED: u32 = 3;
+        const DRIVE_REMOTE: u32 = 4;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+            fn GetVolumeInformationW(
+                lp_root_path_name: *const u16,
+                lp_volume_name_buffer: *mut u16,
+                n_volume_name_size: u32,
+                lp_volume_serial_number: *mut u32,
+                lp_maximum_component_length: *mut u32,
+                lp_file_system_flags: *mut u32,
+                lp_file_system_name_buffer: *mut u16,
+                n_file_system_name_size: u32,
+            ) -> i32;
+            fn SetThreadErrorMode(dw_new_mode: u32, lp_old_mode: *mut u32) -> i32;
+        }
+
+        struct ErrorModeGuard {
+            old_mode: u32,
+            active: bool,
+        }
+        impl ErrorModeGuard {
+            fn suppress_critical_errors() -> Self {
+                let mut old_mode = 0u32;
+                let ok = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode) != 0 };
+                Self {
+                    old_mode,
+                    active: ok,
+                }
+            }
+        }
+        impl Drop for ErrorModeGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut _ignored = 0u32;
+                    unsafe {
+                        let _ = SetThreadErrorMode(self.old_mode, &mut _ignored);
+                    }
+                }
+            }
+        }
+
+        let probe_volume_label = |root_wide: &[u16; 4]| -> Option<String> {
+            let mut label_buf = [0u16; 128];
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    root_wide.as_ptr(),
+                    label_buf.as_mut_ptr(),
+                    label_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            let len = label_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(label_buf.len());
+            Some(String::from_utf16_lossy(&label_buf[..len]))
+        };
+
+        let _err_guard = ErrorModeGuard::suppress_critical_errors();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0u8..26 {
+            if (mask & (1u32 << i)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i) as char;
+            let root_wide: [u16; 4] = [u16::from(b'A' + i), u16::from(b':'), u16::from(b'\\'), 0];
+            let root_path = format!("{letter}:\\");
+            let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+            match drive_type {
+                DRIVE_FIXED => {
+                    let name = match probe_volume_label(&root_wide) {
+                        Some(label) if !label.trim().is_empty() => {
+                            format!("{} ({letter}:)", label.trim())
+                        }
+                        _ => format!("Local Disk ({letter}:)"),
+                    };
+                    roots.push((name, root_path, "drive"));
+                }
+                DRIVE_REMOVABLE => {
+                    let Some(label) = probe_volume_label(&root_wide) else {
+                        continue;
+                    };
+                    let name = if !label.trim().is_empty() {
+                        format!("{} ({letter}:)", label.trim())
+                    } else {
+                        format!("Removable Disk ({letter}:)")
+                    };
+                    roots.push((name, root_path, "drive"));
+                }
+                DRIVE_REMOTE => {
+                    // Do not call GetVolumeInformationW on network drives so offline NAS shares
+                    // never stall root enumeration.
+                    roots.push((format!("Network Drive ({letter}:)"), root_path, "drive"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        roots.push(("Root (/)".to_string(), "/".to_string(), "drive"));
+    }
+
+    roots
+}
+
+fn folder_parent_string(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if parent == path || parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.to_string_lossy().into_owned())
+}
+
+fn list_folder_picker_dir_with_cap(
+    target: &Path,
+    max_entries: usize,
+) -> Result<FolderPickerListing, BackendError> {
+    let meta = fs::metadata(target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => BackendError::not_found("This folder doesn't exist."),
+        std::io::ErrorKind::PermissionDenied => {
+            BackendError::forbidden("Windows won't let the player open this folder.")
+        }
+        _ => BackendError::bad_request(format!("Couldn't open folder: {e}")),
+    })?;
+    if !meta.is_dir() {
+        return Err(BackendError::not_found("This path is not a folder."));
+    }
+    let rd = fs::read_dir(target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => BackendError::not_found("This folder doesn't exist."),
+        std::io::ErrorKind::PermissionDenied => {
+            BackendError::forbidden("Windows won't let the player open this folder.")
+        }
+        _ => BackendError::internal(format!("Couldn't read folder: {e}")),
+    })?;
+
+    let allowed_unc = extract_unc_share(target);
+    let allowed_unc_ref = allowed_unc
+        .as_ref()
+        .map(|(srv, shr)| (srv.as_str(), shr.as_str()));
+
+    let mut subdirs: Vec<(String, String)> = Vec::new();
+    let mut flac_here = 0usize;
+
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_excluded_folder_name(&name) {
+            continue;
+        }
+        let Ok(entry_meta) = entry.metadata() else {
+            continue;
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+            if (entry_meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
+            {
+                continue;
+            }
+        }
+        #[cfg(not(windows))]
+        if name.starts_with('.') {
+            continue;
+        }
+
+        let entry_path = entry.path();
+        if is_symlink_or_mount_point(&entry_meta) {
+            if check_reparse_target_is_allowed(&entry_path, allowed_unc_ref).is_err() {
+                continue;
+            }
+            if let Ok(target_meta) = fs::metadata(&entry_path)
+                && target_meta.is_dir()
+            {
+                subdirs.push((name, entry_path.to_string_lossy().into_owned()));
+            }
+            continue;
+        }
+
+        if entry_meta.is_dir() {
+            subdirs.push((name, entry_path.to_string_lossy().into_owned()));
+        } else if entry_meta.is_file() && is_flac_path(&entry_path) {
+            flac_here += 1;
+        }
+    }
+
+    subdirs.sort_by(|a, b| natural_str_cmp(&a.0, &b.0));
+    let truncated = subdirs.len() > max_entries;
+    if truncated {
+        subdirs.truncate(max_entries);
+    }
+
+    Ok(FolderPickerListing {
+        entries: subdirs,
+        flac_here,
+        truncated,
+    })
+}
+
+fn run_folder_picker_op<F>(
+    fs_key: &str,
+    timeout: Duration,
+    op: F,
+) -> Result<FolderPickerListing, BackendError>
+where
+    F: FnOnce() -> Result<FolderPickerListing, BackendError> + Send + 'static,
+{
+    match run_fs_op_bounded_for_key(fs_key, timeout, op) {
+        Ok(res) => res,
+        Err(()) => Err(BackendError::busy("This drive took too long to respond.")),
+    }
+}
+
+fn roots_to_json(roots: Vec<(String, String, &'static str)>) -> JsonValue {
+    JsonValue::Array(
+        roots
+            .into_iter()
+            .map(|(name, path, kind)| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::from(name)),
+                    ("path", JsonValue::from(path)),
+                    ("kind", JsonValue::from(kind)),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn parse_apply_when(body: &JsonValue) -> Result<RestartWhen, BackendError> {
@@ -1047,6 +1438,147 @@ impl ControlBackend for EngineControlBackend {
             ("when", JsonValue::from(effective.as_str())),
         ]))
     }
+
+    fn devices_get(&self) -> Result<JsonValue, BackendError> {
+        let (_, cfg, _) = self.load_config_and_revision()?;
+        let effective_output = if self.locked.output {
+            self.cli_effective
+                .output
+                .as_deref()
+                .and_then(|s| OutputTransport::parse(s).ok())
+                .unwrap_or_default()
+        } else {
+            cfg.player
+                .output
+                .as_deref()
+                .and_then(|s| OutputTransport::parse(s).ok())
+                .unwrap_or_default()
+        };
+        let saved = if self.locked.device {
+            self.cli_effective.device.clone()
+        } else {
+            cfg.player.device.clone()
+        };
+
+        let present_devices = self.list_devices_cached(effective_output);
+        let present_names: Vec<String> = present_devices
+            .iter()
+            .map(|d| d.friendly_name.clone())
+            .collect();
+        let (active_name, active_caps) = self.supervisor.active_dac_info();
+
+        let mut devices_json: Vec<JsonValue> = Vec::with_capacity(present_devices.len() + 1);
+        for d in present_devices {
+            let in_use = active_name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(&d.friendly_name));
+            let (supports_8fs, max_rate_44k, max_rate_48k, supports_any_rate) =
+                if in_use && let Some(caps) = active_caps {
+                    (
+                        JsonValue::from(caps.is_native_8fs()),
+                        caps.target_for_352800
+                            .map_or(JsonValue::Null, |t| JsonValue::from(t.sample_rate_hz)),
+                        caps.target_for_384000
+                            .map_or(JsonValue::Null, |t| JsonValue::from(t.sample_rate_hz)),
+                        JsonValue::from(caps.has_any_supported_rate()),
+                    )
+                } else {
+                    (
+                        JsonValue::Null,
+                        JsonValue::Null,
+                        JsonValue::Null,
+                        JsonValue::Null,
+                    )
+                };
+            devices_json.push(JsonValue::obj(vec![
+                ("friendly_name", JsonValue::from(d.friendly_name)),
+                ("id", JsonValue::opt_str(d.id.as_deref())),
+                ("present", JsonValue::from(true)),
+                ("in_use", JsonValue::from(in_use)),
+                ("default", JsonValue::from(d.is_default)),
+                ("supports_8fs", supports_8fs),
+                ("max_rate_44k", max_rate_44k),
+                ("max_rate_48k", max_rate_48k),
+                ("supports_any_rate", supports_any_rate),
+                ("note", JsonValue::Null),
+            ]));
+        }
+
+        if let Some(ref saved_name) = saved
+            && !device_matches_any(saved_name, &present_names)
+        {
+            devices_json.push(JsonValue::obj(vec![
+                ("friendly_name", JsonValue::from(saved_name.as_str())),
+                ("id", JsonValue::Null),
+                ("present", JsonValue::from(false)),
+                ("in_use", JsonValue::from(false)),
+                ("default", JsonValue::from(false)),
+                ("supports_8fs", JsonValue::Null),
+                ("max_rate_44k", JsonValue::Null),
+                ("max_rate_48k", JsonValue::Null),
+                ("supports_any_rate", JsonValue::Null),
+                ("note", JsonValue::Null),
+            ]));
+        }
+
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.devices/2")),
+            ("output", JsonValue::from(effective_output.as_str())),
+            ("saved", JsonValue::opt_str(saved.as_deref())),
+            ("configured", JsonValue::opt_str(saved.as_deref())),
+            ("devices", JsonValue::Array(devices_json)),
+        ]))
+    }
+
+    fn folders_list(&self, raw_path: Option<&str>) -> Result<JsonValue, BackendError> {
+        let roots = enumerate_folder_roots();
+        let Some(trimmed) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.folders/1")),
+                ("path", JsonValue::Null),
+                ("parent", JsonValue::Null),
+                ("roots", roots_to_json(roots)),
+                ("entries", JsonValue::Array(Vec::new())),
+                ("flac_here", JsonValue::Null),
+                ("truncated", JsonValue::from(false)),
+            ]));
+        };
+
+        if let Err(msg) = validate_music_dir_syntax_str(trimmed) {
+            return Err(BackendError::bad_request(msg));
+        }
+
+        let target = PathBuf::from(trimmed);
+        let display_path = target.to_string_lossy().into_owned();
+        let parent = folder_parent_string(&target);
+        let fs_key = fs_volume_key(&target);
+        let listing = run_folder_picker_op(&fs_key, FOLDERS_TIMEOUT, move || {
+            list_folder_picker_dir_with_cap(&target, MAX_FOLDER_ENTRIES)
+        })?;
+
+        let entries_json = JsonValue::Array(
+            listing
+                .entries
+                .into_iter()
+                .map(|(name, path)| {
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::from(name)),
+                        ("path", JsonValue::from(path)),
+                    ])
+                })
+                .collect(),
+        );
+
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.folders/1")),
+            ("path", JsonValue::from(display_path)),
+            ("parent", JsonValue::opt_str(parent.as_deref())),
+            ("roots", roots_to_json(roots)),
+            ("entries", entries_json),
+            ("flac_here", JsonValue::from(listing.flac_here)),
+            ("truncated", JsonValue::from(listing.truncated)),
+        ]))
+    }
 }
 
 #[cfg(test)]
@@ -1058,6 +1590,7 @@ mod tests {
         restarts: Mutex<Vec<RestartWhen>>,
         network_restarts: Mutex<usize>,
         force_now: bool,
+        active_dac: Mutex<(Option<String>, Option<DacOutputCapabilities>)>,
     }
 
     impl MockSupervisor {
@@ -1066,6 +1599,7 @@ mod tests {
                 restarts: Mutex::new(Vec::new()),
                 network_restarts: Mutex::new(0),
                 force_now,
+                active_dac: Mutex::new((None, None)),
             })
         }
     }
@@ -1084,6 +1618,10 @@ mod tests {
         fn restart_network_services(&self, _cfg: &PlayerConfig) -> Result<(), String> {
             *self.network_restarts.lock().unwrap() += 1;
             Ok(())
+        }
+
+        fn active_dac_info(&self) -> (Option<String>, Option<DacOutputCapabilities>) {
+            self.active_dac.lock().unwrap().clone()
         }
     }
 
@@ -1347,6 +1885,233 @@ mod tests {
         assert!(on_disk.contains("# keep comment"));
         assert!(on_disk.contains("friendly_name = 'Living room'"));
         assert!(on_disk.contains("check = false"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn devices_get_marks_active_dac_and_appends_absent_saved_device() {
+        let root = temp_dir("devices_v2");
+        let cfg_path = root.join("config.toml");
+        fs::write(&cfg_path, "[player]\ndevice = 'Chord Mojo 2'\n").unwrap();
+
+        let sup = MockSupervisor::new(false);
+        *sup.active_dac.lock().unwrap() = (
+            Some("Gungnir 2 Unison 384".to_string()),
+            Some(DacOutputCapabilities::native_8fs_capped(None)),
+        );
+        let backend = EngineControlBackend::with_test_hooks(
+            cfg_path,
+            CliLockedFields::default(),
+            CliEffectiveSnapshot::default(),
+            Arc::clone(&sup) as Arc<dyn EngineSupervisorHooks>,
+            vec![
+                "Gungnir 2 Unison 384".to_string(),
+                "Built-in Speakers".to_string(),
+            ],
+        );
+
+        let resp = backend.devices_get().unwrap();
+        assert_eq!(
+            resp.get("schema").and_then(JsonValue::as_str),
+            Some("ap.devices/2")
+        );
+        assert_eq!(
+            resp.get("saved").and_then(JsonValue::as_str),
+            Some("Chord Mojo 2")
+        );
+        let devs = resp.get("devices").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(devs.len(), 3);
+
+        assert_eq!(
+            devs[0].get("friendly_name").and_then(JsonValue::as_str),
+            Some("Gungnir 2 Unison 384")
+        );
+        assert_eq!(
+            devs[0].get("in_use").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            devs[0].get("present").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            devs[0].get("default").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            devs[0].get("supports_8fs").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            devs[0].get("max_rate_48k").and_then(JsonValue::as_u64),
+            Some(384_000)
+        );
+
+        assert_eq!(
+            devs[1].get("friendly_name").and_then(JsonValue::as_str),
+            Some("Built-in Speakers")
+        );
+        assert_eq!(
+            devs[1].get("in_use").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(devs[1].get("supports_8fs").unwrap().is_null());
+
+        assert_eq!(
+            devs[2].get("friendly_name").and_then(JsonValue::as_str),
+            Some("Chord Mojo 2")
+        );
+        assert_eq!(
+            devs[2].get("present").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            devs[2].get("in_use").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_list_filters_hidden_counts_flacs_truncates_and_times_out() {
+        let root = temp_dir("folders_picker");
+        let cfg_path = root.join("config.toml");
+        fs::write(&cfg_path, "").unwrap();
+
+        let tree = root.join("Music");
+        fs::create_dir_all(tree.join("Album 2")).unwrap();
+        fs::create_dir_all(tree.join("Album 10")).unwrap();
+        fs::create_dir_all(tree.join("Album 1")).unwrap();
+        fs::create_dir_all(tree.join("$RECYCLE.BIN")).unwrap();
+        fs::create_dir_all(tree.join(".git")).unwrap();
+        let hidden_dir = tree.join("SecretHidden");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+            }
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            let wide: Vec<u16> = hidden_dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            unsafe {
+                assert_ne!(SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN), 0);
+            }
+        }
+        fs::write(tree.join("track1.flac"), b"").unwrap();
+        fs::write(tree.join("track2.FLAC"), b"").unwrap();
+        fs::write(tree.join("cover.jpg"), b"").unwrap();
+
+        let sup = MockSupervisor::new(false);
+        let backend = EngineControlBackend::with_test_hooks(
+            cfg_path,
+            CliLockedFields::default(),
+            CliEffectiveSnapshot::default(),
+            Arc::clone(&sup) as Arc<dyn EngineSupervisorHooks>,
+            Vec::new(),
+        );
+
+        // 1. Omitted path returns roots only.
+        let roots_resp = backend.folders_list(None).unwrap();
+        assert_eq!(
+            roots_resp.get("schema").and_then(JsonValue::as_str),
+            Some("ap.folders/1")
+        );
+        assert!(roots_resp.get("path").unwrap().is_null());
+        assert!(roots_resp.get("parent").unwrap().is_null());
+        assert!(roots_resp.get("flac_here").unwrap().is_null());
+        assert!(
+            roots_resp
+                .get("entries")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !roots_resp
+                .get("roots")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Listing temp tree sorts naturally, skips hidden/system dirs, counts FLAC only.
+        let tree_str = tree.to_string_lossy().into_owned();
+        let list_resp = backend.folders_list(Some(&tree_str)).unwrap();
+        let names: Vec<&str> = list_resp
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|e| e.get("name").and_then(JsonValue::as_str).unwrap())
+            .collect();
+        #[cfg(windows)]
+        let expected = vec!["Album 1", "Album 2", "Album 10"];
+        #[cfg(not(windows))]
+        let expected = vec!["Album 1", "Album 2", "Album 10", "SecretHidden"];
+        assert_eq!(names, expected);
+        assert_eq!(
+            list_resp.get("flac_here").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            list_resp.get("truncated").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(
+            list_resp
+                .get("parent")
+                .and_then(JsonValue::as_str)
+                .is_some()
+        );
+
+        // 3. Rejects relative and verbatim paths with 400, missing folder with 404.
+        assert_eq!(
+            backend.folders_list(Some("relative")).unwrap_err().status,
+            "400 Bad Request"
+        );
+        assert_eq!(
+            backend
+                .folders_list(Some(r"\\?\C:\Music"))
+                .unwrap_err()
+                .status,
+            "400 Bad Request"
+        );
+        let missing = root.join("DoesNotExist").to_string_lossy().into_owned();
+        assert_eq!(
+            backend.folders_list(Some(&missing)).unwrap_err().status,
+            "404 Not Found"
+        );
+
+        // 4. Truncation cap test.
+        let trunc_root = root.join("Trunc");
+        for i in 0..5 {
+            fs::create_dir_all(trunc_root.join(format!("Dir {i}"))).unwrap();
+        }
+        let trunc = list_folder_picker_dir_with_cap(&trunc_root, 3).unwrap();
+        assert_eq!(trunc.entries.len(), 3);
+        assert!(trunc.truncated);
+
+        // 5. Timeout test returning 504 Gateway Timeout / code: busy.
+        let timeout_err =
+            run_folder_picker_op("test-slow-volume", Duration::from_millis(50), || {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(FolderPickerListing {
+                    entries: Vec::new(),
+                    flac_here: 0,
+                    truncated: false,
+                })
+            })
+            .err()
+            .expect("expected timeout error");
+        assert_eq!(timeout_err.status, "504 Gateway Timeout");
+        assert_eq!(timeout_err.code, "busy");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -48,10 +48,102 @@ pub struct DirEntries {
     pub flacs: Vec<PathBuf>,
 }
 
-/// Resolve the user's default `~/Music` directory (`%USERPROFILE%\Music` on Windows).
+/// Resolve the user's default `Music` directory (`FOLDERID_Music` on Windows, handling OneDrive
+/// Known-Folder-Move redirection; falls back to `%USERPROFILE%\Music` / `$HOME/Music`).
 pub fn default_user_music_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = resolve_known_folder(&FOLDERID_MUSIC) {
+        return Some(dir);
+    }
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
     Some(PathBuf::from(home).join("Music"))
+}
+
+/// Resolve the user's default `Downloads` directory (`FOLDERID_Downloads` on Windows; falls back
+/// to `%USERPROFILE%\Downloads` / `$HOME/Downloads`).
+pub fn default_user_downloads_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = resolve_known_folder(&FOLDERID_DOWNLOADS) {
+        return Some(dir);
+    }
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join("Downloads"))
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct KnownFolderGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(windows)]
+const FOLDERID_MUSIC: KnownFolderGuid = KnownFolderGuid {
+    data1: 0x4BD8_D571,
+    data2: 0x6D19,
+    data3: 0x48D3,
+    data4: [0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43],
+};
+
+#[cfg(windows)]
+const FOLDERID_DOWNLOADS: KnownFolderGuid = KnownFolderGuid {
+    data1: 0x374D_E290,
+    data2: 0x123F,
+    data3: 0x4565,
+    data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+};
+
+#[cfg(windows)]
+fn resolve_known_folder(guid: &KnownFolderGuid) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const KnownFolderGuid,
+            dw_flags: u32,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+
+    let mut raw: *mut u16 = ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(guid, 0, ptr::null_mut(), &mut raw) };
+    if raw.is_null() {
+        return None;
+    }
+    let result = if hr >= 0 {
+        let mut len = 0usize;
+        unsafe {
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw, len);
+            let os = OsString::from_wide(slice);
+            if os.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(os))
+            }
+        }
+    } else {
+        None
+    };
+    unsafe { CoTaskMemFree(raw.cast()) };
+    result
+}
+
+/// Public wrapper exposing the library's excluded folder/entry name list to the folder picker.
+pub fn is_excluded_folder_name(name: &str) -> bool {
+    is_excluded_entry_name(name)
 }
 
 /// Returns `true` if `path` has a `.flac` extension (ASCII case-insensitive).
@@ -1146,4 +1238,28 @@ fn index_after_path(sorted: &[PathBuf], target: &Path) -> usize {
         return pos + 1;
     }
     sorted.partition_point(|p| natural_path_cmp(p, target) != CmpOrdering::Greater)
+}
+
+#[cfg(test)]
+mod known_folder_tests {
+    use super::*;
+
+    #[test]
+    fn default_user_music_and_downloads_dirs_are_absolute() {
+        let music = default_user_music_dir().expect("default_user_music_dir should resolve");
+        assert!(
+            music.is_absolute(),
+            "expected absolute music dir, got: {}",
+            music.display()
+        );
+        let downloads =
+            default_user_downloads_dir().expect("default_user_downloads_dir should resolve");
+        assert!(
+            downloads.is_absolute(),
+            "expected absolute downloads dir, got: {}",
+            downloads.display()
+        );
+        assert!(is_excluded_folder_name("$RECYCLE.BIN"));
+        assert!(!is_excluded_folder_name("...And Justice for All"));
+    }
 }
