@@ -37,16 +37,17 @@ flowchart TB
 
 Starting with **v0.6.0**, releases ship `audiophile-player-setup-vX.Y.Z-win-x64.exe` alongside the permanent no-Setup options (portable zip, `bootstrap.ps1`, and `cargo install`).
 
-1. **Download and run** `audiophile-player-setup-vX.Y.Z-win-x64.exe` from [Releases](https://github.com/androxylo/audiophile_player/releases). Because the installer is not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway**.
-2. **Choose your music folder** (defaults to `%USERPROFILE%\Music`; strictly read-only) and **your DAC** (or leave **Automatic** selected).
+1. **Download and run** [`audiophile-player-setup-win-x64.exe`](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe) from [Releases](https://github.com/androxylo/audiophile_player/releases). Because the installer is not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway** (check the release checksum in [SECURITY.md](../SECURITY.md) first if you like). On clean Windows 11 22H2+ PCs with **Smart App Control** turned on, unsigned installers may be blocked with no Run-anyway button — use the [source build](#a1-one-line-recommended) below instead.
+2. **Choose your music folder** (defaults to your Windows **Music** folder, including OneDrive-redirected folders; strictly read-only) and **your DAC** (defaults to **Automatic**; click **Refresh list** if you plugged it in after starting Setup).
 3. Optional: tick **Desktop shortcut** or **Start with Windows** (both off by default). The opt-in kernel driver is **never** included in Setup.
 4. On completion, **Audiophile Player** starts in the **Windows system tray** with no console window and opens the Web UI in your browser.
    - **Left-click / double-click** the tray icon (or click the Start Menu entry again) to open the Web UI.
-   - **Right-click** the tray icon for **Open player**, **Pause / Resume**, **Next track**, **Start with Windows**, **Show log folder**, and **Quit** (releases the DAC immediately).
-   - **Changing folder or DAC:** re-run Setup (it stops the running player cleanly and keeps your config) or use `audiophile-player config set`.
+   - **Right-click** the tray icon for **Open player**, **Pause / Resume**, **Next track**, **Start with Windows**, **Settings…**, **Show log folder**, and **Quit** (releases the DAC immediately).
+   - **Changing folder, DAC, or sound settings:** open **Settings** in the browser Web UI (or click **Settings…** in the tray menu) — no terminal needed. Power users can also run `"C:\Program Files\Audiophile Player\audiophile-player.exe" config set …`.
+   - **Updates:** the player checks GitHub Releases once a day (can be turned off in Settings) and verifies every download with Minisign 2.x (SLH-DSA) before offering one-click upgrade.
    - **Logs:** `%LOCALAPPDATA%\audiophile-player\logs\player.log` (rotates at 1 MiB, keeps 3 files).
    - **Firewall:** Setup creates an inbound rule for **Private** networks only. Public/remote access is intentionally never allowed.
-   - **Uninstall:** Settings → Apps → Audiophile Player (or the Start Menu uninstaller). Your music folder and `%APPDATA%\audiophile-player` are kept.
+   - **Uninstall:** Settings → Apps → Audiophile Player (or the Start Menu uninstaller). Your music folder, `%APPDATA%\audiophile-player`, and `%LOCALAPPDATA%\audiophile-player` are kept.
 
 > [!NOTE]
 > Prefer **no Setup exe**? The portable zip, `bootstrap.ps1` source build / `-Binary` path, and `cargo install audiophile-player --locked` below remain supported permanently.
@@ -686,18 +687,24 @@ These are the files the repository ships:
 
 | You installed with | To update |
 |---|---|
+| **Windows Setup** | Click **Update now** in the Web UI banner when notified (Minisign 2.x verified; approves UAC once and keeps your settings), run `audiophile-player update --install`, or download and run the new Setup exe directly (no manual `stop` needed) |
+| **Portable zip** (writable folder) | Click **Update now** in the Web UI banner (swaps the binary atomically with automatic rollback), or download and unpack the new zip |
+| **winget / Scoop / cargo-binstall** | Run the command shown in the Web UI banner: `winget upgrade androxylo.AudiophilePlayer`, `scoop update audiophile-player`, or `cargo binstall audiophile-player` |
 | A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
-| A3 (manual zip) | Verify and unpack the new zip as before, over the old folder or into a new one |
 | A5 (crates.io) | `cargo install audiophile-player --locked --force` |
 | A4 (manual) | `git pull`, then `cargo build --release --locked --bin audiophile-player` |
 | An AI agent | Ask: "Update Audiophile Player following AGENTS.md." |
 
-Stop the player first (`audiophile-player stop`) so its files aren't in use. Your `config.toml`, `my-filters.yaml` and scan database are never touched by updates. `audiophile-player --version` shows what you're running; see **[What's new](WHATS_NEW.md)** for recent highlights.
+Your `config.toml`, `my-filters.yaml`, and scan database are never touched by updates. For manual zip/A4/A5 updates, stop the player first (`audiophile-player stop`) so its files aren't in use. `audiophile-player --version` shows what you're running; see **[What's new](WHATS_NEW.md)** for recent highlights.
 
 ---
 
 ## Uninstalling
+
+**Windows Setup:** Open **Settings → Apps → Installed apps → Audiophile Player → Uninstall** (or use the Start Menu uninstaller). It stops the player, removes the program in `C:\Program Files\Audiophile Player\`, shortcuts, autostart entry, and Private-only firewall rule. Your music folder, settings (`%APPDATA%\audiophile-player\`), and logs (`%LOCALAPPDATA%\audiophile-player\`) are kept.
+
+**Bootstrap / no-Setup install (`%LOCALAPPDATA%\AudiophilePlayer`):**
 
 ```powershell
 $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Uninstall
@@ -732,8 +739,10 @@ Your music folder was never touched.
 | Installer exit **40** | Prebuilt: no release with a zip, or the **SHA-256 / attestation check failed**. Don't work around a failed check: wait for a fixed release or build from source (drop `-Binary`) |
 | Installer exit **50** | The installed program is missing or won't start. Antivirus quarantine is the usual cause: check its log, restore and allow `audiophile-player.exe`, then run again |
 | "running scripts is disabled on this system" | Execution policy. Use the one-liner (`irm … \| iex`), or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1`, which only affects that one command |
-| SmartScreen: "Windows protected your PC" | A downloaded prebuilt file still carries the "from the internet" mark. After verifying the SHA-256 (A3), run `Get-ChildItem <folder> -Recurse \| Unblock-File`. Source builds never show this |
-| `audiophile-player` is "not recognized" | It's not on `PATH`. See [First run step 1](#1-make-the-command-easy-to-type-once), or use the full path |
+| SmartScreen: "Windows protected your PC" | Unsigned release binary or Setup installer. Verify the checksum / Minisign signature ([SECURITY.md](../SECURITY.md)), then click **More info → Run anyway** (for a zip, run `Get-ChildItem <folder> -Recurse \| Unblock-File`). Source builds never show this |
+| Windows 11 Smart App Control blocks Setup or exe | Smart App Control (on by default on clean Win 11 22H2+ installs) blocks unsigned executables with no "Run anyway" button. Use the [source build](#a1-one-line-recommended) or `cargo install audiophile-player --locked` |
+| "Exclusive mode is disabled" / DAC fails to open exclusively | In Windows **Sound settings → More sound settings → Playback → your DAC → Properties → Advanced**, enable **"Allow applications to take exclusive control of this device"** |
+| `audiophile-player` is "not recognized" | Setup installs to `C:\Program Files\Audiophile Player\audiophile-player.exe` (and bootstrap to `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe`) without editing `PATH`. Use the Web UI **Settings** page for everyday changes, call the full path, or see [First run step 1](#1-make-the-command-easy-to-type-once) |
 | `doctor`: `dac` error, "No USB/WDM-KS audio DAC detected" | DAC off, cable, or driver. Turn it on, reconnect, install the maker's driver if it needs one, then `audiophile-player devices` |
 | `devices` shows the DAC as **busy**, or the player says "DAC busy … staying paused" | Another app has it in exclusive mode (Tidal, Roon, foobar2000, HQPlayer…). Close it and press Play. If Audiophile Player itself is already running, `audiophile-player status` tells you |
 | DAC tops out **below 352.8 kHz** | Supported. `devices` shows the highest rate per clock family; the player converts down at the very last stage automatically. Nothing to do. To cap it lower by hand: `config set max_rate 96000` |
@@ -754,7 +763,7 @@ More playback symptoms (clip warnings, Tidal capture messages, throughput fallba
 <details>
 <summary><b>Do I need to be a programmer?</b></summary>
 
-No. Path A is one pasted line plus clicking "Yes" on a Windows prompt. Path B is a sentence typed to an AI. The words "Rust" and "cargo" appear because the program is compiled on your PC, but the installer handles that.
+No. Download and run **Windows Setup** (`audiophile-player-setup-win-x64.exe`), pick your music folder and DAC, and control everything from your browser (**Settings** included). Even if you prefer the no-Setup source build (Path A), it's a single pasted line plus clicking "Yes" on Windows prompts.
 </details>
 
 <details>
@@ -766,7 +775,9 @@ The whole filter, de-emphasis and room-correction chain still runs at 8fS in f64
 <details>
 <summary><b>Does the installer change system settings?</b></summary>
 
-No power plans, no Defender exclusions, no drivers, no services, and it doesn't edit your `PATH` itself (the Git and Rust installers add their own entries). It installs missing build tools via WinGet, puts the program in `%LOCALAPPDATA%\AudiophilePlayer`, and creates two shortcuts.
+Neither installer touches power plans, Defender exclusions, kernel drivers, or Windows services.
+- **Windows Setup** installs to `C:\Program Files\Audiophile Player\`, creates a **Private-only** Windows Firewall rule for UPnP discovery, and writes Start Menu / optional Desktop / optional autostart entries.
+- **Bootstrap (`bootstrap.ps1`)** installs to `%LOCALAPPDATA%\AudiophilePlayer\`, creates shortcuts, and (in source-build mode) installs missing Git/Rust/Build Tools via WinGet.
 </details>
 
 <details>
