@@ -530,6 +530,123 @@
         }
       }
     },
+    "/api/v1/update": {
+      "get": {
+        "operationId": "update_get",
+        "summary": "Get current update check state, release notes, and install kind",
+        "responses": {
+          "200": {
+            "description": "Update status (ap.update/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpdateResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/update/check": {
+      "post": {
+        "operationId": "update_check",
+        "summary": "Start an immediate check against GitHub Releases",
+        "responses": {
+          "200": {
+            "description": "Update status (ap.update/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpdateResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/update/install": {
+      "post": {
+        "operationId": "update_install",
+        "summary": "Download, verify with Minisign + SHA-256, and install the latest release",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateInstallRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Update status (ap.update/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpdateResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/update/cancel": {
+      "post": {
+        "operationId": "update_cancel",
+        "summary": "Cancel an in-flight update download",
+        "responses": {
+          "200": {
+            "description": "Update status (ap.update/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpdateResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/update/dismiss": {
+      "post": {
+        "operationId": "update_dismiss",
+        "summary": "Dismiss the update banner for a release version",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateDismissRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Update status (ap.update/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpdateResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
     "/api/v1/shutdown": {
       "post": {
         "operationId": "shutdown",
@@ -739,7 +856,9 @@
             "items": { "type": "string" }
           },
           "engine": { "$ref": "#/components/schemas/EngineStatusInfo" },
-          "network_warning": { "type": ["string", "null"] }
+          "network_warning": { "type": ["string", "null"] },
+          "update": { "type": ["object", "null"] },
+          "updated_from": { "type": ["string", "null"] }
         }
       },
       "TrackMeta": {
@@ -875,6 +994,54 @@
           "ok": { "type": "boolean", "const": true },
           "action": { "type": "string", "const": "retry" },
           "found": { "type": "boolean" }
+        }
+      },
+      "UpdateLatestInfo": {
+        "type": "object",
+        "required": ["version", "notes"],
+        "properties": {
+          "version": { "type": "string" },
+          "notes": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "UpdateResponse": {
+        "type": "object",
+        "required": ["schema", "state", "current", "install_kind", "check_enabled"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.update/1" },
+          "state": { "type": "string" },
+          "current": { "type": "string" },
+          "latest": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/UpdateLatestInfo" },
+              { "type": "null" }
+            ]
+          },
+          "install_kind": { "type": "string" },
+          "release_url": { "type": ["string", "null"] },
+          "releases_url": { "type": "string" },
+          "progress": { "type": ["number", "null"] },
+          "error_code": { "type": ["string", "null"] },
+          "last_check_unix_s": { "type": ["integer", "null"] },
+          "dismissed": { "type": ["string", "null"] },
+          "command": { "type": ["string", "null"] },
+          "check_enabled": { "type": "boolean" }
+        }
+      },
+      "UpdateInstallRequest": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "string" },
+          "when": { "type": "string", "enum": ["now", "after_track", "after-track"] }
+        }
+      },
+      "UpdateDismissRequest": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "string" }
         }
       },
       "DeviceEntry": {

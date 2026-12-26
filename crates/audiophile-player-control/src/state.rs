@@ -376,9 +376,13 @@ impl BackendError {
     }
 
     pub fn conflict(message: impl Into<String>) -> Self {
+        Self::conflict_code("conflict", message)
+    }
+
+    pub fn conflict_code(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             status: "409 Conflict",
-            code: "conflict".to_string(),
+            code: code.into(),
             message: message.into(),
             fields: Vec::new(),
         }
@@ -438,6 +442,11 @@ pub trait ControlBackend: Send + Sync {
     fn engine_retry(&self) -> Result<JsonValue, BackendError>;
     fn devices_get(&self) -> Result<JsonValue, BackendError>;
     fn folders_list(&self, path: Option<&str>) -> Result<JsonValue, BackendError>;
+    fn update_get(&self) -> Result<JsonValue, BackendError>;
+    fn update_check(&self) -> Result<JsonValue, BackendError>;
+    fn update_install(&self, body: &JsonValue) -> Result<JsonValue, BackendError>;
+    fn update_cancel(&self) -> Result<JsonValue, BackendError>;
+    fn update_dismiss(&self, body: &JsonValue) -> Result<JsonValue, BackendError>;
 }
 
 struct InnerState {
@@ -469,10 +478,13 @@ struct InnerState {
     restart_pending: bool,
     engine_status: Option<EngineStatusInfo>,
     network_warning: Option<String>,
+    update_status: Option<JsonValue>,
+    updated_from: Option<String>,
     shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     api_token: Option<String>,
     login_nonces: VecDeque<(String, Instant)>,
     session_tokens: VecDeque<String>,
+    session_token_hashes: VecDeque<String>,
     effective_options: JsonValue,
     last_playback_stats: Option<JsonValue>,
     started_unix_s: u64,
@@ -532,10 +544,13 @@ impl SharedControl {
                 restart_pending: false,
                 engine_status: None,
                 network_warning: None,
+                update_status: None,
+                updated_from: None,
                 shutdown_callback: None,
                 api_token: None,
                 login_nonces: VecDeque::new(),
                 session_tokens: VecDeque::new(),
+                session_token_hashes: VecDeque::new(),
                 effective_options: JsonValue::Object(Vec::new()),
                 last_playback_stats: None,
                 started_unix_s: audiophile_player_core::track_db::now_unix_secs(),
@@ -991,12 +1006,14 @@ impl SharedControl {
         Ok(Some(session))
     }
 
-    /// Verify an incoming `ap_session` cookie value in constant time against ephemeral run tokens.
+    /// Verify an incoming `ap_session` cookie value in constant time against ephemeral run tokens
+    /// and any SHA-256 session hashes handed off across an in-place update restart.
     pub fn verify_session_token(&self, token: &str) -> bool {
         let candidate = token.trim().as_bytes();
         if candidate.is_empty() {
             return false;
         }
+        let candidate_hash = sha256_hex(candidate);
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut matched = false;
         for stored in &st.session_tokens {
@@ -1004,7 +1021,66 @@ impl SharedControl {
                 matched = true;
             }
         }
+        for stored_hash in &st.session_token_hashes {
+            if constant_time_eq(stored_hash.as_bytes(), candidate_hash.as_bytes()) {
+                matched = true;
+            }
+        }
         matched
+    }
+
+    /// Snapshot SHA-256 hex digests of all active `ap_session` tokens (raw tokens are never
+    /// written to session-handoff files).
+    pub fn active_session_hashes(&self) -> Vec<String> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(st.session_tokens.len() + st.session_token_hashes.len());
+        for tok in &st.session_tokens {
+            out.push(sha256_hex(tok.as_bytes()));
+        }
+        for h in &st.session_token_hashes {
+            if !out.contains(h) {
+                out.push(h.clone());
+            }
+        }
+        out.truncate(MAX_ACTIVE_SESSIONS);
+        out
+    }
+
+    /// Restore unexpired SHA-256 `ap_session` digests from an owner-only session-handoff file
+    /// after an in-place update restart so open browser tabs reconnect seamlessly.
+    pub fn seed_session_hashes(&self, hashes: Vec<String>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for h in hashes {
+            let norm = h.trim().to_ascii_lowercase();
+            if norm.len() == 64 && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                while st.session_token_hashes.len() >= MAX_ACTIVE_SESSIONS {
+                    st.session_token_hashes.pop_front();
+                }
+                if !st.session_token_hashes.contains(&norm) {
+                    st.session_token_hashes.push_back(norm);
+                }
+            }
+        }
+    }
+
+    /// Publish the lightweight `status.update` snapshot (without `notes`) for `/api/v1/status`.
+    pub fn set_update_status(&self, status: Option<JsonValue>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.update_status != status {
+            st.update_status = status;
+            st.state_seq = st.state_seq.wrapping_add(1);
+            self.state_cv.notify_all();
+        }
+    }
+
+    /// Record the previous version once after an update restart (`status.updated_from`).
+    pub fn set_updated_from(&self, from: Option<String>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.updated_from != from {
+            st.updated_from = from;
+            st.state_seq = st.state_seq.wrapping_add(1);
+            self.state_cv.notify_all();
+        }
     }
 
     /// Record effective startup options JSON exposed in `GET /api/v1/status`.
@@ -1115,6 +1191,8 @@ impl SharedControl {
             restart_pending,
             engine_status,
             network_warning,
+            update_status,
+            updated_from,
             started_unix_s,
             version,
             current_meta,
@@ -1141,6 +1219,8 @@ impl SharedControl {
                 st.shutdown_after_track || st.restart_pending,
                 st.engine_status.clone(),
                 st.network_warning.clone(),
+                st.update_status.clone(),
+                st.updated_from.clone(),
                 st.started_unix_s,
                 st.version.clone(),
                 st.current_meta.clone(),
@@ -1233,6 +1313,12 @@ impl SharedControl {
         }
         if let Some(ref nw) = network_warning {
             fields.push(("network_warning", JsonValue::from(nw.as_str())));
+        }
+        if let Some(upd) = update_status {
+            fields.push(("update", upd));
+        }
+        if let Some(ref from) = updated_from {
+            fields.push(("updated_from", JsonValue::from(from.as_str())));
         }
         JsonValue::obj(fields)
     }
@@ -1589,6 +1675,154 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Compute lowercase hex SHA-256 (FIPS 180-4, zero external dependencies).
+///
+/// Used to hash `ap_session` cookies before writing owner-only session-handoff files so raw
+/// session secrets never touch disk across an in-place update restart.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut buf = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    let (chunks, _) = buf.as_chunks::<64>();
+    for chunk in chunks {
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            *slot = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
 }
 
 #[cfg(test)]

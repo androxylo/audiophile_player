@@ -207,6 +207,27 @@ pub enum RunMode {
         after_track: bool,
         as_json: bool,
     },
+    /// Check for a newer signed release or install a verified update (`audiophile-player update [--install] [--json]`).
+    Update { install: bool, as_json: bool },
+    /// Internal detached helper elevating an Inno Setup upgrade via `ShellExecuteExW`.
+    ApplyUpdateHelper {
+        setup_exe: PathBuf,
+        log_path: PathBuf,
+        handoff_path: PathBuf,
+        old_exe: PathBuf,
+        old_version: String,
+        tray: bool,
+    },
+    /// Internal `.old` watchdog verifying a swapped portable binary reached `run.json`.
+    VerifyPortableUpdate {
+        old_exe: PathBuf,
+        target_exe: PathBuf,
+        expected_version: String,
+        old_version: String,
+        old_pid: u32,
+        handoff_path: PathBuf,
+        tray: bool,
+    },
     /// Run thin stdio MCP supervisor server (`audiophile-player mcp`).
     Mcp,
     /// Explicit `--idle` mode: keep running without touching audio hardware (for signal tests).
@@ -367,6 +388,18 @@ where
         Some("restart") => {
             iter.next();
             return parse_restart_args(iter);
+        }
+        Some("update") => {
+            iter.next();
+            return parse_update_args(iter);
+        }
+        Some("--apply-update") => {
+            iter.next();
+            return parse_apply_update_helper_args(iter);
+        }
+        Some("--verify-portable-update") => {
+            iter.next();
+            return parse_verify_portable_update_args(iter);
         }
         Some("mcp") => {
             iter.next();
@@ -1025,6 +1058,9 @@ pub fn validate_play_argv(flags: &[String]) -> Result<(), String> {
                 RunMode::Open { .. } => "open",
                 RunMode::Stop { .. } => "stop",
                 RunMode::Restart { .. } => "restart",
+                RunMode::Update { .. } => "update",
+                RunMode::ApplyUpdateHelper { .. } => "--apply-update",
+                RunMode::VerifyPortableUpdate { .. } => "--verify-portable-update",
                 RunMode::Mcp => "mcp",
                 RunMode::TrayAutostart { .. } => "--tray-autostart",
                 RunMode::PlayRandom { .. } => unreachable!(),
@@ -1103,6 +1139,158 @@ where
         after_track,
         as_json,
     })
+}
+
+fn parse_update_args<I>(iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut install = false;
+    let mut as_json = false;
+    for raw in iter {
+        let arg = require_utf8_arg("update", raw)?;
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("update".to_string()))),
+            "--install" => install = true,
+            "--json" => as_json = true,
+            other => return Err(format!("unknown update option '{other}'")),
+        }
+    }
+    Ok(RunMode::Update { install, as_json })
+}
+
+fn parse_apply_update_helper_args<I>(mut iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let setup_exe = take_opt_path("--apply-update", &mut iter)?;
+    let mut log_path: Option<PathBuf> = None;
+    let mut handoff_path: Option<PathBuf> = None;
+    let mut old_exe: Option<PathBuf> = None;
+    let mut old_version: Option<String> = None;
+    let mut tray = false;
+    while let Some(raw) = iter.next() {
+        let arg = require_utf8_arg("--apply-update", raw)?;
+        match arg.as_str() {
+            "--log" => log_path = Some(take_opt_path("--log", &mut iter)?),
+            "--session-handoff" => {
+                handoff_path = Some(take_opt_path("--session-handoff", &mut iter)?)
+            }
+            "--old-exe" => old_exe = Some(take_opt_path("--old-exe", &mut iter)?),
+            "--old-version" => old_version = Some(take_opt_str("--old-version", &mut iter)?),
+            "--tray" => tray = true,
+            other => return Err(format!("unknown --apply-update option '{other}'")),
+        }
+    }
+    Ok(RunMode::ApplyUpdateHelper {
+        setup_exe,
+        log_path: log_path.ok_or_else(|| "--apply-update requires --log".to_string())?,
+        handoff_path: handoff_path
+            .ok_or_else(|| "--apply-update requires --session-handoff".to_string())?,
+        old_exe: old_exe.ok_or_else(|| "--apply-update requires --old-exe".to_string())?,
+        old_version: old_version.unwrap_or_default(),
+        tray,
+    })
+}
+
+fn parse_verify_portable_update_args<I>(mut iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut old_exe: Option<PathBuf> = None;
+    let mut target_exe: Option<PathBuf> = None;
+    let mut expected_version: Option<String> = None;
+    let mut old_version: Option<String> = None;
+    let mut old_pid: Option<u32> = None;
+    let mut handoff_path: Option<PathBuf> = None;
+    let mut tray = false;
+    while let Some(raw) = iter.next() {
+        let arg = require_utf8_arg("--verify-portable-update", raw)?;
+        match arg.as_str() {
+            "--old-exe" => old_exe = Some(take_opt_path("--old-exe", &mut iter)?),
+            "--target-exe" => target_exe = Some(take_opt_path("--target-exe", &mut iter)?),
+            "--expected-version" => {
+                expected_version = Some(take_opt_str("--expected-version", &mut iter)?)
+            }
+            "--old-version" => old_version = Some(take_opt_str("--old-version", &mut iter)?),
+            "--old-pid" => {
+                let s = take_opt_str("--old-pid", &mut iter)?;
+                old_pid = Some(
+                    s.parse::<u32>()
+                        .map_err(|_| format!("invalid --old-pid '{s}'"))?,
+                );
+            }
+            "--session-handoff" => {
+                handoff_path = Some(take_opt_path("--session-handoff", &mut iter)?)
+            }
+            "--tray" => tray = true,
+            other => return Err(format!("unknown --verify-portable-update option '{other}'")),
+        }
+    }
+    Ok(RunMode::VerifyPortableUpdate {
+        old_exe: old_exe
+            .ok_or_else(|| "--verify-portable-update requires --old-exe".to_string())?,
+        target_exe: target_exe
+            .ok_or_else(|| "--verify-portable-update requires --target-exe".to_string())?,
+        expected_version: expected_version
+            .ok_or_else(|| "--verify-portable-update requires --expected-version".to_string())?,
+        old_version: old_version.unwrap_or_default(),
+        old_pid: old_pid
+            .ok_or_else(|| "--verify-portable-update requires --old-pid".to_string())?,
+        handoff_path: handoff_path
+            .ok_or_else(|| "--verify-portable-update requires --session-handoff".to_string())?,
+        tray,
+    })
+}
+
+/// Extract and strip one-shot `--after-update=<ver>`, `--update-failed=<code>`, and
+/// `--session-handoff <path>` flags from normal playback launches so they are never persisted
+/// into `run.json`'s `argv`. Helper modes (`--apply-update`, `--verify-portable-update`) keep
+/// their arguments intact.
+pub fn extract_update_launch_args<I>(args: I) -> (Vec<OsString>, crate::update::UpdateLaunchArgs)
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().collect();
+    let is_helper = raw
+        .get(1)
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| matches!(s, "--apply-update" | "--verify-portable-update"));
+    if is_helper {
+        return (raw, crate::update::UpdateLaunchArgs::default());
+    }
+
+    let mut clean = Vec::with_capacity(raw.len());
+    let mut launch = crate::update::UpdateLaunchArgs::default();
+    let mut iter = raw.into_iter();
+    if let Some(prog) = iter.next() {
+        clean.push(prog);
+    }
+    while let Some(arg) = iter.next() {
+        if let Some(s) = arg.to_str() {
+            if let Some(ver) = s.strip_prefix("--after-update=") {
+                if crate::update::Version::parse(ver).is_some() {
+                    launch.after_update = Some(ver.trim_start_matches('v').to_string());
+                }
+                continue;
+            }
+            if let Some(code) = s.strip_prefix("--update-failed=") {
+                let c = code.trim();
+                if matches!(c, "installer_failed" | "uac_declined" | "not_writable") {
+                    launch.update_failed = Some(c.to_string());
+                }
+                continue;
+            }
+            if s == "--session-handoff" {
+                if let Some(p) = iter.next() {
+                    launch.session_handoff = Some(PathBuf::from(p));
+                }
+                continue;
+            }
+        }
+        clean.push(arg);
+    }
+    (clean, launch)
 }
 
 fn parse_mcp_args<I>(mut iter: I) -> Result<RunMode, String>

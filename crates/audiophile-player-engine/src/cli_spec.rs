@@ -29,6 +29,7 @@ pub enum Cmd {
     Open,
     Stop,
     Restart,
+    Update,
     Mcp,
 }
 
@@ -46,6 +47,7 @@ impl Cmd {
             Self::Open => "open",
             Self::Stop => "stop",
             Self::Restart => "restart",
+            Self::Update => "update",
             Self::Mcp => "mcp",
         }
     }
@@ -372,6 +374,18 @@ pub static COMMANDS: &[CmdSpec] = &[
             "audiophile-player restart --json",
         ],
         since: "0.2.0",
+    },
+    CmdSpec {
+        name: "update",
+        usage: "audiophile-player update [--install] [--json]",
+        summary: "Check for a newer signed release or install a verified update",
+        details: "Checks GitHub Releases (never sending personal data), verifies release checksums with the built-in Minisign public keys before installing, and shows exact upgrade commands for Scoop, winget, or Cargo installs. Headless installs never auto-install; pass `--install` to upgrade explicitly.",
+        examples: &[
+            "audiophile-player update",
+            "audiophile-player update --json",
+            "audiophile-player update --install",
+        ],
+        since: "0.7.0",
     },
     CmdSpec {
         name: "mcp",
@@ -1043,12 +1057,13 @@ pub static OPTIONS: &[OptSpec] = &[
             Cmd::Open,
             Cmd::Stop,
             Cmd::Restart,
+            Cmd::Update,
             Cmd::Play,
         ],
         group: Group::General,
         restart: Restart::NotApplicable,
         summary: "Emit one machine-readable JSON document to stdout",
-        details: "Supported on `help`, `doctor`, `devices`, `config`, `status`, `open`, `stop`, `restart`, and `--version`. Every JSON document includes a versioned `schema` field (`ap.<kind>/1`). Diagnostic logs always go to stderr.",
+        details: "Supported on `help`, `doctor`, `devices`, `config`, `status`, `open`, `stop`, `restart`, `update`, and `--version`. Every JSON document includes a versioned `schema` field (`ap.<kind>/1`). Diagnostic logs always go to stderr.",
         examples: &[
             "audiophile-player doctor --json",
             "audiophile-player --version --json",
@@ -1146,6 +1161,7 @@ pub static OPTIONS: &[OptSpec] = &[
             Cmd::Open,
             Cmd::Stop,
             Cmd::Restart,
+            Cmd::Update,
             Cmd::Mcp,
         ],
         group: Group::General,

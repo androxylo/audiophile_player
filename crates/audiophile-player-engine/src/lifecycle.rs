@@ -206,7 +206,7 @@ fn fill_random_bytes(dst: &mut [u8]) -> Result<(), CliError> {
 
 /// Restrict `run.json` NTFS permissions to the current user (`OWNER_RIGHTS` / current user only).
 #[cfg(windows)]
-fn restrict_file_acl_to_current_user(path: &Path) {
+pub(crate) fn restrict_file_acl_to_current_user(path: &Path) {
     // Use `icacls` only if needed? Even cleaner: pure Win32 SDDL via Advapi32 (zero child process!).
     // SDDL "D:P(A;;FA;;;OW)" grants Full Access strictly to Owner (and Protected DACL strips inherited ACEs).
     #[link(name = "advapi32")]
@@ -280,7 +280,7 @@ fn restrict_file_acl_to_current_user(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn restrict_file_acl_to_current_user(_path: &Path) {}
+pub(crate) fn restrict_file_acl_to_current_user(_path: &Path) {}
 
 /// RAII guard writing `run.json` on startup and removing it (if still ours) on teardown/drop.
 pub struct RunStateGuard {

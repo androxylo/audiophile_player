@@ -2174,6 +2174,149 @@ fn handle_api_v1(
                 Err(err) => write_backend_error(stream, err, deadline, stop),
             }
         }
+        ("GET", "/api/v1/update") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route GET /api/v1/update",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.update_get() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/update/check") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/update/check",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.update_check() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/update/install") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/update/install",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let parsed = if body_str.trim().is_empty() {
+                JsonValue::Object(Vec::new())
+            } else {
+                match JsonValue::parse(&body_str) {
+                    Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+                    Ok(_) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "update install JSON body must be an object",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid JSON body: {err}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            };
+            match backend.update_install(&parsed) {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/update/cancel") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/update/cancel",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.update_cancel() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
+        ("POST", "/api/v1/update/dismiss") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/update/dismiss",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let parsed = if body_str.trim().is_empty() {
+                JsonValue::Object(Vec::new())
+            } else {
+                match JsonValue::parse(&body_str) {
+                    Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+                    Ok(_) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "update dismiss JSON body must be an object",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid JSON body: {err}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            };
+            match backend.update_dismiss(&parsed) {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
         ("POST", "/api/v1/shutdown") => {
             if auth != ApiAuth::Bearer {
                 json_err(

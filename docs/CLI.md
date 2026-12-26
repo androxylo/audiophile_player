@@ -22,6 +22,7 @@
 | `open` | `audiophile-player open [--json]` | Open the authenticated Web UI in the default browser using a single-use launch nonce |
 | `stop` | `audiophile-player stop [--when now\|after-track] [--json]` | Gracefully stop the running player instance and release the DAC |
 | `restart` | `audiophile-player restart [OPTIONS...] [--when after-track\|now] [--json]` | Gracefully restart the running player with updated options (default: after-track) |
+| `update` | `audiophile-player update [--install] [--json]` | Check for a newer signed release or install a verified update |
 | `mcp` | `audiophile-player mcp` | Run the thin stdio MCP supervisor server for AI agents (never touches audio hardware) |
 
 ## Options
@@ -100,13 +101,13 @@
 | `--when MODE` | — | `after-track (restart) / now (stop)` | stop, restart | n/a | Shutdown timing for `stop` / `restart`: after-track \| now |
 | `--tray` | — | `auto on Explorer launch` | play | restart | Run in Windows system-tray mode with rotating log file (no console window) |
 | `--tray-autostart STATE` | — | — | play | n/a | Enable or disable Start with Windows (`HKCU\...\Run\AudiophilePlayer`) and exit |
-| `--json` | — | `false` | help, doctor, devices, config, status, open, stop, restart, play | n/a | Emit one machine-readable JSON document to stdout |
+| `--json` | — | `false` | help, doctor, devices, config, status, open, stop, restart, update, play | n/a | Emit one machine-readable JSON document to stdout |
 | `--markdown` | — | `false` | help | n/a | Generate docs/CLI.md Markdown reference from cli_spec.rs |
 | `--effective` | — | `false` | config | n/a | Include default values in `config show` (not just file overrides) |
 | `--yes` | — | `false` | config, filters, restart, stop | n/a | Confirm non-interactively without prompting on stdin |
 | `--idle` | — | `false` | play | restart | Start idle without opening audio hardware (signal test mode) |
 | `-V, --version` | — | `false` | play | n/a | Show version, copyright, and GPL-3.0-or-later notice (supports --json) |
-| `-h, --help` | — | `false` | play, scan, filters, help, doctor, devices, config, status, open, stop, restart, mcp | n/a | Show summary help (or command-specific help) |
+| `-h, --help` | — | `false` | play, scan, filters, help, doctor, devices, config, status, open, stop, restart, update, mcp | n/a | Show summary help (or command-specific help) |
 
 ## Config-Only Keys (`config.toml`)
 

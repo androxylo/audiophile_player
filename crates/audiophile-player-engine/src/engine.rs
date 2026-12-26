@@ -1378,6 +1378,51 @@ pub fn run_random_music_player(
         startup_argv,
         controller,
         None,
+        crate::update::UpdateLaunchArgs::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_random_music_player_with_update(
+    config_path: Option<PathBuf>,
+    music_dir_override: Option<PathBuf>,
+    device_filter: Option<String>,
+    output_transport_override: Option<audiophile_player_core::config::OutputTransport>,
+    max_rate_override: Option<u32>,
+    optimization: OptimizationLevel,
+    optimization_explicit: bool,
+    http_port: Option<u16>,
+    upsampler_policy: UpsamplerPolicy,
+    quantizer_override: QuantizerCliOverride,
+    rew_override: Option<ConvolutionConfig>,
+    upnp_override: UpnpCliOverride,
+    capture_disabled: bool,
+    trace_wavert: bool,
+    ultimate_override: UltimateCliOverride,
+    startup_argv: Vec<String>,
+    controller: &'static ShutdownController,
+    update_launch: crate::update::UpdateLaunchArgs,
+) -> Result<(), CliError> {
+    run_random_music_player_inner(
+        config_path,
+        music_dir_override,
+        device_filter,
+        output_transport_override,
+        max_rate_override,
+        optimization,
+        optimization_explicit,
+        http_port,
+        upsampler_policy,
+        quantizer_override,
+        rew_override,
+        upnp_override,
+        capture_disabled,
+        trace_wavert,
+        ultimate_override,
+        startup_argv,
+        controller,
+        None,
+        update_launch,
     )
 }
 
@@ -1401,6 +1446,7 @@ pub(crate) fn run_random_music_player_for_tray(
     startup_argv: Vec<String>,
     controller: &'static ShutdownController,
     tray_ready: std::sync::mpsc::SyncSender<crate::tray::TrayInit>,
+    update_launch: crate::update::UpdateLaunchArgs,
 ) -> Result<(), CliError> {
     run_random_music_player_inner(
         config_path,
@@ -1421,6 +1467,7 @@ pub(crate) fn run_random_music_player_for_tray(
         startup_argv,
         controller,
         Some(tray_ready),
+        update_launch,
     )
 }
 
@@ -1878,6 +1925,7 @@ struct HostStartupConfig {
     initial_backend_label: &'static str,
     initial_wanted_dac: Option<String>,
     upnp_enabled: bool,
+    update_check_enabled: bool,
 }
 
 enum PrepareError {
@@ -1973,6 +2021,7 @@ fn validate_host_startup_config(
         .or_else(|| loaded_cfg.config.player.device.clone());
     let http_port = overrides.http_port.or(loaded_cfg.config.player.port);
     let upnp_enabled = loaded_cfg.config.upnp.enabled && !overrides.upnp_override.disabled;
+    let update_check_enabled = loaded_cfg.config.updates.check;
 
     Ok(HostStartupConfig {
         http_port,
@@ -1980,6 +2029,7 @@ fn validate_host_startup_config(
         initial_backend_label: effective_output.display_label(),
         initial_wanted_dac,
         upnp_enabled,
+        update_check_enabled,
     })
 }
 
@@ -2967,6 +3017,7 @@ fn run_random_music_player_inner(
     startup_argv: Vec<String>,
     controller: &'static ShutdownController,
     mut tray_ready: Option<std::sync::mpsc::SyncSender<crate::tray::TrayInit>>,
+    update_launch: crate::update::UpdateLaunchArgs,
 ) -> Result<(), CliError> {
     // Enforce single running engine instance (`Local\AudiophilePlayer.Engine`, exit code 5).
     // In tray mode, a second launch opens the running Web UI and exits 0 instead.
@@ -2977,6 +3028,14 @@ fn run_random_music_player_inner(
         }
         Err(err) => return Err(err),
     };
+
+    // Clean up any leftover `.old` executable from a prior portable update.
+    crate::update::apply::cleanup_stale_old_exe();
+
+    let handoff = update_launch
+        .session_handoff
+        .as_deref()
+        .and_then(|p| crate::update::apply::SessionHandoff::read_and_delete(p, now_unix_secs()));
 
     let overrides = StartupCliOverrides {
         config_path,
@@ -3008,6 +3067,9 @@ fn run_random_music_player_inner(
     shared.set_output_backend(host_cfg.initial_backend_label);
     shared.set_api_token(api_token.clone());
     shared.set_engine_status(EngineStatusInfo::starting());
+    if let Some(ref prev_ver) = update_launch.after_update {
+        shared.set_updated_from(Some(prev_ver.clone()));
+    }
 
     let upnp_state_handle = UpnpStateHandle::new(None);
     let supervisor = SupervisorHub::new(
@@ -3029,10 +3091,48 @@ fn run_random_music_player_inner(
         overrides.cli_effective_snapshot(),
         Arc::clone(&supervisor) as Arc<dyn crate::control_backend::EngineSupervisorHooks>,
     ));
-    shared.attach_backend(control_backend);
+    shared
+        .attach_backend(Arc::clone(&control_backend)
+            as Arc<dyn audiophile_player_control::state::ControlBackend>);
 
-    let mut http_server = ControlServer::start(shared.clone(), host_cfg.http_port)?;
+    let (mut http_server, handoff_fell_back) = if let Some(ref hf) = handoff
+        && host_cfg.http_port.is_none()
+    {
+        match ControlServer::start(shared.clone(), Some(hf.port)) {
+            Ok(srv) => {
+                shared.seed_session_hashes(hf.cookie_hashes.clone());
+                (srv, false)
+            }
+            Err(_) => (ControlServer::start(shared.clone(), None)?, true),
+        }
+    } else {
+        let srv = ControlServer::start(shared.clone(), host_cfg.http_port)?;
+        if let Some(ref hf) = handoff
+            && srv.addr().port() == hf.port
+        {
+            shared.seed_session_hashes(hf.cookie_hashes.clone());
+        }
+        (srv, false)
+    };
     let http_url = http_server.url();
+    if handoff_fell_back && let Ok(nonce) = shared.issue_login_nonce() {
+        let _ = crate::lifecycle::open_url_in_browser(&format!("{http_url}/login?nonce={nonce}"));
+    }
+
+    let update_mgr = crate::update::UpdateManager::new(
+        Arc::clone(&shared),
+        host_cfg.update_check_enabled,
+        http_server.addr().port(),
+        tray_ready.is_some(),
+        update_launch.update_failed,
+    );
+    let sup_for_upd = Arc::clone(&supervisor);
+    update_mgr.set_portable_exit_hook(Arc::new(move || {
+        controller.trigger(ShutdownSignal::ApiShutdown);
+        sup_for_upd.notify_wake();
+    }));
+    control_backend.set_update_manager(Arc::clone(&update_mgr));
+    update_mgr.spawn_background_checker();
 
     // Do not persist a live login nonce in run.json; `audiophile-player open` mints a fresh
     // short-lived single-use nonce via Bearer POST /api/v1/login-nonce (WEBUI_REVIEW P2-1).
@@ -3099,6 +3199,7 @@ fn run_random_music_player_inner(
         },
     );
 
+    update_mgr.shutdown();
     run_state_guard.remove_now();
     supervisor.shutdown_upnp();
     http_server.shutdown();

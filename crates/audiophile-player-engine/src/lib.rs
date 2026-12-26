@@ -23,6 +23,7 @@ pub mod scanner;
 pub mod signals;
 pub mod tray;
 pub mod ultimate;
+pub mod update;
 
 use std::process::ExitCode;
 
@@ -32,11 +33,13 @@ use exit_codes::CliError;
 /// Main CLI entrypoint invoked by the thin `audiophile-player` binary (`crates/audiophile-player`).
 pub fn run_cli_main() -> ExitCode {
     // Review #9 Q13: use `args_os()` so non-Unicode OS arguments never panic before `parse_args`.
-    let raw_argv: Vec<String> = std::env::args_os()
+    let (clean_args, update_launch) = cli_args::extract_update_launch_args(std::env::args_os());
+    let raw_argv: Vec<String> = clean_args
+        .iter()
         .skip(1)
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    let mode = match parse_args(std::env::args_os()) {
+    let mode = match parse_args(clean_args) {
         Ok(m) => m,
         Err(err) => {
             let cli_err = CliError::usage(err, "run `audiophile-player help` for usage");
@@ -98,6 +101,47 @@ pub fn run_cli_main() -> ExitCode {
             after_track,
             as_json,
         } => finish_cli(lifecycle::run_restart_cli(flags, after_track, as_json)),
+        RunMode::Update { install, as_json } => {
+            finish_cli(update::run_update_cli(install, as_json))
+        }
+        RunMode::ApplyUpdateHelper {
+            setup_exe,
+            log_path,
+            handoff_path,
+            old_exe,
+            old_version,
+            tray,
+        } => {
+            let code = update::apply::run_setup_helper(
+                &setup_exe,
+                &log_path,
+                &handoff_path,
+                &old_exe,
+                &old_version,
+                tray,
+            );
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        RunMode::VerifyPortableUpdate {
+            old_exe,
+            target_exe,
+            expected_version,
+            old_version,
+            old_pid,
+            handoff_path,
+            tray,
+        } => {
+            let code = update::apply::run_portable_watchdog(
+                &old_exe,
+                &target_exe,
+                &expected_version,
+                &old_version,
+                old_pid,
+                &handoff_path,
+                tray,
+            );
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
         RunMode::Filters(cmd) => finish_cli(filters_cmd::run_filters_cli(cmd)),
         RunMode::Mcp => finish_cli(mcp::run_mcp_stdio()),
         RunMode::TrayAutostart { enable } => finish_cli(tray::run_tray_autostart_cli(enable)),
@@ -143,6 +187,7 @@ pub fn run_cli_main() -> ExitCode {
                 } => {
                     let startup_argv = tray::effective_startup_argv(&raw_argv, is_tray_launch);
                     if is_tray_launch {
+                        let upd_launch = update_launch.clone();
                         tray::run_tray_host(controller, move |ready_tx, _notifier| {
                             engine::run_random_music_player_for_tray(
                                 config_path,
@@ -163,10 +208,11 @@ pub fn run_cli_main() -> ExitCode {
                                 startup_argv,
                                 controller,
                                 ready_tx,
+                                upd_launch,
                             )
                         })
                     } else {
-                        engine::run_random_music_player(
+                        engine::run_random_music_player_with_update(
                             config_path,
                             music_dir,
                             device_filter,
@@ -184,6 +230,7 @@ pub fn run_cli_main() -> ExitCode {
                             ultimate_override,
                             startup_argv,
                             controller,
+                            update_launch,
                         )
                     }
                 }

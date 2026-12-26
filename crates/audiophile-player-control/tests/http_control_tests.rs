@@ -2360,6 +2360,68 @@ impl audiophile_player_control::state::ControlBackend for StubBackend {
             ("truncated", JsonValue::from(false)),
         ]))
     }
+
+    fn update_get(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.update/1")),
+            ("state", JsonValue::from("available")),
+            ("current", JsonValue::from("0.6.1")),
+            (
+                "latest",
+                JsonValue::obj(vec![
+                    ("version", JsonValue::from("0.7.0")),
+                    (
+                        "notes",
+                        JsonValue::Array(vec![JsonValue::from("Bug fixes")]),
+                    ),
+                ]),
+            ),
+            ("install_kind", JsonValue::from("setup")),
+            (
+                "release_url",
+                JsonValue::from(
+                    "https://github.com/androxylo/audiophile_player/releases/tag/v0.7.0",
+                ),
+            ),
+            (
+                "releases_url",
+                JsonValue::from("https://github.com/androxylo/audiophile_player/releases"),
+            ),
+            ("progress", JsonValue::Null),
+            ("error_code", JsonValue::Null),
+            ("last_check_unix_s", JsonValue::from(1_798_200_000u64)),
+            ("dismissed", JsonValue::Null),
+            ("command", JsonValue::Null),
+            ("check_enabled", JsonValue::from(true)),
+        ]))
+    }
+
+    fn update_check(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        self.update_get()
+    }
+
+    fn update_install(
+        &self,
+        body: &JsonValue,
+    ) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        if body.get("version").and_then(JsonValue::as_str) != Some("0.7.0") {
+            return Err(audiophile_player_control::state::BackendError::conflict(
+                "version mismatch",
+            ));
+        }
+        self.update_get()
+    }
+
+    fn update_cancel(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        self.update_get()
+    }
+
+    fn update_dismiss(
+        &self,
+        _body: &JsonValue,
+    ) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        self.update_get()
+    }
 }
 
 #[test]
@@ -3245,4 +3307,122 @@ fn rich_status_queue_art_and_play_start_file_token() {
     server.shutdown();
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside_root);
+}
+
+#[test]
+fn update_routes_session_handoff_and_sha256_vectors() {
+    use audiophile_player_control::state::sha256_hex;
+
+    // FIPS 180-4 SHA-256 test vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    let dir = make_temp_music_dir("update_api");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.attach_backend(StubBackend::new("rev-1"));
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.set_updated_from(Some("0.6.1".to_string()));
+    shared.set_update_status(Some(JsonValue::obj(vec![
+        ("state", JsonValue::from("available")),
+        ("current", JsonValue::from("0.6.1")),
+        ("latest", JsonValue::from("0.7.0")),
+    ])));
+
+    // Seed a session hash simulating an ACL'd session handoff from the prior binary.
+    let handoff_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let handoff_hash = sha256_hex(handoff_token.as_bytes());
+    shared.seed_session_hashes(vec![handoff_hash.clone()]);
+    assert!(shared.verify_session_token(handoff_token));
+    assert!(!shared.verify_session_token("wrong-session"));
+    assert!(shared.active_session_hashes().contains(&handoff_hash));
+
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+
+    let status_resp = bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, "");
+    assert!(status_resp.starts_with("HTTP/1.1 200 OK"), "{status_resp}");
+    let st_json = parse_json_body(&status_resp);
+    assert_eq!(
+        st_json.get("updated_from").and_then(JsonValue::as_str),
+        Some("0.6.1")
+    );
+    assert_eq!(
+        st_json
+            .get("update")
+            .and_then(|u| u.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("available")
+    );
+
+    let upd_get = bearer_req(addr, "GET", "/api/v1/update", TEST_TOKEN, "");
+    assert!(upd_get.starts_with("HTTP/1.1 200 OK"), "{upd_get}");
+    let upd_json = parse_json_body(&upd_get);
+    assert_eq!(
+        upd_json.get("schema").and_then(JsonValue::as_str),
+        Some("ap.update/1")
+    );
+    assert_eq!(
+        upd_json
+            .get("latest")
+            .and_then(|l| l.get("version"))
+            .and_then(JsonValue::as_str),
+        Some("0.7.0")
+    );
+
+    // Cookie from handoff can hit GET /api/v1/update directly.
+    let cookie_name = format!("ap_session_{}", addr.port());
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/v1/update HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_name}={handoff_token}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut cookie_resp = String::new();
+    stream.read_to_string(&mut cookie_resp).unwrap();
+    assert!(cookie_resp.starts_with("HTTP/1.1 200 OK"), "{cookie_resp}");
+
+    // Install rejects mismatched version with 409 conflict, accepts matching version.
+    let mismatch = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/update/install",
+        TEST_TOKEN,
+        r#"{"version":"0.6.9","when":"now"}"#,
+    );
+    assert_error_envelope(&mismatch, "HTTP/1.1 409 Conflict", "conflict");
+
+    let ok_install = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/update/install",
+        TEST_TOKEN,
+        r#"{"version":"0.7.0","when":"now"}"#,
+    );
+    assert!(ok_install.starts_with("HTTP/1.1 200 OK"), "{ok_install}");
+
+    for route in [
+        "/api/v1/update/check",
+        "/api/v1/update/cancel",
+        "/api/v1/update/dismiss",
+    ] {
+        let r = bearer_req(addr, "POST", route, TEST_TOKEN, "{}");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{route}: {r}");
+    }
+
+    // Non-object JSON body on install/dismiss returns 400.
+    let bad_body = bearer_req(addr, "POST", "/api/v1/update/install", TEST_TOKEN, "[]");
+    assert_error_envelope(&bad_body, "HTTP/1.1 400 Bad Request", "bad_request");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
 }

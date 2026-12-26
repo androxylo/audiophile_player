@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use audiophile_player_control::server::{fs_volume_key, run_fs_op_bounded_for_key};
@@ -267,13 +267,14 @@ impl DeviceListCache {
     }
 }
 
-/// Backend implementing `/api/v1/settings`, `/api/v1/devices`, `/api/v1/folders`, and
-/// `/api/v1/engine/restart`.
+/// Backend implementing `/api/v1/settings`, `/api/v1/devices`, `/api/v1/folders`,
+/// `/api/v1/update*`, and `/api/v1/engine/restart`.
 pub struct EngineControlBackend {
     config_path: Option<PathBuf>,
     locked: CliLockedFields,
     cli_effective: CliEffectiveSnapshot,
     supervisor: Arc<dyn EngineSupervisorHooks>,
+    update_manager: RwLock<Option<Arc<crate::update::UpdateManager>>>,
     write_lock: Mutex<()>,
     device_cache: Mutex<DeviceListCache>,
     #[cfg(test)]
@@ -296,6 +297,7 @@ impl EngineControlBackend {
             locked,
             cli_effective,
             supervisor,
+            update_manager: RwLock::new(None),
             write_lock: Mutex::new(()),
             device_cache: Mutex::new(DeviceListCache::default()),
             #[cfg(test)]
@@ -305,6 +307,21 @@ impl EngineControlBackend {
             #[cfg(test)]
             test_devices: None,
         }
+    }
+
+    pub fn set_update_manager(&self, mgr: Arc<crate::update::UpdateManager>) {
+        *self
+            .update_manager
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(mgr);
+    }
+
+    fn update_manager(&self) -> Result<Arc<crate::update::UpdateManager>, BackendError> {
+        self.update_manager
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| BackendError::not_found("updater not initialized"))
     }
 
     #[cfg(test)]
@@ -320,6 +337,7 @@ impl EngineControlBackend {
             locked,
             cli_effective,
             supervisor,
+            update_manager: RwLock::new(None),
             write_lock: Mutex::new(()),
             device_cache: Mutex::new(DeviceListCache::default()),
             test_autostart: Mutex::new(false),
@@ -1041,7 +1059,7 @@ impl ControlBackend for EngineControlBackend {
             ),
             (
                 "install_kind",
-                JsonValue::from(crate::diag::detect_install_kind()),
+                JsonValue::from(crate::update::detect_install_kind().as_str()),
             ),
             ("values", self.build_values_json(&cfg)),
             ("choices", Self::build_choices_json()),
@@ -1371,6 +1389,11 @@ impl ControlBackend for EngineControlBackend {
             }
             if key == "update_check" {
                 hot_applied.push(key.clone());
+                if let ValidatedValue::Bool(enabled) = val
+                    && let Ok(mgr) = self.update_manager()
+                {
+                    mgr.set_check_enabled(*enabled);
+                }
             }
             let Some(cfg_key) = field_config_key(key) else {
                 continue;
@@ -1593,6 +1616,26 @@ impl ControlBackend for EngineControlBackend {
             ("flac_here", JsonValue::from(listing.flac_here)),
             ("truncated", JsonValue::from(listing.truncated)),
         ]))
+    }
+
+    fn update_get(&self) -> Result<JsonValue, BackendError> {
+        Ok(self.update_manager()?.api_get())
+    }
+
+    fn update_check(&self) -> Result<JsonValue, BackendError> {
+        Ok(self.update_manager()?.start_check())
+    }
+
+    fn update_install(&self, body: &JsonValue) -> Result<JsonValue, BackendError> {
+        self.update_manager()?.start_install(body)
+    }
+
+    fn update_cancel(&self) -> Result<JsonValue, BackendError> {
+        Ok(self.update_manager()?.cancel())
+    }
+
+    fn update_dismiss(&self, body: &JsonValue) -> Result<JsonValue, BackendError> {
+        self.update_manager()?.dismiss(body)
     }
 }
 
