@@ -10,6 +10,7 @@ param(
     [string]$Ref = 'main',
     [switch]$Binary,
     [switch]$SkipAttestation,
+    [switch]$RequireAttestation,
     [switch]$NonInteractive,
     [switch]$WhatIf,
     [switch]$SkipShortcuts,
@@ -284,31 +285,57 @@ if (-not $Binary) {
         $zipSha = $actualHash
         Write-Ok "SHA-256 verified: $zipSha"
 
-        # Review #10 OD7: fail closed on missing GitHub provenance attestation in -Binary mode
-        # unless the caller explicitly passes -SkipAttestation (relying on SHA-256 only).
-        if (-not $SkipAttestation) {
-            if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
-                Fail "GitHub CLI ('gh') is required to verify build provenance attestation in -Binary mode. Install 'gh' and run 'gh auth login', omit -Binary to build from source, or pass -SkipAttestation to rely on SHA-256 only." 40
+        # Optional Minisign 2.x verification when `minisign` is on PATH and the release publishes SHA256SUMS.minisig.
+        $minisigAsset = $rel.assets | Where-Object { $_.name -eq 'SHA256SUMS.minisig' } | Select-Object -First 1
+        if ($minisigAsset -and $shaAsset.name -eq 'SHA256SUMS' -and (Get-Command minisign -ErrorAction SilentlyContinue)) {
+            $sigFile = Join-Path $tmpDir 'SHA256SUMS.minisig'
+            Invoke-WebRequest -Uri $minisigAsset.browser_download_url -OutFile $sigFile
+            $pubkeys = @(
+                'U0yWMnE4SjzOYoNnb5Iii84ZYMlUwtAdSyiNmZ4sIO+hpJjqgYIJ6b3X',
+                'U0y/xYGt2Mjh1R1Kod8VvcJacSLtm5fCpQUdqAx8V7wEBbqStU3Y/1g+'
+            )
+            $sigOk = $false
+            foreach ($pk in $pubkeys) {
+                & minisign -V -P $pk -m $shaFile -x $sigFile 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) { $sigOk = $true; break }
             }
-            $ghAuthed = [bool]($env:GH_TOKEN -or $env:GITHUB_TOKEN)
-            if (-not $ghAuthed) {
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try {
-                    & gh auth status 2>$null | Out-Null
-                    $ghAuthed = ($LASTEXITCODE -eq 0)
-                } finally {
-                    $ErrorActionPreference = $prevEap
+            if (-not $sigOk) {
+                Fail 'Minisign signature verification FAILED for SHA256SUMS!' 40
+            }
+            Write-Ok 'Minisign 2.x signature verified for SHA256SUMS.'
+        }
+
+        # R12: verify GitHub build provenance attestation automatically whenever `gh` is installed
+        # and authenticated. Only fail closed on missing/unauthenticated `gh` if -RequireAttestation
+        # is explicitly passed; if `gh` runs and verification fails, always fail closed (exit 40).
+        if (-not $SkipAttestation) {
+            $hasGh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+            $ghAuthed = $false
+            if ($hasGh) {
+                $ghAuthed = [bool]($env:GH_TOKEN -or $env:GITHUB_TOKEN)
+                if (-not $ghAuthed) {
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    try {
+                        & gh auth status 2>$null | Out-Null
+                        $ghAuthed = ($LASTEXITCODE -eq 0)
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
                 }
             }
-            if (-not $ghAuthed) {
-                Fail "GitHub CLI ('gh') is not authenticated (run 'gh auth login') so build provenance attestation cannot be verified. Authenticate 'gh', omit -Binary to build from source, or pass -SkipAttestation to rely on SHA-256 only." 40
+            if (-not $hasGh -or -not $ghAuthed) {
+                if ($RequireAttestation) {
+                    Fail "GitHub CLI ('gh') is missing or not authenticated and -RequireAttestation was set. Install 'gh' and run 'gh auth login', omit -RequireAttestation to rely on SHA-256 over TLS, or omit -Binary to build from source." 40
+                }
+                Write-Warn 'SHA-256 verified against SHA256SUMS over TLS. Skipping GitHub provenance attestation because gh CLI is not installed or authenticated (pass -RequireAttestation to enforce it).'
+            } else {
+                & gh attestation verify $zipFile --repo $RepoSlug
+                if ($LASTEXITCODE -ne 0) {
+                    Fail 'GitHub build provenance attestation verification FAILED.' 40
+                }
+                Write-Ok 'GitHub build provenance attestation verified.'
             }
-            & gh attestation verify $zipFile --repo $RepoSlug
-            if ($LASTEXITCODE -ne 0) {
-                Fail 'GitHub build provenance attestation verification FAILED.' 40
-            }
-            Write-Ok 'GitHub build provenance attestation verified.'
         } else {
             Write-Warn 'Skipping GitHub build provenance attestation (-SkipAttestation explicitly set; SHA-256 verified).'
         }

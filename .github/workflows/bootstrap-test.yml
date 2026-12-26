@@ -70,18 +70,28 @@ jobs:
         shell: pwsh
         run: |
           cargo test --release --workspace --locked -- --skip hardware_live --skip live_wdm_ks --skip plays_random_flac_from_user_music
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --bin audiophile-player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test CLI JSON surfaces
         shell: pwsh
         run: |
-          $ver = .\target\release\audiophile-player.exe --version --json | ConvertFrom-Json
+          $verRaw = .\target\release\audiophile-player.exe --version --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver = $verRaw | ConvertFrom-Json
           if ($ver.schema -ne 'ap.version/1') { throw "Unexpected version schema: $($ver.schema)" }
-          $help = .\target\release\audiophile-player.exe help --json | ConvertFrom-Json
+          $helpRaw = .\target\release\audiophile-player.exe help --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $help = $helpRaw | ConvertFrom-Json
           if ($help.schema -ne 'ap.cli_spec/1') { throw "Unexpected help schema: $($help.schema)" }
-          $cfg = .\target\release\audiophile-player.exe config show --json | ConvertFrom-Json
+          $cfgRaw = .\target\release\audiophile-player.exe config show --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cfg = $cfgRaw | ConvertFrom-Json
           if ($cfg.schema -ne 'ap.config/1') { throw "Unexpected config schema: $($cfg.schema)" }
-          $devs = .\target\release\audiophile-player.exe devices --json | ConvertFrom-Json
+          $devsRaw = .\target\release\audiophile-player.exe devices --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $devs = $devsRaw | ConvertFrom-Json
           if ($devs.schema -ne 'ap.devices/1') { throw "Unexpected devices schema: $($devs.schema)" }
           # doctor exits 0 (all checks ok) or 1 (blocking error such as no USB DAC on headless CI runners)
           $docRaw = .\target\release\audiophile-player.exe doctor --json

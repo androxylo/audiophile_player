@@ -29,11 +29,18 @@
   #error "AP_STAGE_DIR environment variable must be set to the extracted app-only zip folder"
 #endif
 
+#define DashPos Pos("-", AppVer)
+#if DashPos > 0
+  #define AppVerNum Copy(AppVer, 1, DashPos - 1)
+#else
+  #define AppVerNum AppVer
+#endif
+
 [Setup]
 AppId={{D2873042-3D63-4A0B-B004-76820367986C}
 AppName=Audiophile Player
 AppVersion={#AppVer}
-VersionInfoVersion={#AppVer}
+VersionInfoVersion={#AppVerNum}
 AppVerName=Audiophile Player {#AppVer}
 AppPublisher=androxylo
 AppPublisherURL=https://github.com/androxylo/audiophile_player
@@ -60,7 +67,7 @@ SolidCompression=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-ConfirmUninstall=Are you sure you want to remove %1?%n%nYour music library and settings in %%APPDATA%%\audiophile-player will be kept in place.
+ConfirmUninstall=Are you sure you want to remove %1?%n%nYour music library, settings (%%APPDATA%%\audiophile-player), and logs (%%LOCALAPPDATA%%\audiophile-player) will be kept in place.
 
 [Files]
 Source: "{#Stage}\audiophile-player.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -91,6 +98,9 @@ Filename: "{app}\audiophile-player.exe"; Parameters: "config set device {code:De
 Filename: "{app}\audiophile-player.exe"; Parameters: "config unset device"; Flags: runasoriginaluser runhidden; Check: ShouldUnsetDevice
 Filename: "{app}\audiophile-player.exe"; Parameters: "--tray-autostart on"; Flags: runasoriginaluser runhidden; Check: ShouldEnableAutostart
 Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"; Description: "Launch Audiophile Player"; Flags: postinstall nowait skipifsilent runasoriginaluser
+; B11: silent upgrades (e.g. winget or manual /VERYSILENT) relaunch the tray unless /NORELAUNCH is passed
+; (the built-in update helper passes /NORELAUNCH and relaunches with --after-update & --session-handoff).
+Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"; Flags: nowait runasoriginaluser; Check: ShouldSilentRelaunch
 
 [UninstallRun]
 Filename: "{app}\audiophile-player.exe"; Parameters: "stop --when now"; Flags: runhidden; RunOnceId: "StopPlayer"
@@ -101,6 +111,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 var
   MusicDirPage: TInputDirWizardPage;
   DacPage: TInputOptionWizardPage;
+  DacRefreshBtn: TNewButton;
   DacNames: TArrayOfString;
   TempExeExtracted: Boolean;
   TempExePath: String;
@@ -113,6 +124,26 @@ var
   SavedConfigIdx: Integer;
   DeviceWriteRequested: Boolean;
   DeviceUnsetRequested: Boolean;
+
+function CmdLineParamExists(const Param: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), Param) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function ShouldSilentRelaunch: Boolean;
+begin
+  Result := WizardSilent and (not CmdLineParamExists('/NORELAUNCH'));
+end;
 
 function EnsureTempExe: Boolean;
 begin
@@ -139,13 +170,14 @@ begin
   Result := '"' + Esc + '"';
 end;
 
-function RunTempExeCapture(const Args: String; var Lines: TArrayOfString): Boolean;
+function RunTempExeCaptureWithCode(const Args: String; var Lines: TArrayOfString; var ExitCode: Integer): Boolean;
 var
   OutFile: String;
   ResultCode: Integer;
   Output: TExecOutput;
 begin
   Result := False;
+  ExitCode := -1;
   SetArrayLength(Lines, 0);
   if not EnsureTempExe then
     Exit;
@@ -164,10 +196,16 @@ begin
       ResultCode
     ) then
     begin
+      ExitCode := ResultCode;
       if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
       begin
         DeleteFile(OutFile);
         Result := True;
+        Exit;
+      end;
+      if ResultCode = 4 then
+      begin
+        DeleteFile(OutFile);
         Exit;
       end;
     end;
@@ -178,11 +216,104 @@ begin
   try
     if ExecAndCaptureOutput(TempExePath, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
     begin
+      ExitCode := ResultCode;
       if (ResultCode = 0) and (not Output.Error) then
       begin
         Lines := Output.StdOut;
         Result := True;
       end;
+    end;
+  except
+  end;
+end;
+
+function RunTempExeCapture(const Args: String; var Lines: TArrayOfString): Boolean;
+var
+  ExitCode: Integer;
+begin
+  Result := RunTempExeCaptureWithCode(Args, Lines, ExitCode);
+end;
+
+function DetectOriginalUserMusicDir: String;
+var
+  OutFile: String;
+  ResultCode: Integer;
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  // Resolve Windows Known Folder FOLDERID_Music as the original non-elevated user so OneDrive
+  // Known Folder Move redirects (e.g. %USERPROFILE%\OneDrive\Music) are detected accurately.
+  OutFile := ExpandConstant('{tmp}\ap-musicdir.out');
+  DeleteFile(OutFile);
+  try
+    if ExecAsOriginalUser(
+      'powershell.exe',
+      '-NoProfile -NonInteractive -Command "[Environment]::GetFolderPath(''MyMusic'') | Set-Content -LiteralPath ''' + OutFile + ''' -Encoding UTF8"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
+      begin
+        if GetArrayLength(Lines) > 0 then
+          Result := Trim(Lines[0]);
+      end;
+    end;
+  except
+  end;
+  DeleteFile(OutFile);
+  if Result = '' then
+    Result := Trim(ExpandConstant('{usermusic}'));
+  if Result = '' then
+    Result := AddBackslash(DetectOriginalUserProfile) + 'Music';
+end;
+
+function DirExistsAsOriginalUser(const Dir: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  // Elevated Setup cannot see mapped network drives (e.g. Z:\Music); probe as original user first.
+  try
+    if ExecAsOriginalUser(
+      ExpandConstant('{cmd}'),
+      '/D /C if exist "' + Dir + '\NUL" (exit 0) else (exit 1)',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      Result := (ResultCode = 0);
+      Exit;
+    end;
+  except
+  end;
+  Result := DirExists(Dir);
+end;
+
+function DirHasAnyFlacBounded(const Dir: String): Boolean;
+var
+  ResultCode: Integer;
+  EscDir: String;
+begin
+  // Quick bounded check (depth <= 2, max 40 subdirs) as the original user so non-FLAC folders
+  // get a helpful warning without stalling on huge libraries or slow NAS shares.
+  Result := True;
+  EscDir := Dir;
+  StringChangeEx(EscDir, '''', '''''', True);
+  try
+    if ExecAsOriginalUser(
+      'powershell.exe',
+      '-NoProfile -NonInteractive -Command "$p=''' + EscDir + '''; $hit = Get-ChildItem -LiteralPath $p -File -Filter *.flac -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $hit) { $hit = Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue | Select-Object -First 40 | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -Filter *.flac -ErrorAction SilentlyContinue | Select-Object -First 1 } | Select-Object -First 1 }; if ($hit) { exit 0 } else { exit 1 }"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      Result := (ResultCode = 0);
     end;
   except
   end;
@@ -283,13 +414,35 @@ end;
 procedure LoadExistingConfig;
 var
   Lines: TArrayOfString;
+  ExitCode: Integer;
+  ResultCode: Integer;
 begin
   ExistingMusicDir := '';
   ExistingDevice := '';
-  if RunTempExeCapture('config show --json', Lines) then
+  if RunTempExeCaptureWithCode('config show --json', Lines, ExitCode) then
   begin
     ExistingMusicDir := Trim(JsonConfigEntryValue(Lines, 'player.music_dir'));
     ExistingDevice := Trim(JsonConfigEntryValue(Lines, 'player.device'));
+  end
+  else if (ExitCode = 4) and (not WizardSilent) then
+  begin
+    // B6: damaged config.toml — offer safe backup & reset instead of failing silently later.
+    if MsgBox(
+      'Your existing settings file (%APPDATA%\audiophile-player\config.toml) has a syntax error and cannot be read.' + #13#10#13#10 +
+      'Back it up to config.toml.broken and start with fresh settings?',
+      mbError,
+      MB_YESNO or MB_DEFBUTTON1
+    ) = IDYES then
+    begin
+      ExecAsOriginalUser(
+        ExpandConstant('{cmd}'),
+        '/D /C move /Y "%APPDATA%\audiophile-player\config.toml" "%APPDATA%\audiophile-player\config.toml.broken"',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+    end;
   end;
 end;
 
@@ -305,7 +458,7 @@ begin
     Result := ExistingMusicDir;
     Exit;
   end;
-  Result := AddBackslash(DetectOriginalUserProfile) + 'Music';
+  Result := DetectOriginalUserMusicDir;
 end;
 
 procedure PopulateDacPage;
@@ -352,7 +505,7 @@ begin
         Continue;
       LabelText := CleanName;
       if IsAuto then
-        LabelText := CleanName + ' (auto-selected)';
+        LabelText := CleanName + ' (will be used automatically)';
       SetArrayLength(DacNames, GetArrayLength(DacNames) + 1);
       DacNames[GetArrayLength(DacNames) - 1] := CleanName;
       DacPage.Add(LabelText);
@@ -392,6 +545,8 @@ begin
       ExactMatchIdx := SavedConfigIdx;
   end;
 
+  // B1: default to index 0 ("Automatic (recommended)") whenever there is no saved/param device
+  // so pressing Next never silently pins a single device.
   if DeviceUnsetRequested then
     SelectedIdx := 0
   else if ExactMatchIdx >= 0 then
@@ -399,17 +554,22 @@ begin
   else if SubstrMatchIdx >= 0 then
     SelectedIdx := SubstrMatchIdx
   else
-    SelectedIdx := AutoIdx;
+    SelectedIdx := 0;
 
   if GetArrayLength(DacNames) = 1 then
     DacPage.SubCaptionLabel.Caption :=
-      'No DAC found. Plug it in and switch it on, then press Back and Next to refresh. You can also continue with Automatic.'
+      'No DAC found. Plug it in and switch it on, then click Refresh list. You can also continue with Automatic.'
   else
     DacPage.SubCaptionLabel.Caption :=
       'Choose your output DAC, or leave Automatic selected:';
 
   DacPage.SelectedValueIndex := SelectedIdx;
   DacPage.CheckListBox.Refresh;
+end;
+
+procedure OnDacRefreshClick(Sender: TObject);
+begin
+  PopulateDacPage;
 end;
 
 procedure InitializeWizard;
@@ -445,6 +605,15 @@ begin
     True,
     False
   );
+  DacPage.CheckListBox.Height := DacPage.CheckListBox.Height - ScaleY(34);
+  DacRefreshBtn := TNewButton.Create(DacPage);
+  DacRefreshBtn.Parent := DacPage.Surface;
+  DacRefreshBtn.Caption := 'Refresh list';
+  DacRefreshBtn.Left := DacPage.CheckListBox.Left;
+  DacRefreshBtn.Top := DacPage.CheckListBox.Top + DacPage.CheckListBox.Height + ScaleY(8);
+  DacRefreshBtn.Width := ScaleX(110);
+  DacRefreshBtn.Height := ScaleY(24);
+  DacRefreshBtn.OnClick := @OnDacRefreshClick;
   if not WizardSilent then
     PopulateDacPage;
 end;
@@ -469,12 +638,24 @@ begin
   if (MusicDirPage <> nil) and (CurPageID = MusicDirPage.ID) then
   begin
     Dir := Trim(MusicDirPage.Values[0]);
-    if (Dir <> '') and (not DirExists(Dir)) then
+    if (Dir <> '') and (not DirExistsAsOriginalUser(Dir)) then
     begin
       if MsgBox(
-        'The folder "' + Dir + '" does not exist yet.' + #13#10#13#10 + 'Use it anyway?',
+        'The folder "' + Dir + '" does not exist yet (for network shares, \\server\share paths work most reliably).' + #13#10#13#10 + 'Use it anyway?',
         mbConfirmation,
         MB_YESNO or MB_DEFBUTTON2
+      ) = IDNO then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else if (Dir <> '') and (not DirHasAnyFlacBounded(Dir)) then
+    begin
+      if MsgBox(
+        'No FLAC files were found in "' + Dir + '". Audiophile Player plays FLAC files only.' + #13#10#13#10 + 'Use this folder anyway?',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON1
       ) = IDNO then
       begin
         Result := False;

@@ -200,6 +200,7 @@ fn evaluate_firewall_rules(
     rules: &[(bool, String, String)],
     current_exe: &Path,
     install_kind: &str,
+    upnp_enabled: bool,
 ) -> DoctorCheck {
     if rules.is_empty() {
         if install_kind == "setup" {
@@ -211,9 +212,21 @@ fn evaluate_firewall_rules(
                 "Re-run Audiophile Player Setup to restore the Private-only firewall rule",
             );
         }
+        if upnp_enabled {
+            return DoctorCheck::fail(
+                "firewall_rule",
+                "warn",
+                format!("no Private-only firewall rule for {install_kind} copy (UPnP enabled)"),
+                "Portable, Scoop, winget, and Cargo copies do not add a Windows Firewall rule automatically, so phone UPnP apps may not discover the player",
+                format!(
+                    "Run in an elevated PowerShell: netsh advfirewall firewall add rule name=\"Audiophile Player\" dir=in action=allow program=\"{}\" profile=private enable=yes",
+                    current_exe.display()
+                ),
+            );
+        }
         return DoctorCheck::pass(
             "firewall_rule",
-            "rule 'Audiophile Player' not installed (Setup creates a Private-only rule automatically)",
+            "rule 'Audiophile Player' not installed (UPnP disabled)",
         );
     }
     let cur_key = normalize_win_path_key(current_exe);
@@ -1048,6 +1061,10 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
 
     // 8. Windows network profile, Private-only firewall rule, and tray autostart (read-only).
     let install_kind = detect_install_kind();
+    let upnp_enabled = loaded_cfg
+        .as_ref()
+        .ok()
+        .is_none_or(|c| c.config.upnp.enabled);
     let cur_exe = std::env::current_exe().ok();
     #[cfg(windows)]
     {
@@ -1055,7 +1072,12 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
             WindowsNetQuery::Ok { profiles, rules } => {
                 checks.push(evaluate_network_profiles(&profiles));
                 if let Some(ref exe) = cur_exe {
-                    checks.push(evaluate_firewall_rules(&rules, exe, install_kind));
+                    checks.push(evaluate_firewall_rules(
+                        &rules,
+                        exe,
+                        install_kind,
+                        upnp_enabled,
+                    ));
                 }
             }
             WindowsNetQuery::TimedOut => {
@@ -1533,15 +1555,25 @@ mod tests {
         );
 
         let exe = Path::new(r"C:\Program Files\Audiophile Player\audiophile-player.exe");
-        let missing_setup = evaluate_firewall_rules(&[], exe, "setup");
+        let missing_setup = evaluate_firewall_rules(&[], exe, "setup", true);
         assert!(!missing_setup.ok);
         assert_eq!(missing_setup.severity, "warn");
-        let missing_src = evaluate_firewall_rules(&[], exe, "source");
+        let missing_portable_upnp = evaluate_firewall_rules(&[], exe, "portable", true);
+        assert!(!missing_portable_upnp.ok);
+        assert_eq!(missing_portable_upnp.severity, "warn");
+        assert!(
+            missing_portable_upnp
+                .fix
+                .as_deref()
+                .is_some_and(|h| h.contains("netsh advfirewall") && h.contains("profile=private"))
+        );
+        let missing_src = evaluate_firewall_rules(&[], exe, "source", false);
         assert!(missing_src.ok);
         let match_priv = evaluate_firewall_rules(
             &[(true, "Private".to_string(), exe.display().to_string())],
             exe,
             "setup",
+            true,
         );
         assert!(match_priv.ok);
         let mismatch = evaluate_firewall_rules(
@@ -1552,6 +1584,7 @@ mod tests {
             )],
             exe,
             "setup",
+            true,
         );
         assert!(!mismatch.ok);
         let public_fw = evaluate_firewall_rules(
@@ -1562,6 +1595,7 @@ mod tests {
             )],
             exe,
             "setup",
+            true,
         );
         assert!(!public_fw.ok);
 
@@ -1570,6 +1604,7 @@ mod tests {
             &[(false, "Private".to_string(), exe.display().to_string())],
             exe,
             "setup",
+            true,
         );
         assert!(!disabled_match.ok);
         assert_eq!(disabled_match.severity, "warn");
@@ -1579,6 +1614,7 @@ mod tests {
             &[(true, "Any".to_string(), exe.display().to_string())],
             exe,
             "setup",
+            true,
         );
         assert!(!any_fw.ok);
         assert!(any_fw.detail.contains("Any"));
@@ -1596,6 +1632,7 @@ mod tests {
             ],
             exe,
             "setup",
+            true,
         );
         assert!(multi_ok.ok);
         let multi_bad = evaluate_firewall_rules(
@@ -1609,6 +1646,7 @@ mod tests {
             ],
             exe,
             "setup",
+            true,
         );
         assert!(!multi_bad.ok);
 

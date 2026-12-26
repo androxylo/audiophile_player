@@ -10,17 +10,19 @@ on:
       - 'crates/**'
       - 'tests/**'
       - 'installer/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
   pull_request:
     paths:
       - 'crates/**'
       - 'tests/**'
       - 'installer/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
@@ -92,3 +94,38 @@ jobs:
           name: ci-null-test-reports
           path: target/null-test/*.yaml
           if-no-files-found: ignore
+
+  webui-cdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run headless Chrome CDP Web UI suite (demo + mock + mock v2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME="$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)"
+          if [ -z "$CHROME" ]; then
+            echo "Chrome/Chromium not found on runner" >&2
+            exit 1
+          fi
+          export CHROME
+          node --version
+          ASSETS="$PWD/crates/audiophile-player-control/assets"
+          SHOTS="$RUNNER_TEMP/ap-cdp-shots"
+          mkdir -p "$SHOTS"
+          node scripts/webui-tests/mock-server.js "$ASSETS" 8765 &
+          M1=$!
+          node scripts/webui-tests/mock-server.js "$ASSETS" 8766 v2 &
+          M2=$!
+          trap 'kill "$M1" "$M2" 2>/dev/null || true' EXIT
+          sleep 1
+          node scripts/webui-tests/cdp-check.js \
+            "file://$ASSETS/index.html?demo=1" \
+            "http://127.0.0.1:8765/" \
+            "$SHOTS" \
+            "http://127.0.0.1:8766/"

@@ -7,7 +7,7 @@
 #       audiophile-player.exe, audiophile-player.example.toml, README.md, LICENSE,
 #       THIRD-PARTY-LICENSES.txt, docs\, assets\, scripts\ (zero kernel .sys files)
 #   - Standalone opt-in driver zip (-DriverOnly):
-#       dist\audiophile-player-driver-v<ver>-win-x64.zip (+ .sha256)
+#       dist\ADVANCED-tidal-kernel-driver-v<ver>-win-x64.zip (+ .sha256)
 #       ap_exclusive_audio.sys (UNSIGNED), ap_exclusive_audio.inf, ap_exclusive_audio.cat (UNSIGNED),
 #       SHA256SUMS, LICENSE, NOTICE, README.md,
 #       install-driver.ps1 (embedded SHA-256 sums), update-driver.ps1, uninstall-driver.ps1
@@ -47,7 +47,7 @@ $distDir   = Join-Path $repoRoot "dist"
 $driverOut = Join-Path $distDir "driver-unsigned"
 
 $bundleName = if ($DriverOnly) {
-    "audiophile-player-driver-v$version-win-x64"
+    "ADVANCED-tidal-kernel-driver-v$version-win-x64"
 } else {
     "audiophile-player-v$version-win-x64"
 }

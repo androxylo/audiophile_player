@@ -23,6 +23,11 @@ on:
         type: boolean
         required: false
         default: false
+      allow_clobber:
+        description: 'Allow overwriting assets on an already-published (non-draft) GitHub Release'
+        type: boolean
+        required: false
+        default: false
 
 # Review #10 OD6 + OD8: least-privilege split — read-only build/test job with persist-credentials: false
 # separated from the privileged publish-release job; all tag/ref inputs passed via env: (zero interpolation).
@@ -31,13 +36,15 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
     permissions:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      minisign_pubkey: ${{ steps.meta.outputs.minisign_pubkey }}
       app_zip_name: ${{ steps.pkg.outputs.app_zip_name }}
       setup_exe_name: ${{ steps.pkg.outputs.setup_exe_name }}
       drv_zip_name: ${{ steps.pkg.outputs.drv_zip_name }}
@@ -52,12 +59,13 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Run workspace unit tests
+      - name: Run workspace unit tests (with verify feature)
         shell: pwsh
         run: |
-          cargo test --release --workspace --locked
+          cargo test --release --workspace --locked --features verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Determine release tag and version
+      - name: Determine release tag, version, prerelease flag, and embedded Minisign pubkey
         id: meta
         shell: pwsh
         env:
@@ -72,19 +80,28 @@ jobs:
           $tag = if ($env:REF_TYPE -eq "tag") { $env:REF_NAME }
                  elseif ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() }
                  else { "v$ver" }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
             throw "Invalid release tag format '$tag'"
           }
-          if ($tag -match '^v(\d+\.\d+\.\d+)$' -and $Matches[1] -ne $ver) {
-            throw "Release tag '$tag' does not match Cargo.toml version '$ver'"
+          $tagNum = $Matches[1]
+          if ($tagNum -ne $ver) {
+            throw "Release tag '$tag' (numeric '$tagNum') does not match Cargo.toml version '$ver'"
           }
+          $isPrerelease = if ($tag -match '-') { "true" } else { "false" }
           # Review #10 OD8: refuse to clobber an existing tag pointing to a different commit!
           $existingRef = & git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null
           if ($LASTEXITCODE -eq 0 -and $existingRef -and ($existingRef.Trim() -ne $env:HEAD_SHA)) {
             throw "Refusing to publish '$tag': existing tag points to $($existingRef.Trim()), not HEAD $($env:HEAD_SHA)"
           }
+          $keysRs = Get-Content -LiteralPath "crates\audiophile-player-engine\src\update\keys.rs" -Raw
+          if ($keysRs -notmatch '"(U0[A-Za-z0-9+/=]{50,})"') {
+            throw "Could not extract embedded primary Minisign public key from keys.rs"
+          }
+          $pubkey = $Matches[1]
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$ver"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "is_prerelease=$isPrerelease"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "minisign_pubkey=$pubkey"
 
       - name: Stage bootstrap.ps1 asset
         shell: pwsh
@@ -107,7 +124,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Driver release packaging failed with $LASTEXITCODE" }
 
           $appZip = Get-ChildItem dist\audiophile-player-v*-win-x64.zip | Where-Object { $_.Name -notmatch '-driver-' } | Select-Object -First 1
-          $drvZip = Get-ChildItem dist\audiophile-player-driver-v*-win-x64.zip | Select-Object -First 1
+          $drvZip = Get-ChildItem dist\ADVANCED-tidal-kernel-driver-v*-win-x64.zip | Select-Object -First 1
           if (-not $appZip) { throw "App release zip missing in dist\" }
           if (-not $drvZip) { throw "Driver release zip missing in dist\" }
 
@@ -194,11 +211,12 @@ jobs:
           $setupHash = (Get-FileHash -Algorithm SHA256 -Path $setupExe.FullName).Hash.ToLowerInvariant()
           "$setupHash  $($setupExe.Name)" | Set-Content -Encoding ASCII -NoNewline "$($setupExe.FullName).sha256"
 
-          # Silent install -> upgrade-in-place -> uninstall smoke test.
+          # Silent install -> upgrade-in-place -> uninstall smoke test (pass /NORELAUNCH so B11
+          # silent relaunch does not hold audiophile-player.exe open during uninstall verification).
           $smokeMusic = Join-Path $env:RUNNER_TEMP "ap-smoke-music"
           New-Item -ItemType Directory -Force -Path $smokeMusic | Out-Null
           $installLog = Join-Path $PWD "dist\install-smoke.log"
-          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=$installLog", "/MUSICDIR=$smokeMusic")
+          $instArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NORELAUNCH", "/SP-", "/LOG=$installLog", "/MUSICDIR=$smokeMusic")
           $p1 = Start-Process -FilePath $setupExe.FullName -ArgumentList $instArgs -Wait -PassThru
           if ($p1.ExitCode -ne 0) {
             Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
@@ -207,7 +225,9 @@ jobs:
 
           $installedExe = Join-Path $env:ProgramFiles "Audiophile Player\audiophile-player.exe"
           if (-not (Test-Path -LiteralPath $installedExe)) { throw "Installed exe missing: $installedExe" }
-          $verJson = (& $installedExe --version --json) | ConvertFrom-Json
+          $verRaw = & $installedExe --version --json
+          if ($LASTEXITCODE -ne 0) { throw "Installed --version failed with $LASTEXITCODE" }
+          $verJson = $verRaw | ConvertFrom-Json
           if ($verJson.version -ne $ver) { throw "Installed --version mismatch: $($verJson.version) != $ver" }
 
           $fwRule = Get-NetFirewallRule -DisplayName "Audiophile Player" -ErrorAction Stop
@@ -217,7 +237,9 @@ jobs:
           $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D2873042-3D63-4A0B-B004-76820367986C}_is1"
           if (-not (Test-Path -LiteralPath $uninstKey)) { throw "Uninstall registry key missing: $uninstKey" }
 
-          $cfgJson = (& $installedExe config show --json) | ConvertFrom-Json
+          $cfgRaw = & $installedExe config show --json
+          if ($LASTEXITCODE -ne 0) { throw "Installed config show failed with $LASTEXITCODE" }
+          $cfgJson = $cfgRaw | ConvertFrom-Json
           $musicEntry = $cfgJson.entries | Where-Object { $_.key -eq "player.music_dir" } | Select-Object -First 1
           if (-not $musicEntry -or $musicEntry.value -ne $smokeMusic) {
             Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
@@ -228,13 +250,15 @@ jobs:
           # /MUSICDIR= or /DEVICE= and confirm both player.music_dir and player.device survive untouched.
           & $installedExe config set device "Saved Smoke DAC"
           if ($LASTEXITCODE -ne 0) { throw "Failed setting pre-upgrade device" }
-          $upgradeArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=$installLog")
+          $upgradeArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NORELAUNCH", "/SP-", "/LOG=$installLog")
           $p2 = Start-Process -FilePath $setupExe.FullName -ArgumentList $upgradeArgs -Wait -PassThru
           if ($p2.ExitCode -ne 0) {
             Get-Content -LiteralPath $installLog -ErrorAction SilentlyContinue
             throw "Silent upgrade-in-place failed with $($p2.ExitCode)"
           }
-          $cfgAfter = (& $installedExe config show --json) | ConvertFrom-Json
+          $cfgAfterRaw = & $installedExe config show --json
+          if ($LASTEXITCODE -ne 0) { throw "Post-upgrade config show failed with $LASTEXITCODE" }
+          $cfgAfter = $cfgAfterRaw | ConvertFrom-Json
           $musicAfter = $cfgAfter.entries | Where-Object { $_.key -eq "player.music_dir" } | Select-Object -First 1
           $devAfter = $cfgAfter.entries | Where-Object { $_.key -eq "player.device" } | Select-Object -First 1
           if (-not $musicAfter -or $musicAfter.value -ne $smokeMusic) {
@@ -264,12 +288,18 @@ jobs:
           Remove-Item -Recurse -Force -LiteralPath $stageParent
           Remove-Item -Force -LiteralPath $installLog -ErrorAction SilentlyContinue
 
+          # A1: stable version-less "latest" copies alongside versioned assets.
+          $latestSetup = Join-Path "dist" "audiophile-player-setup-win-x64.exe"
+          $latestZip   = Join-Path "dist" "audiophile-player-win-x64.zip"
+          Copy-Item -Force -LiteralPath $setupExe.FullName -Destination $latestSetup
+          Copy-Item -Force -LiteralPath $appZip.FullName -Destination $latestZip
+
           $shaLines = New-Object System.Collections.Generic.List[string]
-          foreach ($f in @($setupExe, $appZip, $drvZip, (Get-Item dist\bootstrap.ps1))) {
+          foreach ($f in @($setupExe, (Get-Item -LiteralPath $latestSetup), $appZip, (Get-Item -LiteralPath $latestZip), $drvZip, (Get-Item -LiteralPath "dist\bootstrap.ps1"))) {
             $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
             $shaLines.Add("$h  $($f.Name)")
           }
-          Set-Content -LiteralPath dist\SHA256SUMS -Value ($shaLines -join "`n") -Encoding ASCII
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\SHA256SUMS"), ($shaLines -join "`n") + "`n", [System.Text.Encoding]::ASCII)
 
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "app_zip_name=$($appZip.Name)"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "setup_exe_name=$($setupExe.Name)"
@@ -286,8 +316,10 @@ jobs:
 
   publish-release:
     needs: build-and-test
-    runs-on: windows-latest
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-2025
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -305,7 +337,9 @@ jobs:
         with:
           subject-path: |
             dist/${{ needs.build-and-test.outputs.setup_exe_name }}
+            dist/audiophile-player-setup-win-x64.exe
             dist/${{ needs.build-and-test.outputs.app_zip_name }}
+            dist/audiophile-player-win-x64.zip
             dist/${{ needs.build-and-test.outputs.drv_zip_name }}
             dist/bootstrap.ps1
 
@@ -315,12 +349,17 @@ jobs:
         with:
           subject-path: dist/bootstrap.ps1
 
-      - name: Create or update GitHub Release
+      - name: Sign and verify SHA256SUMS with Minisign 2.x, then publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBKEY: ${{ needs.build-and-test.outputs.minisign_pubkey }}
           REL_TAG: ${{ needs.build-and-test.outputs.tag }}
           REL_VER: ${{ needs.build-and-test.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-test.outputs.is_prerelease }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber }}
           BUILT_BINARIES: ${{ needs.build-and-test.outputs.built_binaries }}
           SETUP_EXE_NAME: ${{ needs.build-and-test.outputs.setup_exe_name }}
           APP_ZIP_NAME: ${{ needs.build-and-test.outputs.app_zip_name }}
@@ -329,6 +368,19 @@ jobs:
           $tag = $env:REL_TAG
           $ver = $env:REL_VER
           $repo = $env:GITHUB_REPOSITORY
+          $isPre = ($env:IS_PRERELEASE -eq "true")
+          $allowClobber = ($env:ALLOW_CLOBBER -eq "true")
+
+          # R5: refuse to clobber an already-published (non-draft) release unless explicitly requested.
+          $existingJson = & gh release view $tag --repo $repo --json isDraft 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0 -and $existingJson)
+          if ($releaseExists) {
+            $existingInfo = $existingJson | ConvertFrom-Json
+            if (-not $existingInfo.isDraft -and -not $allowClobber) {
+              throw "Release $tag already exists and allow_clobber is false. Bump the patch version instead of overwriting published assets."
+            }
+          }
+
           $assets = @("dist\bootstrap.ps1")
           if (Test-Path "dist\SHA256SUMS") {
             $setupPath = Join-Path "dist" $env:SETUP_EXE_NAME
@@ -337,70 +389,134 @@ jobs:
             $assets += @(
               "dist\SHA256SUMS",
               $setupPath,
-              ($setupPath + ".sha256"),
+              "dist\audiophile-player-setup-win-x64.exe",
               $appPath,
-              ($appPath + ".sha256"),
-              $drvPath,
-              ($drvPath + ".sha256")
+              "dist\audiophile-player-win-x64.zip",
+              $drvPath
             )
           } elseif ($env:BUILT_BINARIES -ne "true") {
-            # OD8: when updating bootstrap.ps1 without rebuilding binaries, keep SHA256SUMS in sync.
+            # OD8: when updating bootstrap.ps1 without rebuilding binaries, keep SHA256SUMS in sync and re-sign.
             gh release download $tag --repo $repo --pattern "SHA256SUMS" --dir dist --clobber 2>$null
             if ($LASTEXITCODE -eq 0 -and (Test-Path "dist\SHA256SUMS")) {
               $bootHash = (Get-FileHash -Algorithm SHA256 -Path "dist\bootstrap.ps1").Hash.ToLowerInvariant()
               $existingLines = Get-Content -LiteralPath "dist\SHA256SUMS" | Where-Object { $_ -notmatch '\s+bootstrap\.ps1$' }
               $updatedLines = @($existingLines) + @("$bootHash  bootstrap.ps1")
-              Set-Content -LiteralPath "dist\SHA256SUMS" -Value ($updatedLines -join "`n") -Encoding ASCII
+              [System.IO.File]::WriteAllText((Join-Path $PWD "dist\SHA256SUMS"), ($updatedLines -join "`n") + "`n", [System.Text.Encoding]::ASCII)
               $assets += "dist\SHA256SUMS"
             }
           }
 
+          # Sign dist\SHA256SUMS with pinned Minisign 2.0.1 (SLH-DSA) and verify against embedded public key.
+          if (Test-Path -LiteralPath "dist\SHA256SUMS") {
+            if ([string]::IsNullOrWhiteSpace($env:MINISIGN_KEY) -or [string]::IsNullOrWhiteSpace($env:MINISIGN_PASSWORD)) {
+              throw "Missing MINISIGN_KEY or MINISIGN_PASSWORD secret in GitHub environment 'release'."
+            }
+            $msZip = Join-Path $env:RUNNER_TEMP "minisign-2.0.1-win64.zip"
+            $msDir = Join-Path $env:RUNNER_TEMP "minisign-2.0.1"
+            Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip" -OutFile $msZip
+            $msHash = (Get-FileHash -Algorithm SHA256 -Path $msZip).Hash.ToLowerInvariant()
+            if ($msHash -ne "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9") {
+              throw "Pinned minisign-2.0.1-win64.zip SHA-256 mismatch: $msHash"
+            }
+            if (Test-Path -LiteralPath $msDir) { Remove-Item -Recurse -Force -LiteralPath $msDir }
+            Expand-Archive -LiteralPath $msZip -DestinationPath $msDir -Force
+            $minisignExe = Join-Path $msDir "minisign-win64\x86_64\minisign.exe"
+            if (-not (Test-Path -LiteralPath $minisignExe)) {
+              throw "minisign.exe not found at $minisignExe"
+            }
+            $keyFile = Join-Path $env:RUNNER_TEMP "minisign.key"
+            try {
+              [System.IO.File]::WriteAllText($keyFile, $env:MINISIGN_KEY, (New-Object System.Text.UTF8Encoding($false)))
+              $env:MINISIGN_PASSWORD | & $minisignExe -S -s $keyFile -m "dist\SHA256SUMS" -x "dist\SHA256SUMS.minisig" -t "audiophile-player version:$tag file:SHA256SUMS"
+              if ($LASTEXITCODE -ne 0) { throw "minisign signing failed with $LASTEXITCODE" }
+              & $minisignExe -V -P $env:MINISIGN_PUBKEY -m "dist\SHA256SUMS" -x "dist\SHA256SUMS.minisig"
+              if ($LASTEXITCODE -ne 0) { throw "minisign verification against embedded pubkey failed with $LASTEXITCODE" }
+            } finally {
+              Remove-Item -Force -LiteralPath $keyFile -ErrorAction SilentlyContinue
+              Remove-Item -Force -LiteralPath $msZip -ErrorAction SilentlyContinue
+            }
+            $assets += "dist\SHA256SUMS.minisig"
+          }
+
           $noteLines = @(
-            "## Install (Windows 10/11 x64)",
+            "## Download for Windows (10/11 x64)",
             "",
-            "**Download and run [audiophile-player-setup-v$ver-win-x64.exe](https://github.com/androxylo/audiophile_player/releases/download/$tag/audiophile-player-setup-v$ver-win-x64.exe)**.",
-            "Windows may say ""Windows protected your PC"" because the installer is not code-signed yet: click **More info -> Run anyway**.",
-            "No kernel driver is bundled, and the firewall rule allows **Private** networks only.",
+            "**[Download audiophile-player-setup-v$ver-win-x64.exe](https://github.com/androxylo/audiophile_player/releases/download/$tag/audiophile-player-setup-v$ver-win-x64.exe)**",
             "",
-            "## Advanced / portable / no-Setup install",
+            "- Windows may display **SmartScreen** (*""Windows protected your PC""*) because this build is not code-signed yet: click **More info -> Run anyway**.",
+            "- On clean Windows 11 22H2+ PCs with **Smart App Control** turned on, unsigned installers may be blocked with no Run-anyway button (see [SECURITY.md](https://github.com/androxylo/audiophile_player/blob/$tag/SECURITY.md)).",
+            "- **Windows 11 on ARM:** runs via x64 emulation for WASAPI playback (the opt-in kernel driver is x64 only).",
+            "- No kernel driver is bundled, and the Windows Firewall rule allows **Private** networks only.",
             "",
-            "**Build from source** (transparent, verifiable; download then run):",
+            "<details>",
+            "<summary><b>Advanced downloads, portable zip, source build &amp; verification</b></summary>",
+            "",
+            "| Asset | Contents |",
+            "|---|---|",
+            "| ``audiophile-player-setup-v$ver-win-x64.exe`` / ``audiophile-player-setup-win-x64.exe`` | Per-machine Windows Setup installer (tray icon, Start Menu shortcut, Private-only firewall rule, zero kernel ``.sys`` files) |",
+            "| ``audiophile-player-v$ver-win-x64.zip`` / ``audiophile-player-win-x64.zip`` | Standalone portable Windows x64 zip (no Setup exe, docs, scripts, third-party notices, zero kernel ``.sys`` files) |",
+            "| ``bootstrap.ps1`` | Windows installer script (builds from source by default; ``-Binary`` installs verified portable zip) |",
+            "| ``ADVANCED-tidal-kernel-driver-v$ver-win-x64.zip`` | **Opt-in** unsigned ACX 1.1 virtual render driver for Tidal Desktop Exclusive Mode (Windows 11 22H2+ x64 only; requires Secure Boot OFF + Test Mode ON — read [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in) first) |",
+            "| ``SHA256SUMS`` + ``SHA256SUMS.minisig`` | SHA-256 checksums signed with Minisign 2.x (SLH-DSA) and verified against the embedded public key |",
+            "",
+            "**Build from source** (no Setup exe):",
             '```powershell',
             '$s = Join-Path $env:TEMP "audiophile-player-bootstrap.ps1"; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s',
             '```',
             "",
-            "**Portable verified prebuilt binary** (no Setup exe, no compiler, no admin prompt, zero kernel `.sys` files):",
+            "**Portable verified prebuilt binary** (no Setup exe, no compiler, no admin prompt):",
             '```powershell',
             '$s = Join-Path $env:TEMP "audiophile-player-bootstrap.ps1"; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Binary',
             '```',
             "",
-            "## Release Assets",
-            "",
-            "| Asset | Contents |",
-            "|---|---|",
-            "| ``audiophile-player-setup-v$ver-win-x64.exe`` | Windows 10/11 x64 per-machine Setup installer (tray icon, Start Menu shortcut, Private-only firewall rule, zero kernel `.sys` files) |",
-            "| ``audiophile-player-v$ver-win-x64.zip`` | Standalone portable Windows x64 zip (no Setup exe, docs, scripts, third-party notices, zero kernel `.sys` files) |",
-            "| ``bootstrap.ps1`` | Windows installer script (builds from source by default; ``-Binary`` verifies SHA-256 + GitHub provenance attestation) |",
-            "| ``audiophile-player-driver-v$ver-win-x64.zip`` | **Opt-in** unsigned ACX 1.1 virtual render driver for Tidal Desktop Exclusive Mode (Windows 11 22H2+ x64 only; requires Secure Boot OFF + Test Mode ON — read [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in) first) |",
-            "| ``SHA256SUMS`` | SHA-256 checksums for all downloadable assets (also individually attested via GitHub Build Provenance) |",
-            "",
-            "Verify provenance with GitHub CLI:",
+            "**Verify signature & provenance:**",
             '```powershell',
+            "minisign -V -P $($env:MINISIGN_PUBKEY) -m SHA256SUMS -x SHA256SUMS.minisig",
             "gh attestation verify audiophile-player-setup-v$ver-win-x64.exe -R androxylo/audiophile_player",
             '```',
             "",
-            "Full setup guide: [Quick Start](https://github.com/androxylo/audiophile_player/blob/$tag/docs/QUICK_START.md) · [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md) · [What's New](https://github.com/androxylo/audiophile_player/blob/$tag/docs/WHATS_NEW.md)"
+            "</details>",
+            "",
+            "Guides: [Quick Start](https://github.com/androxylo/audiophile_player/blob/$tag/docs/QUICK_START.md) · [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md) · [What's New](https://github.com/androxylo/audiophile_player/blob/$tag/docs/WHATS_NEW.md) · [Security](https://github.com/androxylo/audiophile_player/blob/$tag/SECURITY.md)"
           )
           $notesFile = "dist\RELEASE_NOTES.md"
-          Set-Content -LiteralPath $notesFile -Value ($noteLines -join "`n") -Encoding UTF8
+          [System.IO.File]::WriteAllText((Join-Path $PWD $notesFile), ($noteLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
-          gh release view $tag --repo $repo *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag --repo $repo @assets --clobber
-            gh release edit $tag --repo $repo --title "Audiophile Player $tag" --notes-file $notesFile
-          } else {
-            gh release create $tag --repo $repo --target $env:GITHUB_SHA @assets --title "Audiophile Player $tag" --notes-file $notesFile
+          # R4: draft-then-publish so partial uploads are never published as Latest.
+          if (-not $releaseExists) {
+            $createArgs = @("release", "create", $tag, "--repo", $repo, "--target", $env:GITHUB_SHA, "--draft", "--title", "Audiophile Player $tag", "--notes-file", $notesFile)
+            if ($isPre) { $createArgs += "--prerelease" }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE" }
           }
+
+          & gh release upload $tag --repo $repo @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with $LASTEXITCODE" }
+
+          # Verify every asset listed in SHA256SUMS plus SHA256SUMS & SHA256SUMS.minisig exists on the release.
+          $remoteJson = & gh release view $tag --repo $repo --json assets
+          if ($LASTEXITCODE -ne 0) { throw "gh release view verification failed with $LASTEXITCODE" }
+          $remoteNames = ($remoteJson | ConvertFrom-Json).assets | ForEach-Object { $_.name }
+          if (Test-Path -LiteralPath "dist\SHA256SUMS") {
+            $expectedNames = @("SHA256SUMS", "SHA256SUMS.minisig")
+            foreach ($line in (Get-Content -LiteralPath "dist\SHA256SUMS")) {
+              if ($line -match '^\S+\s+(\S+)$') { $expectedNames += $Matches[1] }
+            }
+            foreach ($name in $expectedNames) {
+              if ($remoteNames -notcontains $name) {
+                throw "Release asset verification failed: '$name' missing from remote release $tag"
+              }
+            }
+          }
+
+          $editArgs = @("release", "edit", $tag, "--repo", $repo, "--title", "Audiophile Player $tag", "--notes-file", $notesFile, "--draft=false")
+          if ($isPre) {
+            $editArgs += @("--prerelease=true", "--latest=false")
+          } else {
+            $editArgs += @("--prerelease=false", "--latest")
+          }
+          & gh @editArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with $LASTEXITCODE" }
 
   publish-crates:
     needs: [build-and-test, publish-release]

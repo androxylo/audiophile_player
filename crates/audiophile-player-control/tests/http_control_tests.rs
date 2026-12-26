@@ -3426,3 +3426,20 @@ fn update_routes_session_handoff_and_sha256_vectors() {
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn control_server_strictly_binds_loopback_only() {
+    let dir = make_temp_music_dir("loopback_only");
+    let shared = SharedControl::new(dir.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    assert!(
+        addr.ip().is_loopback(),
+        "ControlServer must only bind loopback, got {addr}"
+    );
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    assert!(server.url().starts_with("http://127.0.0.1:"));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -553,7 +553,7 @@ pub fn query_running_status() -> Result<(RunStateFile, JsonValue), CliError> {
     let Some(rs) = RunStateFile::read_default() else {
         return Err(CliError::instance(
             "Audiophile Player is not running (run.json not found)",
-            "start it with `audiophile-player` or `scripts\\launch-audiophile-player.ps1`",
+            "start Audiophile Player from the Start Menu or run `audiophile-player`",
         ));
     };
     if !is_pid_alive(rs.pid) {
@@ -717,7 +717,7 @@ pub fn run_open_cli(as_json: bool) -> Result<(), CliError> {
     let Some(rs) = RunStateFile::read_default() else {
         return Err(CliError::instance(
             "Audiophile Player is not running (run.json not found)",
-            "start it with `audiophile-player` or `scripts\\launch-audiophile-player.ps1`",
+            "start Audiophile Player from the Start Menu or run `audiophile-player`",
         ));
     };
     if !is_pid_alive(rs.pid) {
