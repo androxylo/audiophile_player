@@ -34,7 +34,7 @@ This guide covers releasing `audiophile_player`, maintaining Minisign 2.x releas
    - `publish-packages` in `.github/workflows/release.yml` automatically updates `androxylo/scoop-bucket` and submits a `microsoft/winget-pkgs` PR via `komac` once repository variable `ENABLE_PACKAGE_PUBLISH=true` and environment `packaging` secrets (`SCOOP_BUCKET_TOKEN`, `WINGET_PAT`) are configured.
    - **First-time manual setup:**
      1. Submit `audiophile-player-setup-vX.Y.Z-win-x64.exe` to Microsoft WDSI (<https://www.microsoft.com/wdsi/filesubmission>) to minimize Defender false positives (any AV flag fails winget validation).
-     2. Create `androxylo/scoop-bucket` from Scoop's BucketTemplate with `bucket/audiophile-player.json`.
+     2. `androxylo/scoop-bucket` is live with `bucket/audiophile-player.json` — ensure the repo has the `scoop-bucket` topic and **Settings → Actions → General → Read and write permissions** enabled so Excavator auto-updates it.
      3. Run `komac new` / `wingetcreate new` to submit the initial PR to `microsoft/winget-pkgs` (expect 2–3 weeks moderator review).
    - Never hand-edit hashes into `packaging/` templates before tagging; see [packaging/README.md](../packaging/README.md).
 4. **Bump `roomfir` (when releasing a new minor/major AP version):**

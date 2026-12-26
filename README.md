@@ -29,7 +29,7 @@ Prefer no installer? Download the **[portable zip](https://github.com/androxylo/
 | Source bootstrap (one line) | `$s = Join-Path $env:TEMP 'ap-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s` | Available |
 | Portable bootstrap (no compiler) | Same command with `-Binary` | Available |
 | winget | `winget install --id androxylo.AudiophilePlayer -e` | Coming soon |
-| Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Coming soon |
+| Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Available |
 
 All installation paths and trade-offs: [Quick Start](docs/QUICK_START.md).
 </details>

@@ -690,7 +690,8 @@ These are the files the repository ships:
 | **Windows Setup** | Click **Update now** in the Web UI banner when notified (Minisign 2.x verified; approves UAC once and keeps your settings), run `audiophile-player update --install`, or download and run the new Setup exe directly (no manual `stop` needed) |
 | **Portable zip** (writable folder) | Click **Update now** in the Web UI banner (swaps the binary atomically with automatic rollback), or download and unpack the new zip |
 | **cargo-binstall** | `cargo binstall audiophile-player` |
-| **winget / Scoop** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` or `scoop update audiophile-player` |
+| **Scoop** | `scoop update audiophile-player` (quit the tray or run `audiophile-player stop` first) |
+| **winget** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` |
 | A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
 | A5 (crates.io) | `cargo install audiophile-player --locked --force` |
