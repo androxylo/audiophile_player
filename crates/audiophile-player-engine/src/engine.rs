@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 use audiophile_player_control::security::validate_playable_flac_path;
 use audiophile_player_control::server::ControlServer;
 use audiophile_player_control::state::{
-    ControlCommand, CurrentFormatInfo, CurrentTrackMeta, EngineStatusInfo, PlayModeLabel,
-    QueueSnapshot, RestartWhen, SharedControl, StreamCaptureRequest, UpnpPlayRequest,
+    ControlCommand, CurrentFormatInfo, CurrentTrackMeta, DspChainInfo, DspFilterMetrics,
+    DspUltimateInfo, EngineStatusInfo, PlayModeLabel, QueueSnapshot, RestartWhen, SharedControl,
+    StreamCaptureRequest, UpnpPlayRequest,
 };
 use audiophile_player_core::buffer::DEFAULT_SOURCE_BLOCK_FRAMES;
 use std::str::FromStr;
@@ -3669,18 +3670,75 @@ fn publish_track_start_ui(
         filter: Some(report.dsp_plan.filter.to_string()),
         wire: Some(report.wire_format.label().to_string()),
     };
+    let dsp_info = DspChainInfo {
+        ratio: report.dsp_plan.ratio.to_string(),
+        filter: report.dsp_plan.filter.to_string(),
+        filter_reason: report.dsp_plan.reason.clone(),
+        filter_overridden: report.dsp_plan.filter_overridden,
+        effective_nyquist_hz: report.dsp_plan.effective_nyquist_hz,
+        hf_noise_filter: report.dsp_plan.hf_noise_filter,
+        filter_metrics: report.filter_metrics.as_ref().map(|m| DspFilterMetrics {
+            phase: m.phase.to_string(),
+            num_taps: m.num_taps,
+            taps_per_phase: m.taps_per_phase,
+            length_ms: m.length_seconds * 1_000.0,
+            group_delay_ms: m.group_delay_seconds * 1_000.0,
+            passband_edge_hz: m.passband_edge_001db_hz,
+            level_at_20khz_db: m.level_at_20khz_db,
+            stopband_edge_hz: m.stopband_edge_hz,
+            stopband_db: m.stopband_attenuation_db,
+            l1_norm: m.l1_norm,
+            l1_norm_db: m.l1_norm_db,
+        }),
+        deemphasis: report.dsp_plan.deemphasis,
+        deemphasis_name: report.deemphasis_name.to_string(),
+        convolver: report.convolver_description.clone(),
+        convolver_active: report.convolver_content_hash.is_some(),
+        delay: report.delayer_name.to_string(),
+        downsampler: report.downsampler_name.to_string(),
+        requested_shaper: report.dsp_plan.shaper.to_string(),
+        effective_shaper: report.effective_shaper.to_string(),
+        shaper_overridden: report.dsp_plan.shaper_overridden,
+        output_bits: report.output_bits,
+        wire_format: report.wire_format.label().to_string(),
+        headroom_mode: report.headroom.mode.to_string(),
+        headroom_gain_db: report.headroom.mode.gain_db(),
+        conv_scale_db: report.headroom.convolution_scale_db,
+        total_gain_db: report.headroom.total_gain_db(),
+        headroom_reason: report.headroom.reason.clone(),
+        ultimate: report.ultimate_report.as_ref().map(|u| DspUltimateInfo {
+            mode: u.mode.clone(),
+            winning_rule: u.winning_rule.clone(),
+            override_label: u.override_label.clone(),
+            suggested_filter: u.suggested_filter.clone(),
+            suggested_rule: u.suggested_rule.clone(),
+            fired_rules: u.fired_rules.clone(),
+            cache_hit: u.cache_hit,
+            m30_dbfs: u.m30_dbfs,
+            cached_m_dbfs: u.cached_m_dbfs,
+            fixed_gain_db: u.fixed_gain_db,
+            quantizer_margin_db: u.quantizer_margin_db,
+            peak_source: u.peak_source.clone(),
+            peak_scan_ms: u.peak_scan_ms,
+            a_tp_db: u.a_tp_db,
+            a_up_db: u.a_up_db,
+            throughput_x_rt: u.throughput_x_rt,
+            warnings: u.warnings.clone(),
+        }),
+    };
     let is_local = matches!(
         mode_label,
         PlayModeLabel::Random | PlayModeLabel::Sequential | PlayModeLabel::SingleFile
     );
     let local_path = is_local.then(|| path.to_path_buf());
-    shared.set_playing_rich(
+    shared.set_playing_rich_with_dsp(
         mode_label,
         track_str,
         local_path,
         current_meta.clone(),
         fmt_str,
         Some(format_info),
+        Some(dsp_info),
         decision_str,
         known_peak,
         known_peak_dbfs,

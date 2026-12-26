@@ -252,11 +252,26 @@ a { color: var(--accent); }
 
 /* Signal path */
 .signal-path { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s3); position: relative; }
-.signal-path li { display: grid; grid-template-columns: 14px 1fr; column-gap: var(--s3); position: relative; }
-.signal-path li::before { content: ""; grid-row: span 2; width: 12px; height: 12px; margin-top: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.signal-path li { display: grid; grid-template-columns: 14px 1fr; column-gap: var(--s3); row-gap: 2px; position: relative; }
+.signal-path li::before { content: ""; grid-row: span 3; width: 12px; height: 12px; margin-top: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
 .signal-path li:not(:last-child)::after { content: ""; position: absolute; left: 5px; top: 22px; bottom: -14px; width: 2px; background: linear-gradient(var(--accent), var(--acc2)); opacity: .5; }
-.sp-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }
-.sp-value { font-weight: 600; overflow-wrap: anywhere; }
+.sp-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }
+.sp-value { font-weight: 600; overflow-wrap: anywhere; line-height: 1.35; }
+.sp-sub { font-size: 0.76rem; color: var(--muted); overflow-wrap: anywhere; line-height: 1.35; }
+
+/* Chip variants for DSP badges */
+.chip.dsp { font-family: var(--mono); font-size: 0.78rem; background: var(--surface-2); border-color: var(--border); color: var(--fg); }
+.chip.warn { border-color: transparent; background: var(--warn-soft); color: var(--warn); font-family: var(--mono); font-size: 0.78rem; }
+:root[data-theme="light"] .chip.warn { color: #713f12; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .chip.warn { color: #713f12; }
+}
+
+/* Headroom math decomposition grid */
+.math-grid { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: var(--s2) var(--s3); margin-bottom: var(--s2); border-radius: var(--r-sm); background: var(--surface-2); border: 1px solid var(--border); font-size: 0.78rem; line-height: 1.4; }
+.math-item { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.math-k { color: var(--muted); font-weight: 600; }
+.math-v { color: var(--fg); font-weight: 700; font-variant-numeric: tabular-nums; }
 
 /* Meter */
 .meter { position: relative; height: 14px; border-radius: 7px; background: var(--surface-3); margin: var(--s2) 0 var(--s5); }

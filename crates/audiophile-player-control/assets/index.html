@@ -169,18 +169,21 @@
 
         <div id="np-cards" class="grid-2">
           <article class="card" aria-labelledby="path-h">
-            <header class="card-head"><h2 id="path-h">Sound path</h2><button type="button" class="help-btn" data-help="signal" aria-label="What does the sound path mean?"><svg class="ico"><use href="#i-help"/></svg><span>What does this mean?</span></button></header>
+            <header class="card-head"><h2 id="path-h">Signal chain</h2><button type="button" class="help-btn" data-help="signal" aria-label="DSP chain mathematics"><svg class="ico"><use href="#i-help"/></svg><span>Math &amp; chain</span></button></header>
             <ol id="signal-path" class="signal-path">
-              <li><span class="sp-label">Your file</span><span id="sp-src" class="sp-value">—</span></li>
-              <li><span class="sp-label">Processing</span><span id="sp-proc" class="sp-value">—</span></li>
-              <li><span class="sp-label">Sent to your DAC</span><span id="sp-out" class="sp-value">—</span></li>
+              <li><span class="sp-label">Source</span><span id="sp-src" class="sp-value mono">—</span></li>
+              <li><span class="sp-label">Upsampler (f64)</span><span id="sp-proc" class="sp-value mono">—</span><span id="sp-proc-math" class="sp-sub mono" hidden></span></li>
+              <li id="sp-stage3-row"><span class="sp-label">REW · Delay · Rate</span><span id="sp-stage3" class="sp-value mono">—</span></li>
+              <li id="sp-quant-row"><span class="sp-label">Noise shaper</span><span id="sp-quant" class="sp-value mono">—</span><span id="sp-quant-math" class="sp-sub mono" hidden></span></li>
+              <li><span class="sp-label">DAC output</span><span id="sp-out" class="sp-value mono">—</span></li>
             </ol>
           </article>
 
           <article class="card" aria-labelledby="level-h">
-            <header class="card-head"><h2 id="level-h">Loudness headroom</h2><button type="button" class="help-btn" data-help="peak" aria-label="What does loudness headroom mean?"><svg class="ico"><use href="#i-help"/></svg><span>What does this mean?</span></button></header>
+            <header class="card-head"><h2 id="level-h">Headroom &amp; true peak</h2><button type="button" class="help-btn" data-help="peak" aria-label="Headroom formula and true-peak math"><svg class="ico"><use href="#i-help"/></svg><span>Formula</span></button></header>
             <div class="meter" aria-hidden="true"><div id="meter-fill" class="meter-fill"></div><div class="meter-scale"><span>-30 dB</span><span>-20</span><span>-10</span><span>0 dB</span></div></div>
-            <p id="level-text" class="muted">Shown while music is playing.</p>
+            <div id="headroom-math" class="math-grid mono" hidden></div>
+            <p id="level-text" class="muted small">Shown while music is playing.</p>
           </article>
         </div>
 
@@ -217,13 +220,22 @@
 
       <!-- ============ SOUND ============ -->
       <section id="view-sound" class="view" aria-labelledby="sound-h" hidden>
-        <header class="view-head"><h1 id="sound-h">Sound</h1></header>
-        <p class="lead">How the player prepares your music before it reaches your DAC. The defaults are chosen automatically for each track — most people never need to change them.</p>
+        <header class="view-head"><h1 id="sound-h">Sound &amp; DSP</h1></header>
+        <p class="lead">Exact per-track IEEE 754 f64 pipeline: upsampling kernel, error-feedback noise shaper, convolution headroom, and Ultimate Mode selection. Single rounding step at the DAC boundary.</p>
         <div id="sound-grid" class="setting-grid"></div>
-        <p class="row-actions"><button id="btn-sound-settings" type="button" class="btn"><svg class="ico"><use href="#i-gear"/></svg><span>Change sound options in Settings</span></button></p>
-        <details class="card details">
-          <summary>Technical details for the current track</summary>
-          <dl class="kv"><dt>Decoder report</dt><dd id="tech-format" class="mono">—</dd><dt>Filter decision</dt><dd id="tech-decision" class="mono">—</dd><dt>Peak</dt><dd id="tech-peak" class="mono">—</dd><dt>Peak source</dt><dd id="tech-peak-src" class="mono">—</dd></dl>
+        <p class="row-actions"><button id="btn-sound-settings" type="button" class="btn"><svg class="ico"><use href="#i-gear"/></svg><span>Change DSP options in Settings</span></button></p>
+        <details class="card details" open>
+          <summary>Active track DSP metrics &amp; decision log</summary>
+          <dl class="kv">
+            <dt>Filter metrics</dt><dd id="tech-filter-metrics" class="mono">—</dd>
+            <dt>Headroom math</dt><dd id="tech-headroom" class="mono">—</dd>
+            <dt>Stages</dt><dd id="tech-stages" class="mono">—</dd>
+            <dt>Ultimate warnings</dt><dd id="tech-warnings" class="mono">—</dd>
+            <dt>Decoder report</dt><dd id="tech-format" class="mono">—</dd>
+            <dt>Filter decision</dt><dd id="tech-decision" class="mono">—</dd>
+            <dt>Peak</dt><dd id="tech-peak" class="mono">—</dd>
+            <dt>Peak source</dt><dd id="tech-peak-src" class="mono">—</dd>
+          </dl>
         </details>
       </section>
 
@@ -373,7 +385,7 @@
               <button type="button" role="radio" class="swatch" data-accent-choice="rose" aria-label="Rose pink"></button>
             </div>
           </div>
-          <label class="switch-row"><input id="opt-tech" type="checkbox"><span class="switch" aria-hidden="true"></span><span>Show technical numbers (for enthusiasts)</span></label>
+          <label class="switch-row"><input id="opt-tech" type="checkbox"><span class="switch" aria-hidden="true"></span><span>Show low-level RT &amp; kernel diagnostics (wake gaps, PID, OpenAPI)</span></label>
         </article>
       </section>
 
@@ -401,7 +413,7 @@
           </article>
         </div>
         <article class="card" aria-labelledby="glossary-h">
-          <header class="card-head"><h2 id="glossary-h">Words you may see</h2></header>
+          <header class="card-head"><h2 id="glossary-h">DSP math &amp; architecture notes</h2></header>
           <div id="glossary" class="glossary"></div>
         </article>
         <article class="card" aria-labelledby="log-h">

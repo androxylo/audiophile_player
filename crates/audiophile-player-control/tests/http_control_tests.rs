@@ -3078,13 +3078,70 @@ fn rich_status_queue_art_and_play_start_file_token() {
         filter: Some("sinc-mp-long".to_string()),
         wire: Some("Int32".to_string()),
     };
-    shared.set_playing_rich(
+    let dsp = audiophile_player_control::state::DspChainInfo {
+        ratio: "4x".to_string(),
+        filter: "gauss-hires-lp".to_string(),
+        filter_reason: "ultimate: clean hi-res (96000 Hz) -> gauss-hires-lp".to_string(),
+        filter_overridden: false,
+        effective_nyquist_hz: None,
+        hf_noise_filter: false,
+        filter_metrics: Some(audiophile_player_control::state::DspFilterMetrics {
+            phase: "linear".to_string(),
+            num_taps: 1473,
+            taps_per_phase: 369,
+            length_ms: 3.83,
+            group_delay_ms: 1.92,
+            passband_edge_hz: 40_320.0,
+            level_at_20khz_db: Some(0.0),
+            stopband_edge_hz: 48_000.0,
+            stopband_db: -300.0,
+            l1_norm: 2.486,
+            l1_norm_db: 7.91,
+        }),
+        deemphasis: false,
+        deemphasis_name: "none".to_string(),
+        convolver: "null".to_string(),
+        convolver_active: false,
+        delay: "null-delay".to_string(),
+        downsampler: "bypass".to_string(),
+        requested_shaper: "ns-gentle-2".to_string(),
+        effective_shaper: "ns-gentle-2".to_string(),
+        shaper_overridden: false,
+        output_bits: 24,
+        wire_format: "Int32".to_string(),
+        headroom_mode: "0 dB".to_string(),
+        headroom_gain_db: 0.0,
+        conv_scale_db: 0.0,
+        total_gain_db: 0.0,
+        headroom_reason: "exact M=-0.75 dBFS".to_string(),
+        ultimate: Some(audiophile_player_control::state::DspUltimateInfo {
+            mode: "ultimate: cached".to_string(),
+            winning_rule: "rule_R_hires_clean".to_string(),
+            override_label: None,
+            suggested_filter: Some("gauss-hires-lp".to_string()),
+            suggested_rule: Some("rule_R_hires_clean".to_string()),
+            fired_rules: vec![],
+            cache_hit: true,
+            m30_dbfs: Some(-1.5),
+            cached_m_dbfs: Some(-0.75),
+            fixed_gain_db: 0.0,
+            quantizer_margin_db: 0.0,
+            peak_source: Some("exact-M".to_string()),
+            peak_scan_ms: None,
+            a_tp_db: Some(0.0),
+            a_up_db: Some(0.1),
+            throughput_x_rt: Some(12.7),
+            warnings: vec![],
+        }),
+    };
+    shared.set_playing_rich_with_dsp(
         PlayModeLabel::Sequential,
         t1.display().to_string(),
         Some(t1.clone()),
         Some(meta.clone()),
         "24/96000 Hz -> 384000 Hz f64".to_string(),
         Some(fmt),
+        Some(dsp),
         None,
         Some("-0.75 dBFS (exact-M)".to_string()),
         Some(-0.75),
@@ -3101,6 +3158,21 @@ fn rich_status_queue_art_and_play_start_file_token() {
     });
 
     let st_json = parse_json_body(&bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, ""));
+    assert_eq!(
+        st_json
+            .get("dsp")
+            .and_then(|d| d.get("effective_shaper"))
+            .and_then(JsonValue::as_str),
+        Some("ns-gentle-2")
+    );
+    assert_eq!(
+        st_json
+            .get("dsp")
+            .and_then(|d| d.get("filter_metrics"))
+            .and_then(|m| m.get("num_taps"))
+            .and_then(JsonValue::as_u64),
+        Some(1473)
+    );
     assert_eq!(
         st_json
             .get("peak")

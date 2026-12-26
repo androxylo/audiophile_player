@@ -84,10 +84,12 @@ const nav = (v) => click(`.nav-btn[data-view="${v}"]`);
   const title = await text("#np-title");
   check("demo: shuffle starts a track (title=" + title + ")", title && title !== "Nothing playing");
   check("demo: chips rendered", (await js(`document.querySelectorAll("#np-chips li").length`)) >= 2);
+  check("demo: exact upsampler & noise shaper shown on Now Playing", (await text("#sp-proc")).includes("gauss-apod-4m") || (await text("#sp-proc")).includes("sinc-steep-4m") || (await text("#sp-proc")).includes("gauss-hires-lp"));
+  check("demo: noise shaper math shown on Now Playing", (await text("#sp-quant")).includes("ns-gentle-2") && (await visible("#headroom-math")));
   check("demo: progress visible", await visible("#np-progress"));
   check("demo: queue card (preview endpoint) visible", await visible("#queue-card"));
-  check("demo: no LAN/phone pairing text anywhere", !(await js(`/pair(ing)? (a |your )?phone|QR code|LAN/i.test(document.body.textContent)`)));
-  await shot("desktop-now-dark");
+  check("demo: no LAN/phone pairing text anywhere", !(await js(`/pair(ing)? (a |your )?phone|QR code|\\bLAN\\b/i.test(document.body.textContent)`)));
+  await shot("desktop-now-dark", true);
   await nav("library"); await sleep(900);
   check("demo: library lists folders", (await js(`document.querySelectorAll("#lib-list .lib-row.dir").length`)) >= 3);
   await click("#lib-list .lib-row.dir .lib-main"); await sleep(900);
@@ -104,6 +106,7 @@ const nav = (v) => click(`.nav-btn[data-view="${v}"]`);
   await nav("sound"); await sleep(500);
   check("demo: sound cards", (await js(`document.querySelectorAll("#sound-grid .setting").length`)) >= 5);
   check("demo: sound page links to Settings", await visible("#btn-sound-settings"));
+  await shot("desktop-sound-dark", true);
 
   // ================= Settings: load, validate, browse, apply with confirmation, engine restart
   await nav("settings");

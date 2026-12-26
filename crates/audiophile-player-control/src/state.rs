@@ -221,6 +221,224 @@ impl CurrentFormatInfo {
     }
 }
 
+/// Structured filter design metrics exposed inside [`DspChainInfo`] (`status.dsp.filter_metrics`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DspFilterMetrics {
+    pub phase: String,
+    pub num_taps: usize,
+    pub taps_per_phase: usize,
+    pub length_ms: f64,
+    pub group_delay_ms: f64,
+    pub passband_edge_hz: f64,
+    pub level_at_20khz_db: Option<f64>,
+    pub stopband_edge_hz: f64,
+    pub stopband_db: f64,
+    pub l1_norm: f64,
+    pub l1_norm_db: f64,
+}
+
+impl DspFilterMetrics {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("phase", JsonValue::from(self.phase.as_str())),
+            ("num_taps", JsonValue::from(self.num_taps as u64)),
+            (
+                "taps_per_phase",
+                JsonValue::from(self.taps_per_phase as u64),
+            ),
+            ("length_ms", opt_rounded_2(Some(self.length_ms))),
+            ("group_delay_ms", opt_rounded_2(Some(self.group_delay_ms))),
+            (
+                "passband_edge_hz",
+                opt_rounded_1(Some(self.passband_edge_hz)),
+            ),
+            ("level_at_20khz_db", opt_rounded_4(self.level_at_20khz_db)),
+            (
+                "stopband_edge_hz",
+                opt_rounded_1(Some(self.stopband_edge_hz)),
+            ),
+            ("stopband_db", opt_rounded_1(Some(self.stopband_db))),
+            ("l1_norm", opt_rounded_3(Some(self.l1_norm))),
+            ("l1_norm_db", opt_rounded_2(Some(self.l1_norm_db))),
+        ])
+    }
+}
+
+/// Structured Ultimate Mode decision summary exposed inside [`DspChainInfo`] (`status.dsp.ultimate`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DspUltimateInfo {
+    pub mode: String,
+    pub winning_rule: String,
+    pub override_label: Option<String>,
+    pub suggested_filter: Option<String>,
+    pub suggested_rule: Option<String>,
+    pub fired_rules: Vec<String>,
+    pub cache_hit: bool,
+    pub m30_dbfs: Option<f64>,
+    pub cached_m_dbfs: Option<f64>,
+    pub fixed_gain_db: f64,
+    pub quantizer_margin_db: f64,
+    pub peak_source: Option<String>,
+    pub peak_scan_ms: Option<u64>,
+    pub a_tp_db: Option<f64>,
+    pub a_up_db: Option<f64>,
+    pub throughput_x_rt: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
+impl DspUltimateInfo {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("mode", JsonValue::from(self.mode.as_str())),
+            ("winning_rule", JsonValue::from(self.winning_rule.as_str())),
+            (
+                "override_label",
+                JsonValue::opt_str(self.override_label.as_deref()),
+            ),
+            (
+                "suggested_filter",
+                JsonValue::opt_str(self.suggested_filter.as_deref()),
+            ),
+            (
+                "suggested_rule",
+                JsonValue::opt_str(self.suggested_rule.as_deref()),
+            ),
+            (
+                "fired_rules",
+                JsonValue::Array(
+                    self.fired_rules
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            ),
+            ("cache_hit", JsonValue::from(self.cache_hit)),
+            ("m30_dbfs", opt_rounded_db(self.m30_dbfs)),
+            ("cached_m_dbfs", opt_rounded_db(self.cached_m_dbfs)),
+            ("fixed_gain_db", opt_rounded_3(Some(self.fixed_gain_db))),
+            (
+                "quantizer_margin_db",
+                opt_rounded_5(Some(self.quantizer_margin_db)),
+            ),
+            (
+                "peak_source",
+                JsonValue::opt_str(self.peak_source.as_deref()),
+            ),
+            (
+                "peak_scan_ms",
+                self.peak_scan_ms.map_or(JsonValue::Null, JsonValue::from),
+            ),
+            ("a_tp_db", opt_rounded_db(self.a_tp_db)),
+            ("a_up_db", opt_rounded_db(self.a_up_db)),
+            ("throughput_x_rt", opt_rounded_1(self.throughput_x_rt)),
+            (
+                "warnings",
+                JsonValue::Array(
+                    self.warnings
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+}
+
+/// Complete active DSP chain telemetry exposed as `status.dsp` for audiophile display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DspChainInfo {
+    pub ratio: String,
+    pub filter: String,
+    pub filter_reason: String,
+    pub filter_overridden: bool,
+    pub effective_nyquist_hz: Option<u32>,
+    pub hf_noise_filter: bool,
+    pub filter_metrics: Option<DspFilterMetrics>,
+    pub deemphasis: bool,
+    pub deemphasis_name: String,
+    pub convolver: String,
+    pub convolver_active: bool,
+    pub delay: String,
+    pub downsampler: String,
+    pub requested_shaper: String,
+    pub effective_shaper: String,
+    pub shaper_overridden: bool,
+    pub output_bits: u8,
+    pub wire_format: String,
+    pub headroom_mode: String,
+    pub headroom_gain_db: f64,
+    pub conv_scale_db: f64,
+    pub total_gain_db: f64,
+    pub headroom_reason: String,
+    pub ultimate: Option<DspUltimateInfo>,
+}
+
+impl DspChainInfo {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("ratio", JsonValue::from(self.ratio.as_str())),
+            ("filter", JsonValue::from(self.filter.as_str())),
+            (
+                "filter_reason",
+                JsonValue::from(self.filter_reason.as_str()),
+            ),
+            ("filter_overridden", JsonValue::from(self.filter_overridden)),
+            (
+                "effective_nyquist_hz",
+                self.effective_nyquist_hz
+                    .map_or(JsonValue::Null, JsonValue::from),
+            ),
+            ("hf_noise_filter", JsonValue::from(self.hf_noise_filter)),
+            (
+                "filter_metrics",
+                self.filter_metrics
+                    .as_ref()
+                    .map_or(JsonValue::Null, DspFilterMetrics::to_json),
+            ),
+            ("deemphasis", JsonValue::from(self.deemphasis)),
+            (
+                "deemphasis_name",
+                JsonValue::from(self.deemphasis_name.as_str()),
+            ),
+            ("convolver", JsonValue::from(self.convolver.as_str())),
+            ("convolver_active", JsonValue::from(self.convolver_active)),
+            ("delay", JsonValue::from(self.delay.as_str())),
+            ("downsampler", JsonValue::from(self.downsampler.as_str())),
+            (
+                "requested_shaper",
+                JsonValue::from(self.requested_shaper.as_str()),
+            ),
+            (
+                "effective_shaper",
+                JsonValue::from(self.effective_shaper.as_str()),
+            ),
+            ("shaper_overridden", JsonValue::from(self.shaper_overridden)),
+            ("output_bits", JsonValue::from(u32::from(self.output_bits))),
+            ("wire_format", JsonValue::from(self.wire_format.as_str())),
+            (
+                "headroom_mode",
+                JsonValue::from(self.headroom_mode.as_str()),
+            ),
+            (
+                "headroom_gain_db",
+                opt_rounded_2(Some(self.headroom_gain_db)),
+            ),
+            ("conv_scale_db", opt_rounded_2(Some(self.conv_scale_db))),
+            ("total_gain_db", opt_rounded_2(Some(self.total_gain_db))),
+            (
+                "headroom_reason",
+                JsonValue::from(self.headroom_reason.as_str()),
+            ),
+            (
+                "ultimate",
+                self.ultimate
+                    .as_ref()
+                    .map_or(JsonValue::Null, DspUltimateInfo::to_json),
+            ),
+        ])
+    }
+}
+
 /// Snapshot of the active track and upcoming local queue exposed by `GET /api/v1/queue`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueueSnapshot {
@@ -460,6 +678,7 @@ struct InnerState {
     current_meta: Option<CurrentTrackMeta>,
     current_format: Option<String>,
     current_format_info: Option<CurrentFormatInfo>,
+    current_dsp: Option<DspChainInfo>,
     current_decision: Option<String>,
     known_peak: Option<String>,
     known_peak_dbfs: Option<f64>,
@@ -526,6 +745,7 @@ impl SharedControl {
                 current_meta: None,
                 current_format: None,
                 current_format_info: None,
+                current_dsp: None,
                 current_decision: None,
                 known_peak: None,
                 known_peak_dbfs: None,
@@ -1197,6 +1417,7 @@ impl SharedControl {
             version,
             current_meta,
             current_format_info,
+            current_dsp,
             known_peak_dbfs,
             paused_track,
             resume_position_s,
@@ -1225,6 +1446,7 @@ impl SharedControl {
                 st.version.clone(),
                 st.current_meta.clone(),
                 st.current_format_info.clone(),
+                st.current_dsp.clone(),
                 st.known_peak_dbfs,
                 st.paused_track.clone(),
                 st.resume_position_s,
@@ -1274,6 +1496,12 @@ impl SharedControl {
                 current_format_info
                     .as_ref()
                     .map_or(JsonValue::Null, CurrentFormatInfo::to_json),
+            ),
+            (
+                "dsp",
+                current_dsp
+                    .as_ref()
+                    .map_or(JsonValue::Null, DspChainInfo::to_json),
             ),
             (
                 "current_decision",
@@ -1415,6 +1643,40 @@ impl SharedControl {
         position_offset_s: f64,
         duration_s: Option<f64>,
     ) {
+        self.set_playing_rich_with_dsp(
+            mode,
+            track,
+            track_path,
+            meta,
+            format,
+            format_info,
+            None,
+            decision,
+            known_peak,
+            known_peak_dbfs,
+            peak_source,
+            position_offset_s,
+            duration_s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_playing_rich_with_dsp(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        track_path: Option<PathBuf>,
+        meta: Option<CurrentTrackMeta>,
+        format: String,
+        format_info: Option<CurrentFormatInfo>,
+        dsp_info: Option<DspChainInfo>,
+        decision: Option<String>,
+        known_peak: Option<String>,
+        known_peak_dbfs: Option<f64>,
+        peak_source: Option<String>,
+        position_offset_s: f64,
+        duration_s: Option<f64>,
+    ) {
         let dur = duration_s.filter(|d| d.is_finite() && *d >= 0.0);
         let mut offset = if position_offset_s.is_finite() && position_offset_s > 0.0 {
             position_offset_s
@@ -1438,6 +1700,7 @@ impl SharedControl {
         st.current_meta = meta;
         st.current_format = Some(format);
         st.current_format_info = format_info;
+        st.current_dsp = dsp_info;
         st.current_decision = decision;
         st.known_peak = known_peak;
         st.known_peak_dbfs = peak_db;
@@ -1470,6 +1733,7 @@ impl SharedControl {
         st.current_meta = None;
         st.current_format = None;
         st.current_format_info = None;
+        st.current_dsp = None;
         st.current_decision = None;
         st.known_peak = None;
         st.known_peak_dbfs = None;
@@ -1505,6 +1769,7 @@ impl SharedControl {
         st.current_meta = paused_meta;
         st.current_format = None;
         st.current_format_info = None;
+        st.current_dsp = None;
         st.current_decision = None;
         st.known_peak = None;
         st.known_peak_dbfs = None;
@@ -1608,8 +1873,40 @@ fn opt_rounded_secs(v: Option<f64>) -> JsonValue {
 }
 
 fn opt_rounded_db(v: Option<f64>) -> JsonValue {
+    opt_rounded_2(v)
+}
+
+fn opt_rounded_1(v: Option<f64>) -> JsonValue {
     match v {
-        Some(db) if db.is_finite() => JsonValue::Float((db * 100.0).round() / 100.0),
+        Some(x) if x.is_finite() => JsonValue::Float((x * 10.0).round() / 10.0),
+        _ => JsonValue::Null,
+    }
+}
+
+fn opt_rounded_2(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(x) if x.is_finite() => JsonValue::Float((x * 100.0).round() / 100.0),
+        _ => JsonValue::Null,
+    }
+}
+
+fn opt_rounded_3(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(x) if x.is_finite() => JsonValue::Float((x * 1000.0).round() / 1000.0),
+        _ => JsonValue::Null,
+    }
+}
+
+fn opt_rounded_4(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(x) if x.is_finite() => JsonValue::Float((x * 10_000.0).round() / 10_000.0),
+        _ => JsonValue::Null,
+    }
+}
+
+fn opt_rounded_5(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(x) if x.is_finite() => JsonValue::Float((x * 100_000.0).round() / 100_000.0),
         _ => JsonValue::Null,
     }
 }

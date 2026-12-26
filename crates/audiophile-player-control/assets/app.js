@@ -137,11 +137,66 @@
     "UPnP Renderer": "Playing from another app (network)",
     "Exclusive Stream (Tidal / Live)": "Playing from Tidal / another app",
   };
+  function fmtSignedDb(v, digits) {
+    const n = finiteNum(v);
+    if (n === null) return null;
+    const d = digits === undefined ? 2 : digits;
+    const s = Math.abs(n).toFixed(d);
+    if (n === 0 || Number(s) === 0) return "0." + "0".repeat(d) + " dB";
+    return (n > 0 ? "+" : "−") + s + " dB";
+  }
+  function fmtSignedDbfs(v, digits, unit) {
+    const n = finiteNum(v);
+    if (n === null) return null;
+    const d = digits === undefined ? 2 : digits;
+    const u = unit || "dBFS";
+    const s = Math.abs(n).toFixed(d);
+    if (n === 0 || Number(s) === 0) return "0." + "0".repeat(d) + " " + u;
+    return (n > 0 ? "+" : "−") + s + " " + u;
+  }
+  function mathItem(k, v) {
+    return h("span", { class: "math-item" }, h("span", { class: "math-k", text: k }), h("span", { class: "math-v", text: v }));
+  }
+  function formatHzShort(hz) {
+    const n = Number(hz);
+    if (!Number.isFinite(n) || n <= 0) return "—";
+    return n >= 1000 ? (n / 1000).toFixed(n % 1000 === 0 ? 0 : 2).replace(/\.?0+$/, "") + " kHz" : Math.round(n) + " Hz";
+  }
+
+  const SHAPER_SPECS = {
+    "ns-gentle-2": { order: 2, summary: "2nd-order Levinson–Durbin · −14.6 dB (0–20 kHz) · +6 dB pk @ 384 kHz · low R-2R activity" },
+    "ns-wide-9":   { order: 9, summary: "9th-order wideband · −40.6 dB (0–40 kHz) · +18 dB pk @ 384 kHz · high R-2R activity" },
+    "ns-smooth-15":{ order: 15, summary: "15th-order tapered · −51.5 dB (0–20 kHz, 20→60 kHz taper) · +15 dB pk @ 384 kHz" },
+    "ns-sharp-5":  { order: 5, summary: "5th-order sharp-band · −58.7 dB (0–20 kHz) · +20 dB pk @ 384 kHz · highest R-2R activity" },
+    "tpdf":        { order: 0, summary: "Flat TPDF dither (SplitMix64, 2 LSB p-p) · 0 dB shaping · zero ultrasonic rise" },
+    "bypass":      { order: 0, summary: "Bit-exact pass-through (no dither/re-quantization; native 32-bit 8fS, G = 0 dB)" },
+  };
+  const FILTER_SPECS = {
+    "gauss-long-lp":     "Linear-phase Gaussian · flat −0.01 dB to 20 kHz (1×) · −300 dB stopband @ fs_in/2",
+    "gauss-hires-lp":    "Linear-phase Gaussian · flat −0.01 dB to 0.42·fs_in · −300 dB stopband @ fs_in/2",
+    "gauss-hires-mp":    "Minimum-phase Gaussian · zero pre-ringing · −300 dB stopband",
+    "minphase-long":     "Minimum-phase Gaussian · zero pre-ringing (all ringing post-transient) · −300 dB",
+    "gauss-hires-ip":    "Intermediate-phase Gaussian · asymmetric impulse between linear and minimum phase",
+    "intermediate-long": "Intermediate-phase Gaussian · balanced pre/post ringing · −300 dB",
+    "gauss-apod-4m":     "Apodizing linear-phase Gaussian (4M class) · attenuates master pre-ringing · −300 dB",
+    "sinc-steep-4m":     "Long Kaiser-windowed sinc (4M class) · brick-wall transition to source Nyquist",
+    "ext-sharp-lp":      "Extended-passband sharp linear-phase (4M class) · steepest passband retention",
+    "short-lp":          "Compact linear-phase Gaussian · −150 dB stopband · low latency/CPU",
+    "short-mp":          "Compact minimum-phase Gaussian · −150 dB stopband · zero pre-ringing",
+    "null":              "1:1 IEEE 754 f64 pass-through (native 352.8 / 384 kHz, zero resampling)",
+  };
+  function shaperSpecText(name, outRate) {
+    const spec = SHAPER_SPECS[name];
+    if (!spec) return null;
+    if (spec.order > 0 && outRate && (outRate === 176400 || outRate === 192000)) {
+      return `${spec.order}th-order Levinson–Durbin (4fS coefficient table @ ${fmtRate(outRate)}; distinct from 8fS)`;
+    }
+    return spec.summary;
+  }
+
   function backendPlain(b) {
     if (!b) return "—";
-    if (/wasapi/i.test(b)) return "Exclusive access (bit-perfect)";
-    if (/ks|kernel/i.test(b)) return "Direct kernel streaming (bit-perfect)";
-    return b;
+    return String(b);
   }
   function hashHue(str) { let x = 2166136261; for (const ch of String(str)) { x ^= ch.codePointAt(0); x = Math.imul(x, 16777619); } return Math.abs(x) % 360; }
   function initials(str) {
@@ -151,27 +206,27 @@
     return (pick.map((w) => Array.from(w)[0]).join("") || "♪").toUpperCase();
   }
 
-  // ---------------------------------------------------------------- glossary (plain language)
+  // ---------------------------------------------------------------- DSP math & architecture glossary
   const HELP = {
-    signal: ["Sound path", "This is the journey your music takes: from the file on your PC, through the player's high-precision processing, to your DAC. ‘Upsampled’ means the player converts the music to a higher sample rate with very precise math, so your DAC has less work to do."],
-    dac: ["DAC (digital-to-analog converter)", "The box or chip that turns digital music into the signal your headphones, amplifier or speakers play. The player sends sound straight to it, skipping the Windows mixer."],
-    exclusive: ["Exclusive access / bit-perfect", "While music plays, the player takes the DAC all to itself so Windows can't change or mix the sound. Other apps can't play through this DAC until you pause."],
-    released: ["Paused (DAC released)", "When you pause, the player lets go of your DAC so other apps — YouTube, Tidal, games — can use it. Press play to take it back."],
-    filter: ["Upsampling filter", "The recipe used when converting music to a higher sample rate. Filters trade sharpness against ‘ringing’. ‘Automatic’ picks the best one for each track and is recommended."],
-    shaper: ["Noise shaping", "When the player reduces its very high internal precision to what your DAC accepts, it adds a tiny, inaudible noise in a smart place so no detail is lost. ‘Automatic’ is recommended."],
-    dac_bits: ["DAC bit depth", "How much detail each sample carries on its way to your DAC (for example 24 or 32 bits). The player chooses the best your DAC supports."],
-    max_rate: ["Highest sample rate", "The fastest rate the player will send to your DAC. ‘Automatic’ uses the best your DAC supports (often 352.8 or 384 kHz)."],
-    ultimate: ["Ultimate mode", "The player looks 30 seconds ahead in each track to measure its loudest moment exactly. That lets it prevent distortion without lowering the volume more than needed, and pick the best filter."],
-    filters_mode: ["Per-track filter choices", "You (or the community filter list) can pick a preferred filter for specific tracks. This shows whether those preferences are used."],
-    opt: ["Performance profile", "How hard the player works on your PC's processor. Higher profiles use longer, more precise filters."],
-    peak: ["Loudness headroom", "How close the loudest moment is to the digital maximum (0 dB). Numbers below 0 are good. If upsampling would push a track above 0, the player lowers it just enough to avoid distortion. The bar shows the level being sent right now."],
-    dropouts: ["Playback health and dropouts", "A dropout is a tiny gap or click that happens when the PC doesn't deliver sound to the DAC in time. Zero is perfect. One or two can come from heavy PC activity; many usually mean the PC is overloaded or power saving is too aggressive."],
-    quality: ["Hi-Res and CD quality", "CD quality is 16-bit / 44.1 kHz. Recordings with more detail (24-bit, 96 kHz and up) are called Hi-Res. The player handles both with the same care."],
-    volume: ["Where is the volume control?", "To keep the sound bit-perfect, the player never changes the volume digitally. Use the volume knob on your DAC, amplifier or speakers."],
-    upnp: ["Network playback (UPnP)", "Lets other apps on your home network, such as foobar2000 or BubbleUPnP, send music to this player."],
-    capture: ["Tidal / app streaming", "Plays sound from the Tidal desktop app through this player's sound path. It needs an optional driver that is installed separately."],
-    waiting: ["Why is the player waiting?", "The player needs your DAC to make sound. When the DAC is switched off or unplugged, the player waits quietly in the tray instead of closing, checks every few seconds, and carries on by itself as soon as the DAC appears. If you now use a different DAC, choose it in Settings."],
-    update: ["Updates", "Once a day the player asks GitHub whether a newer version exists. Nothing about you or your music is sent. An update is only installed after its digital signature has been checked, so a damaged or tampered download is never run."],
+    signal: ["f64 DSP signal chain", "Pipeline order: FLAC decode → polyphase upsampler (locked to 8fS: 352.8 / 384 kHz in IEEE 754 f64) → optional 50/15 µs de-emphasis → REW stereo FFT convolution (≤ 4M taps/ch, unnormalized) → channel delay → optional linear-phase Kaiser downsampler (< 8fS DACs) → single error-feedback quantizer. Zero intermediate f32 or integer rounding; fixed gain G ≤ 0 dB is applied strictly linearly."],
+    filter: ["Polyphase FIR upsampler metrics", "Linear-phase prototypes use odd length N so DC group delay is exact: gd = (N − 1) / (2·fs_out). Per-phase taps = ceil(N / ratio). Gaussian designs trade time-domain ringing against transition steepness (−0.01 dB edge to −300 dB at fs_in/2). Minimum-phase (cepstral fold) moves energy post-transient (zero pre-ring). Intermediate-phase splits energy between the two. Apodizing steepens before Nyquist to attenuate ADC/SRC pre-ringing already baked into the master. L1 = max_p Σ|h[p,k]| is diagnostic worst-case impulse sum (not program gain)."],
+    shaper: ["Error-feedback noise shaping math", "Clean-room Levinson–Durbin minimum-phase FIR filters bound to output rate (separate frozen tables for 8fS 352.8/384 kHz and 4fS 176.4/192 kHz; never cross-reused). At 384 kHz, 0–20 kHz in-band noise vs flat TPDF: ns-gentle-2 (−14.6 dB, +6 dB pk), ns-wide-9 (−40.6 dB to 40 kHz, +18 dB pk), ns-smooth-15 (−51.5 dB, +15 dB pk), ns-sharp-5 (−58.7 dB, +20 dB pk). Quantization error e[n] = q[n] − v[n] is computed BEFORE clamping so saturation cannot destabilize the feedback loop. At ≤ 96 kHz, ultrasonic room is insufficient so shaped profiles fall back to flat TPDF. Lower-order shapers minimize sample-to-sample code activity (better for NOS R-2R major-carry glitch energy)."],
+    peak: ["Headroom & true-peak formula", "Strict non-boosting gain G = G_up + S ≤ 0 dB (zero dynamic compression). G_up ∈ {0 dB, −3 dB} is binary: 0 dB if source true peak ≤ −3.00 dBFS, else −3 dB. Excess attenuation S = min(0, −(M_hat + G_up + m_q + 1.0 dB)), where M_hat = max(M30, TP + A_tp + A_up(plan) + max(G_c, 0)) using exact cached whole-track peak M when available, G_c = max|H_rew(f)|, A_tp = meter ISP error bound, A_up = filter overshoot bound, and m_q = (1.5·Σ|c_k| + 1.5) LSB quantizer margin. Local peaks use the 64-tap/phase Kaiser 8× gated meter (tp8x-64, ≤ 0.1 dB error). Precedence: exact-M > scan-tp > cached-tp > tag-tp > tag-sp > unknown (−3 dB fail-safe)."],
+    ultimate: ["Ultimate Mode analysis & rules", "30 s look-ahead window (W2) renders once at unity gain in f64 before outputting audio. Detectors: H (bandwidth cliff ≈ 20 kHz / fake hi-res sets effective Nyquist), A (pre-ringing onsets near Nyquist → gauss-apod-4m), L (≥ −10 LUFS + clipped runs → gauss-apod-4m), X (ultrasonic noise shelf > 35–40 kHz), B (effective bit depth in container). Local tracks also run a parallel tp8x-64 whole-file scan (2 s deadline after W2; finishes in background on slow storage). Evidence order: user override (my-filters.yaml / AP_* tags) > cache > file header > W30 > ordinary tags > defaults. Streams (UPnP/ACX) strictly cap look-ahead at 30 s and keep the −3 dB fail-safe."],
+    dac_bits: ["Quantizer resolution vs wire container", "TPDF/shaped quantization targets b ∈ {16, 18, 20, 24} bits (levels = 2^(b−1)), shifted into the top bits of the negotiated wire container (Int32 → 24-in-32 → packed Int24 → Int16). At 16 bits, ns-gentle-2 moves in-band noise from ≈ −106 dBFS (flat TPDF) to ≈ −121 dBFS at 8fS. Resolution is capped at the container width so the DAC never truncates undithered LSBs."],
+    max_rate: ["Output rate cap & < 8fS downsampler", "Internal processing always locks to 8fS (352.8 / 384 kHz) in f64. If the DAC (or --max-rate) limits output below 8fS, the final stage inserts a linear-phase odd-length Kaiser decimator (÷2, ÷4, ÷8; passband ±0.01 dB, aliasing ≤ −190 dB) or exact L/M rational polyphase converter for cross-family devices, before the single quantizer. Same clock family is always preferred (44.1k → 176.4k, not 192k)."],
+    dac: ["DAC transport & endpoint negotiation", "Direct exclusive handle to the hardware endpoint, bypassing Windows mixer, APOs, and SRC. Wire container negotiation order: Int32 → 24-in-32 → packed Int24 → Int16. Both clock families (44.1 kHz / 48 kHz) are probed independently at startup."],
+    exclusive: ["WASAPI Exclusive vs WDM-KS WaveRT", "Event-driven WASAPI Exclusive (default) writes directly to the driver WaveRT DMA ring buffer with zero audiodg mixing. WASAPI Push uses polling fallback. WDM-KS WaveRT (--output wdm-ks / --kernel) opens the kernel streaming pin directly."],
+    released: ["Paused (DAC released)", "Pause drains/stops the exclusive stream and closes the hardware pin immediately so other exclusive or shared apps can claim the DAC. Playback position is retained for seamless resume."],
+    filters_mode: ["Per-track filter policy", "Controls precedence between machine-suggested rules (filterdb Schema 3) and user choices (my-filters.yaml Schema 2 / AP_* tags): auto (user overrides win where specified), mine (user choices), or suggested (always machine rules)."],
+    opt: ["Tap budget & performance profile", "Sets max_taps (≤ 4,000,000). Ultimate Mode enforces 'slow is allowed, lossy is not': if CPU throughput drops below real-time safety for a 4M-class kernel, it selects a shorter mathematically exact filter rather than truncating the chosen FIR tail."],
+    dropouts: ["WaveRT / WASAPI timing health", "Tracks hardware buffer delivery stability: underrun_halves (full DMA half-buffer missed), partial_underrun_halves, rescue_writes (clock-drift rescue), coalesced_wakes, spurious_wakes, max_wake_interval_ms, and wake-interval histogram (nominal event period ≈ 10 ms). Zero underruns = bit-perfect continuous stream."],
+    quality: ["Source PCM classification", "CD: 16-bit / 44.1 or 48 kHz. Hi-Res: > 16-bit or > 48 kHz container (note: Detector H in Ultimate Mode flags fake hi-res with a spectral cliff around 20 kHz and treats real Nyquist as 22.05 / 24 kHz)."],
+    volume: ["Zero digital volume attenuation", "No interactive gain slider exists anywhere in the engine or UI. The only scaling applied is mandatory non-boosting headroom G = G_up + S ≤ 0 dB to avoid inter-sample or convolution clipping. Control playback loudness strictly in the analog domain (DAC / preamp / amp)."],
+    upnp: ["UPnP AV MediaRenderer", "Exposes a Private-network lossless AVTransport endpoint for external control points (BubbleUPnP, foobar2000). Gapless NextURI transitions share the same 8fS f64 state carryover when the rate family matches."],
+    capture: ["Exclusive ACX virtual capture", "Optional kernel ACX 1.1 virtual render endpoint (\\\\.\\ApExclusiveAudio) that routes Tidal Desktop Exclusive output directly into the 8fS f64 DSP pipeline without touching the Windows mixer."],
+    waiting: ["Wait-and-retry endpoint state", "When the selected DAC or music folder is absent/unplugged, the host remains alive in the tray and polls (plus listens to WM_DEVICECHANGE / IMMNotificationClient), automatically restarting the DSP chain on reconnect."],
+    update: ["Minisign 2.x (SLH-DSA) verified updates", "Daily HTTPS GET to GitHub Releases using If-None-Match (zero telemetry). SHA256SUMS is verified offline via compiled-in dual SLH-DSA public keys (minisign-verify), trusted-comment binding, anti-rollback version check, and BCrypt SHA-256 asset hashing before execution."],
   };
 
   // ---------------------------------------------------------------- state
@@ -218,12 +273,14 @@
     npProgress: $("np-progress"), seek: $("seek"), tElapsed: $("t-elapsed"), tRemaining: $("t-remaining"),
     btnPrev: $("btn-prev"), btnPlay: $("btn-play"), btnNext: $("btn-next"),
     btnShuffleActive: $("btn-shuffle-active"), btnOrderActive: $("btn-order-active"), npRestart: $("np-restart"),
-    spSrc: $("sp-src"), spProc: $("sp-proc"), spOut: $("sp-out"), meterFill: $("meter-fill"), levelText: $("level-text"),
+    spSrc: $("sp-src"), spProc: $("sp-proc"), spProcMath: $("sp-proc-math"), spStage3: $("sp-stage3"), spQuant: $("sp-quant"), spQuantMath: $("sp-quant-math"), spOut: $("sp-out"),
+    meterFill: $("meter-fill"), headroomMath: $("headroom-math"), levelText: $("level-text"),
     queueCard: $("queue-card"), queueList: $("queue-list"), queueMeta: $("queue-meta"),
     crumbs: $("crumbs"), libFilter: $("lib-filter"), libSummary: $("lib-summary"), libState: $("lib-state"), libStateTitle: $("lib-state-title"),
     libStateText: $("lib-state-text"), libStateBtn: $("lib-state-btn"), libList: $("lib-list"), libMore: $("lib-more"),
     btnLibShuffle: $("btn-lib-shuffle"), btnLibOrder: $("btn-lib-order"),
     soundGrid: $("sound-grid"), btnSoundSettings: $("btn-sound-settings"),
+    techFilterMetrics: $("tech-filter-metrics"), techHeadroom: $("tech-headroom"), techStages: $("tech-stages"), techWarnings: $("tech-warnings"),
     techFormat: $("tech-format"), techDecision: $("tech-decision"), techPeak: $("tech-peak"), techPeakSrc: $("tech-peak-src"),
     dacName: $("dac-name"), dacAccess: $("dac-access"), dacKv: $("dac-kv"), health: $("health"), healthTitle: $("health-title"), healthText: $("health-text"), healthKv: $("health-kv"),
     optTech: $("opt-tech"),
@@ -603,15 +660,39 @@
     }
     document.title = track ? `${playing ? "▶ " : "❚❚ "}${track.title} — Audiophile Player` : "Audiophile Player";
 
-    // Chips
+    const dsp = s.dsp && typeof s.dsp === "object" ? s.dsp : null;
+    const ult = dsp && dsp.ultimate && typeof dsp.ultimate === "object" ? dsp.ultimate : null;
+    const fm = dsp && dsp.filter_metrics && typeof dsp.filter_metrics === "object" ? dsp.filter_metrics : null;
+
+    // Chips (exact audiophile DSP path always visible)
     const chips = [];
     if (fmt) {
       const q = qualityLabel(fmt.bits, fmt.srcRate);
       if (q) chips.push(h("li", { class: "chip" + (q === "Hi-Res" ? " hi" : "") }, q));
-      chips.push(h("li", { class: "chip" }, `${fmt.bits}-bit / ${fmtRate(fmt.srcRate)}`));
-      if (fmt.outRate !== fmt.srcRate) chips.push(h("li", { class: "chip hi" }, `Upsampled to ${fmtRate(fmt.outRate)}`));
+      chips.push(h("li", { class: "chip dsp" }, `${fmt.bits}-bit / ${fmtRate(fmt.srcRate)}`));
+      const activeFilter = (dsp && dsp.filter) || fmt.filter;
+      const ratioStr = dsp && dsp.ratio ? `${dsp.ratio} ` : "";
+      if (activeFilter) {
+        const ratePart = fmt.outRate !== fmt.internalRate
+          ? `${fmtRate(fmt.internalRate)} f64 → ${fmtRate(fmt.outRate)}`
+          : `${fmtRate(fmt.internalRate)} f64`;
+        chips.push(h("li", { class: "chip hi dsp" }, `${activeFilter} · ${ratioStr}→ ${ratePart}`));
+      } else if (fmt.outRate !== fmt.srcRate) {
+        chips.push(h("li", { class: "chip hi dsp" }, `${fmtRate(fmt.internalRate)} f64 → ${fmtRate(fmt.outRate)}`));
+      }
     }
-    if (opts.ultimate === true && playing) chips.push(h("li", { class: "chip" }, "Ultimate mode"));
+    if (dsp && dsp.effective_shaper) {
+      const shaperTxt = dsp.effective_shaper === "bypass"
+        ? `bypass · ${dsp.output_bits}-bit`
+        : `${dsp.effective_shaper} · ${dsp.output_bits}-bit`;
+      chips.push(h("li", { class: "chip dsp" }, shaperTxt));
+    }
+    if (dsp && finiteNum(dsp.total_gain_db) !== null) {
+      const g = Number(dsp.total_gain_db);
+      chips.push(h("li", { class: "chip " + (g < -0.005 ? "warn" : "dsp") }, `G = ${fmtSignedDb(g, 2)}`));
+    }
+    if (ult && ult.mode) chips.push(h("li", { class: "chip dsp" }, ult.mode));
+    else if (opts.ultimate === true && playing) chips.push(h("li", { class: "chip dsp" }, "ultimate"));
     el.npChips.replaceChildren(...chips);
 
     // Transport
@@ -640,24 +721,112 @@
     }
     paintProgress();
 
-    // Sound path
-    setText(el.spSrc, fmt ? `${fmt.bits}-bit / ${fmtRate(fmt.srcRate)}${qualityLabel(fmt.bits, fmt.srcRate) ? " · " + qualityLabel(fmt.bits, fmt.srcRate) : ""}` : playing ? "Stream" : "—");
-    setText(el.spProc, fmt ? (fmt.outRate !== fmt.srcRate ? `Upsampled to ${fmtRate(fmt.outRate)} with 64-bit precision` : "64-bit precision, no rate change") + (st.prefs.tech && fmt.filter ? ` · ${fmt.filter}` : "") : "—");
-    setText(el.spOut, s.dac ? `${s.dac}${fmt && fmt.wire && st.prefs.tech ? " · " + fmt.wire : ""}` : "—");
+    // Signal chain (always exact algorithms + filter/shaper math)
+    const srcParts = [];
+    if (fmt) {
+      srcParts.push(`${fmt.bits}-bit / ${fmtRate(fmt.srcRate)}`);
+      if (dsp && dsp.effective_nyquist_hz) srcParts.push(`real BW ≤ ${formatHzShort(dsp.effective_nyquist_hz)}`);
+      if (dsp && dsp.hf_noise_filter) srcParts.push("HF filter");
+    } else if (playing) {
+      srcParts.push("Stream");
+    }
+    setText(el.spSrc, srcParts.length ? srcParts.join(" · ") : "—");
 
-    // Meter (prefer numeric status.peak with signed dBFS values; fall back to parsing current_peak)
+    if (fmt) {
+      const fName = (dsp && dsp.filter) || fmt.filter || "—";
+      const rTxt = dsp && dsp.ratio ? ` (${dsp.ratio} → ${fmtRate(fmt.internalRate)} f64)` : ` (→ ${fmtRate(fmt.internalRate)} f64)`;
+      const reasonTxt = dsp && dsp.filter_overridden ? " [override]" : (ult && ult.winning_rule ? ` [${ult.winning_rule}]` : "");
+      setText(el.spProc, `${fName}${rTxt}${reasonTxt}`);
+      if (fm) {
+        const lvl20 = finiteNum(fm.level_at_20khz_db);
+        const bits = [
+          fm.phase ? `${fm.phase}-phase` : null,
+          fm.num_taps ? `N=${Number(fm.num_taps).toLocaleString()} (${Number(fm.taps_per_phase).toLocaleString()}t/ph)` : null,
+          finiteNum(fm.length_ms) !== null ? `${Number(fm.length_ms).toFixed(2)} ms` : null,
+          finiteNum(fm.group_delay_ms) !== null ? `gd=${Number(fm.group_delay_ms).toFixed(2)} ms` : null,
+          finiteNum(fm.passband_edge_hz) !== null ? `−0.01 dB @ ${formatHzShort(fm.passband_edge_hz)}` : null,
+          lvl20 !== null ? `${fmtSignedDb(lvl20, 4)} @ 20 kHz` : null,
+          finiteNum(fm.stopband_db) !== null && finiteNum(fm.stopband_edge_hz) !== null ? `stop ${Number(fm.stopband_db).toFixed(0)} dB @ ${formatHzShort(fm.stopband_edge_hz)}` : null,
+          finiteNum(fm.l1_norm) !== null ? `L1=${Number(fm.l1_norm).toFixed(3)} (${fmtSignedDb(fm.l1_norm_db, 2)})` : null,
+        ].filter(Boolean);
+        setText(el.spProcMath, bits.join(" · "));
+        el.spProcMath.hidden = bits.length === 0;
+      } else if (fName === "null") {
+        setText(el.spProcMath, "1:1 IEEE 754 f64 pass-through (zero resampling, zero delay)");
+        el.spProcMath.hidden = false;
+      } else {
+        el.spProcMath.hidden = true;
+      }
+    } else {
+      setText(el.spProc, "—");
+      el.spProcMath.hidden = true;
+    }
+
+    if (dsp) {
+      const s3 = [];
+      s3.push(dsp.convolver_active ? `REW: ${dsp.convolver}` : "REW: bypass");
+      if (dsp.deemphasis) s3.push(`De-emph: ${dsp.deemphasis_name}`);
+      if (dsp.delay && dsp.delay !== "null-delay") s3.push(`Delay: ${dsp.delay}`);
+      else s3.push("Delay: none");
+      if (fmt && fmt.outRate !== fmt.internalRate) {
+        s3.push(`Downsample: ${dsp.downsampler} → ${fmtRate(fmt.outRate)}`);
+      }
+      setText(el.spStage3, s3.join(" · "));
+
+      const fallback = dsp.requested_shaper && dsp.requested_shaper !== dsp.effective_shaper;
+      const shaperHead = fallback
+        ? `${dsp.effective_shaper} (${dsp.output_bits}-bit) ← ${dsp.requested_shaper} cap`
+        : `${dsp.effective_shaper} (${dsp.output_bits}-bit)`;
+      setText(el.spQuant, `${shaperHead} → ${dsp.wire_format}`);
+      const sm = shaperSpecText(dsp.effective_shaper, fmt ? fmt.outRate : null);
+      setText(el.spQuantMath, sm || "");
+      el.spQuantMath.hidden = !sm;
+    } else {
+      setText(el.spStage3, playing ? "—" : "—");
+      setText(el.spQuant, fmt && fmt.wire ? `${fmt.wire} (server did not send DSP detail)` : "—");
+      el.spQuantMath.hidden = true;
+    }
+
+    const outParts = [];
+    if (s.dac) outParts.push(s.dac);
+    if (fmt && fmt.outRate) outParts.push(fmtRate(fmt.outRate));
+    if (dsp && dsp.wire_format) outParts.push(dsp.wire_format);
+    else if (fmt && fmt.wire) outParts.push(fmt.wire);
+    if (s.output_backend) outParts.push(s.output_backend);
+    setText(el.spOut, outParts.length ? outParts.join(" · ") : "—");
+
+    // Meter & exact headroom math decomposition
     const sp = s.peak && typeof s.peak === "object" ? s.peak : null;
     const spTrack = sp ? finiteNum(sp.dbfs) : null;
     const spLive = sp ? finiteNum(sp.live_dbfs) : null;
     const peak = (spTrack !== null || spLive !== null)
       ? { track: spTrack !== null ? spTrack : spLive, live: spLive }
       : parsePeak(s.current_peak);
-    const peakSrcLabel = (sp && typeof sp.source === "string" && sp.source) ? sp.source : s.peak_source;
+    const peakSrcLabel = (sp && typeof sp.source === "string" && sp.source) ? sp.source : (ult && ult.peak_source) || s.peak_source;
     const level = peak ? (peak.live !== null && playing ? peak.live : peak.track) : null;
     el.meterFill.style.width = level === null ? "0%" : Math.max(0, Math.min(100, ((level + 30) / 30) * 100)).toFixed(1) + "%";
-    if (!peak) setText(el.levelText, playing ? "Measuring…" : "Shown while music is playing.");
-    else if (peak.track > 0) setText(el.levelText, `This track's loudest moment would go ${peak.track.toFixed(1)} dB over the maximum, so the player turns it down just enough to keep it clean.`);
-    else setText(el.levelText, `Loudest moment: ${Math.abs(peak.track).toFixed(1)} dB below maximum — no distortion.` + (st.prefs.tech && peakSrcLabel ? ` (${peakSrcLabel})` : ""));
+
+    const mItems = [];
+    if (dsp) {
+      mItems.push(mathItem("G_up", fmtSignedDb(dsp.headroom_gain_db, 2)));
+      mItems.push(mathItem("S", fmtSignedDb(dsp.conv_scale_db, 2)));
+      mItems.push(mathItem("G", fmtSignedDb(dsp.total_gain_db, 2)));
+      if (ult) {
+        mItems.push(mathItem("m_q", Number(ult.quantizer_margin_db || 0).toFixed(5) + " dB"));
+        if (finiteNum(ult.a_tp_db) !== null) mItems.push(mathItem("A_tp", Number(ult.a_tp_db).toFixed(2) + " dB"));
+        if (finiteNum(ult.a_up_db) !== null) mItems.push(mathItem("A_up", Number(ult.a_up_db).toFixed(2) + " dB"));
+        if (finiteNum(ult.cached_m_dbfs) !== null) mItems.push(mathItem("M", fmtSignedDbfs(ult.cached_m_dbfs, 2, "dBFS")));
+        if (finiteNum(ult.m30_dbfs) !== null) mItems.push(mathItem("M30", fmtSignedDbfs(ult.m30_dbfs, 2, "dBFS")));
+      }
+    }
+    if (peak && finiteNum(peak.live) !== null && playing) mItems.push(mathItem("Live DAC", fmtSignedDbfs(peak.live, 2, "dBFS")));
+    if (peakSrcLabel) mItems.push(mathItem("src", peakSrcLabel));
+    el.headroomMath.replaceChildren(...mItems);
+    el.headroomMath.hidden = mItems.length === 0;
+
+    if (!peak) setText(el.levelText, playing ? "Measuring peak…" : "Shown while music is playing.");
+    else if (dsp) setText(el.levelText, dsp.headroom_reason || `Peak ${fmtSignedDbfs(peak.track, 2, "dBFS")} · fixed gain G = ${fmtSignedDb(dsp.total_gain_db, 2)}`);
+    else setText(el.levelText, `Peak: ${fmtSignedDbfs(peak.track, 2, "dBFS")}` + (peakSrcLabel ? ` (${peakSrcLabel})` : ""));
 
     // Engine state (waiting for DAC, restarting, …) and updates
     const eng = renderEngine(s);
@@ -678,8 +847,8 @@
     setText(el.miniTitle, eng && !eng.busy ? eng.title : track ? track.title : "Nothing playing");
     setText(el.miniSub, eng && !eng.busy ? "Open to see what to do" : track ? (playing ? [track.artist, track.album].filter(Boolean).join(" · ") || MODE_PLAIN[s.mode] || "" : "Paused") : "Tap to start music");
 
-    renderSound(s, opts, fmt);
-    renderDevice(s, opts);
+    renderSound(s, opts, fmt, dsp);
+    renderDevice(s, opts, dsp);
     renderAbout(s);
     renderActivity();
   }
@@ -693,29 +862,98 @@
     el.npArtImg.src = "/api/v1/art/current?v=" + hashHue(key) + "-" + key.length;
   }
 
-  // ---------------------------------------------------------------- render: sound
+  // ---------------------------------------------------------------- render: sound & DSP
   function settingCard(label, value, plain, helpKey) {
     return h("article", { class: "card setting" },
       h("header", { class: "card-head" }, h("span", { class: "setting-label", text: label }),
-        helpKey ? h("button", { type: "button", class: "help-btn", "data-help": helpKey, "aria-label": `What does ${label} mean?` }, icon("help"), h("span", { text: "What's this?" })) : null),
-      h("p", { class: "setting-value", text: value }),
+        helpKey ? h("button", { type: "button", class: "help-btn", "data-help": helpKey, "aria-label": `DSP details for ${label}` }, icon("help"), h("span", { text: "Math" })) : null),
+      h("p", { class: "setting-value mono", text: value }),
       plain ? h("p", { class: "setting-plain", text: plain }) : null);
   }
   let lastSoundKey = "";
-  function renderSound(s, o, fmt) {
-    const key = JSON.stringify([o, fmt && fmt.filter, st.prefs.tech]);
+  function renderSound(s, o, fmt, dsp) {
+    const ult = dsp && dsp.ultimate && typeof dsp.ultimate === "object" ? dsp.ultimate : null;
+    const fm = dsp && dsp.filter_metrics && typeof dsp.filter_metrics === "object" ? dsp.filter_metrics : null;
+    const key = JSON.stringify([o, fmt, dsp, s.current_peak, s.peak_source]);
     if (key !== lastSoundKey) {
       lastSoundKey = key;
       const auto = (v) => v === undefined || v === null || v === "auto";
+      const activeFilter = (dsp && dsp.filter) || (fmt && fmt.filter) || null;
+      const filterSub = [];
+      filterSub.push(auto(o.filter) ? "policy: auto" : `policy: fixed (${o.filter})`);
+      if (dsp && dsp.filter_overridden) filterSub.push("override active");
+      if (activeFilter && FILTER_SPECS[activeFilter]) filterSub.push(FILTER_SPECS[activeFilter]);
+      if (fm && fm.num_taps) filterSub.push(`${Number(fm.num_taps).toLocaleString()} taps (${Number(fm.taps_per_phase).toLocaleString()}/ph, gd ${Number(fm.group_delay_ms).toFixed(2)} ms, L1 ${fmtSignedDb(fm.l1_norm_db, 2)})`);
+
+      const activeShaper = (dsp && dsp.effective_shaper) || null;
+      const shaperSub = [];
+      shaperSub.push(auto(o.shaper) ? "policy: auto" : `policy: fixed (${o.shaper})`);
+      if (dsp && dsp.requested_shaper && dsp.requested_shaper !== dsp.effective_shaper) {
+        shaperSub.push(`fallback from ${dsp.requested_shaper}`);
+      }
+      const sm = shaperSpecText(activeShaper || (auto(o.shaper) ? "ns-gentle-2" : String(o.shaper)), fmt ? fmt.outRate : null);
+      if (sm) shaperSub.push(sm);
+
+      const ultVal = ult ? ult.mode : (o.ultimate === true ? "enabled (idle)" : o.ultimate === false ? "off" : "—");
+      const ultSub = [];
+      if (ult) {
+        ultSub.push(`rule: ${ult.winning_rule}`);
+        if (Array.isArray(ult.fired_rules) && ult.fired_rules.length) ultSub.push(`fired: ${ult.fired_rules.join(", ")}`);
+        if (ult.override_label && ult.suggested_filter) ultSub.push(`${ult.override_label} vs suggested ${ult.suggested_filter} (${ult.suggested_rule || "rule"})`);
+        if (finiteNum(ult.throughput_x_rt) !== null) ultSub.push(`${Number(ult.throughput_x_rt).toFixed(1)}× RT`);
+        if (ult.peak_scan_ms !== null && ult.peak_scan_ms !== undefined) ultSub.push(`scan ${ult.peak_scan_ms} ms`);
+      } else {
+        ultSub.push(o.ultimate === true ? "30 s f64 look-ahead + Detectors H/A/L/X/B + tp8x-64 scan." : "Enable for per-master filter & exact-M headroom.");
+      }
+
+      const rateVal = fmt
+        ? (fmt.outRate !== fmt.internalRate
+            ? `${fmtRate(fmt.srcRate)} → ${fmtRate(fmt.internalRate)} → ${fmtRate(fmt.outRate)}`
+            : `${fmtRate(fmt.srcRate)} → ${fmtRate(fmt.internalRate)} f64`)
+        : (auto(o.max_rate) ? "auto (8fS target)" : `cap ${fmtRate(o.max_rate) || String(o.max_rate)}`);
+      const rateSub = [];
+      rateSub.push(auto(o.max_rate) ? "max_rate: auto" : `max_rate: ${fmtRate(o.max_rate)}`);
+      if (dsp && dsp.downsampler && dsp.downsampler !== "bypass") rateSub.push(`downsampler: ${dsp.downsampler}`);
+      else if (fmt && fmt.outRate === fmt.internalRate) rateSub.push("downsampler: bypass (native 8fS)");
+
+      const quantVal = dsp ? `${dsp.output_bits}-bit → ${dsp.wire_format}` : (o.dac_bits ? `${o.dac_bits}-bit` : "—");
+      const quantSub = [];
+      if (o.dac_bits) quantSub.push(`target dac_bits: ${o.dac_bits}`);
+      if (ult) quantSub.push(`m_q = ${Number(ult.quantizer_margin_db || 0).toFixed(5)} dB`);
+
+      const convVal = dsp ? (dsp.convolver_active ? "REW active" : "REW bypass") : "—";
+      const convSub = dsp
+        ? [dsp.convolver, dsp.deemphasis ? `de-emph: ${dsp.deemphasis_name}` : "de-emph: off", `delay: ${dsp.delay}`]
+        : ["Active track convolution, de-emphasis & delay shown during playback."];
+
+      const policyVal = `${o.filters_mode || "—"} · ${o.opt || "auto"}`;
+      const policySub = o.max_taps ? `max_taps: ${Number(o.max_taps).toLocaleString()} (strict ≤ 4,000,000)` : null;
+
       el.soundGrid.replaceChildren(
-        settingCard("Upsampling filter", auto(o.filter) ? "Automatic" : String(o.filter), (auto(o.filter) ? "Best filter chosen for each track." : "Fixed for every track.") + (fmt && fmt.filter ? ` Now using: ${fmt.filter}.` : ""), "filter"),
-        settingCard("Noise shaping", auto(o.shaper) ? "Automatic" : String(o.shaper), auto(o.shaper) ? "Recommended." : null, "shaper"),
-        settingCard("Ultimate mode", o.ultimate === true ? "On" : o.ultimate === false ? "Off" : "—", o.ultimate === true ? "Measures every track ahead of time for the cleanest result." : "Turn on for the most accurate processing.", "ultimate"),
-        settingCard("Highest sample rate", auto(o.max_rate) ? "Automatic" : fmtRate(o.max_rate) || String(o.max_rate), auto(o.max_rate) ? "As high as your DAC allows." : null, "max_rate"),
-        settingCard("DAC bit depth", o.dac_bits ? `${o.dac_bits}-bit` : "—", null, "dac_bits"),
-        settingCard("Per-track filter choices", o.filters_mode ? String(o.filters_mode) : "—", null, "filters_mode"),
-        st.prefs.tech ? settingCard("Performance profile", o.opt ? String(o.opt) : "—", o.max_taps ? `Up to ${o.max_taps} filter taps.` : null, "opt") : null,
+        settingCard("Upsampling filter", activeFilter || (auto(o.filter) ? "auto" : String(o.filter)), filterSub.join(" · "), "filter"),
+        settingCard("Noise shaper", activeShaper || (auto(o.shaper) ? "auto" : String(o.shaper)), shaperSub.join(" · "), "shaper"),
+        settingCard("Ultimate Mode", ultVal, ultSub.join(" · "), "ultimate"),
+        settingCard("Sample rate path", rateVal, rateSub.join(" · "), "max_rate"),
+        settingCard("Quantizer & wire", quantVal, quantSub.join(" · ") || null, "dac_bits"),
+        settingCard("Convolver & delay", convVal, convSub.join(" · "), "signal"),
+        settingCard("Policy & tap budget", policyVal, policySub, "opt"),
       );
+    }
+
+    if (fm) {
+      const lvl20 = finiteNum(fm.level_at_20khz_db);
+      setText(el.techFilterMetrics, `phase=${fm.phase} N=${fm.num_taps} (${fm.taps_per_phase}t/ph, ${Number(fm.length_ms).toFixed(2)} ms, gd=${Number(fm.group_delay_ms).toFixed(2)} ms) -0.01dB=${Number(fm.passband_edge_hz).toFixed(0)}Hz ${lvl20 !== null ? fmtSignedDb(lvl20, 4) + "@20k" : "n/a@20k"} stop=${Number(fm.stopband_edge_hz).toFixed(0)}Hz(${Number(fm.stopband_db).toFixed(0)}dB) L1=${Number(fm.l1_norm).toFixed(3)}(${fmtSignedDb(fm.l1_norm_db, 2)})`);
+    } else {
+      setText(el.techFilterMetrics, "—");
+    }
+    if (dsp) {
+      setText(el.techHeadroom, `mode=${dsp.headroom_mode} G_up=${fmtSignedDb(dsp.headroom_gain_db, 2)} S=${fmtSignedDb(dsp.conv_scale_db, 2)} G=${fmtSignedDb(dsp.total_gain_db, 2)} | ${dsp.headroom_reason}`);
+      setText(el.techStages, `deemph=${dsp.deemphasis ? dsp.deemphasis_name : "off"} | conv=${dsp.convolver} | delay=${dsp.delay} | down=${dsp.downsampler} | shaper=${dsp.requested_shaper}→${dsp.effective_shaper} (${dsp.output_bits}-bit, ${dsp.wire_format})`);
+      setText(el.techWarnings, ult && Array.isArray(ult.warnings) && ult.warnings.length ? ult.warnings.join(" | ") : "none");
+    } else {
+      setText(el.techHeadroom, "—");
+      setText(el.techStages, "—");
+      setText(el.techWarnings, "—");
     }
     setText(el.techFormat, s.current_format || "—");
     setText(el.techDecision, s.current_decision || "—");
@@ -725,20 +963,21 @@
 
   // ---------------------------------------------------------------- render: device
   let lastDeviceKey = "";
-  function renderDevice(s, o) {
+  function renderDevice(s, o, dsp) {
     const eng = engineState(s);
-    const key = JSON.stringify([s.dac, s.is_playing, s.output_backend, o, s.last_playback_stats, eng.state, eng.wanted_dac, st.prefs.tech]);
+    const key = JSON.stringify([s.dac, s.is_playing, s.output_backend, o, dsp && dsp.wire_format, dsp && dsp.output_bits, s.last_playback_stats, eng.state, eng.wanted_dac, st.prefs.tech]);
     if (key === lastDeviceKey) return;
     lastDeviceKey = key;
     const missing = eng.state === "waiting_for_dac" || eng.state === "dac_lost";
     setText(el.dacName, missing ? (eng.wanted_dac || "Your DAC") : s.dac || "No DAC selected");
-    setText(el.dacAccess, missing ? "Not connected — the player is waiting for it." : s.is_playing ? "In use by Audiophile Player — other apps can't play through it right now." : "Free — other apps can use it until you press play.");
+    setText(el.dacAccess, missing ? "Not connected — waiting for endpoint arrival." : s.is_playing ? "Exclusive lock held — Windows mixer/APO/SRC bypassed." : "Released — endpoint free for other applications.");
     kvList(el.dacKv, [
-      ["Connection", backendPlain(s.output_backend)],
-      ["Format sent", o.dac_wire_format ? `${o.dac_wire_format}` : null],
-      ["Rate for CD-family music", fmtRate(o.dac_rate_44k) || (o.dac_rate_44k === null ? "Not supported" : null)],
-      ["Rate for 48 kHz-family music", fmtRate(o.dac_rate_48k) || (o.dac_rate_48k === null ? "Not supported" : null)],
-      st.prefs.tech ? ["Output mode", o.output || null] : null,
+      ["Transport", backendPlain(s.output_backend)],
+      ["Output mode", o.output || null],
+      ["Wire container", (dsp && dsp.wire_format) || o.dac_wire_format || null],
+      ["Dither resolution", dsp && dsp.output_bits ? `${dsp.output_bits}-bit` : (o.dac_bits ? `${o.dac_bits}-bit` : null)],
+      ["44.1 kHz family", fmtRate(o.dac_rate_44k) || (o.dac_rate_44k === null ? "Not supported" : null)],
+      ["48 kHz family", fmtRate(o.dac_rate_48k) || (o.dac_rate_48k === null ? "Not supported" : null)],
     ]);
     const ps = s.last_playback_stats;
     if (ps && typeof ps === "object") {
@@ -747,14 +986,21 @@
       const total = drops + partial;
       const level = total === 0 ? "good" : total <= 3 ? "warn" : "bad";
       el.health.dataset.level = level;
-      setText(el.healthTitle, level === "good" ? "Smooth playback — no dropouts" : level === "warn" ? `${total} brief dropout${total === 1 ? "" : "s"} in the last track` : `${total} dropouts in the last track`);
-      setText(el.healthText, level === "good" ? "Your PC delivered every sample to the DAC on time." : level === "warn" ? "Usually caused by a moment of heavy PC activity. Nothing to worry about unless it keeps happening." : "Your PC may be overloaded or saving power too aggressively. Close heavy apps, or set Windows power mode to ‘Best performance’.");
+      setText(el.healthTitle, level === "good" ? "Bit-continuous — 0 underruns" : level === "warn" ? `${total} underrun${total === 1 ? "" : "s"} in last track` : `${total} underruns in last track`);
+      setText(el.healthText, level === "good" ? "Every DMA buffer half delivered on schedule." : level === "warn" ? "Transient DPC/scheduler stall. Check power plan if recurring." : "Sustained underruns — check CPU load, DPC latency, or power throttling.");
+      const hist = Array.isArray(ps.wake_interval_histogram_ms)
+        ? ps.wake_interval_histogram_ms.map((b) => `${b.ms}ms:${b.count}`).join(" ")
+        : null;
       kvList(el.healthKv, [
         ["Last track", stripExt(baseName(ps.track))],
-        ["Sample rate", fmtRate(ps.sample_rate_hz)],
-        ["Dropouts", String(total)],
-        st.prefs.tech ? ["Longest wake gap", ps.max_wake_interval_ms !== undefined ? `${ps.max_wake_interval_ms} ms` : null] : null,
-        st.prefs.tech ? ["Rescue writes", ps.rescue_writes !== undefined ? String(ps.rescue_writes) : null] : null,
+        ["Rate / wire", [fmtRate(ps.sample_rate_hz), ps.wire_format].filter(Boolean).join(" · ") || null],
+        ["Underruns (full / partial)", `${drops} / ${partial}`],
+        ["Max wake interval", ps.max_wake_interval_ms !== undefined ? `${ps.max_wake_interval_ms} ms` : null],
+        st.prefs.tech && ps.frames_played !== undefined ? ["Frames played", Number(ps.frames_played).toLocaleString()] : null,
+        st.prefs.tech && ps.notifications !== undefined ? ["DMA notifications", Number(ps.notifications).toLocaleString()] : null,
+        st.prefs.tech && ps.coalesced_wakes !== undefined ? ["Coalesced / spurious wakes", `${ps.coalesced_wakes} / ${ps.spurious_wakes || 0}`] : null,
+        st.prefs.tech && ps.rescue_writes !== undefined ? ["Rescue writes", String(ps.rescue_writes)] : null,
+        st.prefs.tech && hist ? ["Wake histogram", hist] : null,
       ]);
     } else {
       el.health.dataset.level = "unknown";
@@ -1827,10 +2073,65 @@
       idx = (i + list.length) % list.length;
       const f = list[idx];
       const out = f.rate % 44100 === 0 ? 352800 : 384000;
+      const ratio = out / f.rate;
+      const filter = f.rate >= 88200 ? "gauss-hires-lp" : (idx % 2 === 0 ? "gauss-apod-4m" : "sinc-steep-4m");
+      const shaper = settings.shaper && settings.shaper !== "auto" ? settings.shaper : "ns-gentle-2";
+      const pk = Number((-(0.3 + (hashHue(f.path) % 40) / 10)).toFixed(2));
+      const convGain = 8.49;
+      const gUp = pk > -3.0 ? -3.0 : 0.0;
+      const sScale = Math.min(0, Number((-(pk + 0.1 + 0.45 + convGain + gUp + 1.0)).toFixed(2)));
+      const totalG = Number((gUp + sScale).toFixed(2));
       s.is_playing = true; s.dac_claimed = true; s.mode = mode; s.current_track = f.path;
-      s.current_format = `[ultimate: cached] ${f.bits}/${f.rate} Hz -> ${out} Hz f64 (sinc-mp-long, exact headroom, no convolver, none, ${f.dur.toFixed(1)} s, shaped-32) | WASAPI Exclusive Int32`;
-      s.current_decision = "phase=minimum N=1048576 (8192t/ph, 23.22ms, gd=1.10ms) -0.01dB=20000Hz +0.0000dB@20k stop=22050Hz(170dB) L1=1.204(+1.61dB)";
-      const pk = -(0.3 + (hashHue(f.path) % 40) / 10);
+      s.format = { src_bits: f.bits, src_rate: f.rate, internal_rate: out, out_rate: out, out_bits: settings.dac_bits || 24, output: "WASAPI Exclusive", exclusive: true, filter, wire: "Int32" };
+      s.dsp = {
+        ratio: `${ratio}x`,
+        filter,
+        filter_reason: f.rate >= 88200 ? `ultimate: clean hi-res (${f.rate} Hz) -> ${filter}` : `ultimate: Rule A (cache(WT)) -> ${filter}`,
+        filter_overridden: false,
+        effective_nyquist_hz: null,
+        hf_noise_filter: false,
+        filter_metrics: filter === "gauss-hires-lp"
+          ? { phase: "linear", num_taps: 737, taps_per_phase: 369, length_ms: 1.92, group_delay_ms: 0.96, passband_edge_hz: f.rate * 0.42, level_at_20khz_db: 0.0, stopband_edge_hz: f.rate / 2, stopband_db: -300, l1_norm: 2.486, l1_norm_db: 7.91 }
+          : { phase: "linear", num_taps: filter === "sinc-steep-4m" ? 1048561 : 524289, taps_per_phase: filter === "sinc-steep-4m" ? 131071 : 65537, length_ms: filter === "sinc-steep-4m" ? 2972.11 : 1486.08, group_delay_ms: filter === "sinc-steep-4m" ? 1486.05 : 743.04, passband_edge_hz: 22030, level_at_20khz_db: 0.0, stopband_edge_hz: f.rate / 2, stopband_db: filter === "sinc-steep-4m" ? -200 : -300, l1_norm: filter === "sinc-steep-4m" ? 6.719 : 5.787, l1_norm_db: filter === "sinc-steep-4m" ? 16.55 : 15.25 },
+        deemphasis: false,
+        deemphasis_name: "none",
+        convolver: `rew-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB)${sScale < 0 ? ` [scale ${sScale.toFixed(2)} dB]` : ""}`,
+        convolver_active: true,
+        delay: "null-delay",
+        downsampler: "bypass",
+        requested_shaper: shaper,
+        effective_shaper: shaper,
+        shaper_overridden: settings.shaper !== "auto",
+        output_bits: settings.dac_bits || 24,
+        wire_format: "Int32",
+        headroom_mode: gUp < 0 ? "-3 dB" : "0 dB",
+        headroom_gain_db: gUp,
+        conv_scale_db: sScale,
+        total_gain_db: totalG,
+        headroom_reason: `ultimate cached exact M=${(pk + 4.1).toFixed(2)} dBFS (source_tp=${pk.toFixed(2)} dBFS -> G_up=${gUp} dB, S=${sScale.toFixed(2)} dB, m_q=0.00000 dB, dac_margin=1.00 dB) -> fixed gain ${totalG.toFixed(2)} dB`,
+        ultimate: {
+          mode: "ultimate: cached",
+          winning_rule: f.rate >= 88200 ? "rule_R_hires_clean" : "rule_A_apodizing",
+          override_label: null,
+          suggested_filter: filter,
+          suggested_rule: f.rate >= 88200 ? "rule_R_hires_clean" : "rule_A_apodizing",
+          fired_rules: f.rate >= 88200 ? [] : ["A(apod:cache(WT))"],
+          cache_hit: true,
+          m30_dbfs: Number((pk + 2.4).toFixed(2)),
+          cached_m_dbfs: Number((pk + 4.1).toFixed(2)),
+          fixed_gain_db: totalG,
+          quantizer_margin_db: 0.0,
+          peak_source: "exact-M",
+          peak_scan_ms: null,
+          a_tp_db: 0.1,
+          a_up_db: filter === "gauss-hires-lp" ? 0.1 : 0.45,
+          throughput_x_rt: 58.7,
+          warnings: [],
+        },
+      };
+      s.current_format = `[ultimate: cached] ${f.bits}/${f.rate} Hz -> ${out} Hz f64 (${filter}, ${gUp} dB, rew-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB), null-delay, ${f.dur.toFixed(1)} s) | WASAPI Exclusive Int32`;
+      s.current_decision = `mode=[ultimate: cached] rule=${s.dsp.ultimate.winning_rule} fired=[${s.dsp.ultimate.fired_rules.join(",") || "none"}] M=${s.dsp.ultimate.cached_m_dbfs.toFixed(2)}dBFS(cached) peak_source=exact-M G=${totalG.toFixed(3)}dB m_q=0.00000dB speed=58.7xRT`;
+      s.peak = { dbfs: pk, live_dbfs: -12.0, source: "exact-M" };
       s.current_peak = `${pk.toFixed(2)} dBFS (exact-M) · Live DAC: -12.00 dBFS`; s.peak_source = "exact-M";
       s.position_s = 0; s.duration_s = f.dur;
       log(`playing ${f.path}`);
@@ -1847,6 +2148,7 @@
       if (!s.is_playing) return;
       s.position_s = Math.round((s.position_s + 1) * 10) / 10;
       const live = -(4 + Math.random() * 14);
+      if (s.peak) s.peak.live_dbfs = Number(live.toFixed(2));
       s.current_peak = s.current_peak.replace(/Live DAC: [-+\d.]+/, "Live DAC: " + live.toFixed(2));
       if (s.position_s >= s.duration_s) {
         if (mode === "Play File") { pause("track finished"); return; }
@@ -1854,7 +2156,7 @@
       }
       emit();
     }
-    function clearTrack() { s.is_playing = false; s.dac_claimed = false; s.position_s = null; s.duration_s = null; s.current_track = null; s.current_format = null; s.current_decision = null; s.current_peak = null; s.peak_source = null; }
+    function clearTrack() { s.is_playing = false; s.dac_claimed = false; s.position_s = null; s.duration_s = null; s.current_track = null; s.current_format = null; s.format = null; s.dsp = null; s.peak = null; s.current_decision = null; s.current_peak = null; s.peak_source = null; }
     function pause(why) { clearTrack(); s.mode = "Paused (DAC released)"; log(why || "pause (DAC released)"); emit(); }
     function filesUnder(dir) {
       const n = dir.toLowerCase().replace(/\\+$/, "") + "\\";
@@ -1935,12 +2237,12 @@
 
     // ---- settings validation (same rules as the server plan)
     const CHOICES = {
-      filter: [{ value: "auto", label: "Automatic (recommended)" }, { value: "minphase-long", label: "Minimum phase, long" }, { value: "intermediate-long", label: "Intermediate phase, long" }, { value: "gauss-hires-lp", label: "Gaussian hi-res, linear phase" }, { value: "sinc-steep-4m", label: "Steep sinc (4M taps)" }, { value: "short-lp", label: "Short, linear phase" }],
-      shaper: [{ value: "auto", label: "Automatic (recommended)" }, { value: "ns-gentle-2", label: "Gentle" }, { value: "ns-sharp-5", label: "Sharp" }, { value: "ns-smooth-15", label: "Smooth" }, { value: "tpdf", label: "Plain dither (TPDF)" }, { value: "bypass", label: "Off (bypass)" }],
+      filter: [{ value: "auto", label: "auto — Adaptive per-track (recommended)" }, { value: "minphase-long", label: "minphase-long — Minimum-phase Gaussian (−300 dB)" }, { value: "intermediate-long", label: "intermediate-long — Intermediate-phase Gaussian" }, { value: "gauss-hires-lp", label: "gauss-hires-lp — Hi-res linear-phase Gaussian (−300 dB)" }, { value: "gauss-apod-4m", label: "gauss-apod-4m — Apodizing Gaussian (4M class, −300 dB)" }, { value: "sinc-steep-4m", label: "sinc-steep-4m — Steep Kaiser sinc (4M class)" }, { value: "short-lp", label: "short-lp — Short linear-phase Gaussian (−150 dB)" }],
+      shaper: [{ value: "auto", label: "auto — ns-gentle-2 @ 4fS/8fS, tpdf ≤ 96 kHz" }, { value: "ns-gentle-2", label: "ns-gentle-2 — 2nd-order (−14.6 dB in-band, +6 dB pk)" }, { value: "ns-sharp-5", label: "ns-sharp-5 — 5th-order (−58.7 dB in-band, +20 dB pk)" }, { value: "ns-smooth-15", label: "ns-smooth-15 — 15th-order (−51.5 dB in-band, +15 dB pk)" }, { value: "ns-wide-9", label: "ns-wide-9 — 9th-order 40 kHz (−40.6 dB, +18 dB pk)" }, { value: "tpdf", label: "tpdf — Flat triangular dither (0 dB shaping)" }, { value: "bypass", label: "bypass — No dither (native 32-bit 8fS)" }],
       max_rate: [null, 384000, 352800, 192000, 176400, 96000, 88200, 48000, 44100],
       dac_bits: [24, 20, 18, 16],
-      opt: [{ value: null, label: "Automatic (recommended)" }, { value: "normal", label: "Normal" }, { value: "high", label: "High" }, { value: "extreme", label: "Extreme" }],
-      output: [{ value: "wasapi", label: "WASAPI Exclusive (recommended)" }, { value: "wasapi-push", label: "WASAPI Exclusive, push mode" }, { value: "wdm-ks", label: "Kernel streaming (WDM-KS)" }],
+      opt: [{ value: null, label: "auto (recommended)" }, { value: "normal", label: "normal" }, { value: "high", label: "high" }, { value: "extreme", label: "extreme" }],
+      output: [{ value: "wasapi", label: "WASAPI Exclusive (event-driven)" }, { value: "wasapi-push", label: "WASAPI Exclusive (push polling)" }, { value: "wdm-ks", label: "WDM-KS WaveRT (kernel streaming)" }],
     };
     const APPLY = { music_dir: "restart", device: "restart", output: "restart", ultimate: "restart", max_rate: "restart", filter: "restart", shaper: "restart", dac_bits: "restart", opt: "restart", upnp_enabled: "network", upnp_name: "network", capture_enabled: "restart", autostart: "instant", update_check: "instant" };
     function validate(values) {

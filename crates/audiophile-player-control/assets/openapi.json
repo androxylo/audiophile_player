@@ -835,6 +835,12 @@
               { "type": "null" }
             ]
           },
+          "dsp": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/DspChainInfo" },
+              { "type": "null" }
+            ]
+          },
           "current_decision": { "type": ["string", "null"] },
           "current_peak": { "type": ["string", "null"] },
           "peak": {
@@ -885,6 +891,141 @@
           "exclusive": { "type": "boolean" },
           "filter": { "type": ["string", "null"] },
           "wire": { "type": ["string", "null"] }
+        }
+      },
+      "DspFilterMetrics": {
+        "type": "object",
+        "required": [
+          "phase",
+          "num_taps",
+          "taps_per_phase",
+          "length_ms",
+          "group_delay_ms",
+          "passband_edge_hz",
+          "level_at_20khz_db",
+          "stopband_edge_hz",
+          "stopband_db",
+          "l1_norm",
+          "l1_norm_db"
+        ],
+        "properties": {
+          "phase": { "type": "string" },
+          "num_taps": { "type": "integer", "minimum": 0 },
+          "taps_per_phase": { "type": "integer", "minimum": 0 },
+          "length_ms": { "type": ["number", "null"] },
+          "group_delay_ms": { "type": ["number", "null"] },
+          "passband_edge_hz": { "type": ["number", "null"] },
+          "level_at_20khz_db": { "type": ["number", "null"] },
+          "stopband_edge_hz": { "type": ["number", "null"] },
+          "stopband_db": { "type": ["number", "null"] },
+          "l1_norm": { "type": ["number", "null"] },
+          "l1_norm_db": { "type": ["number", "null"] }
+        }
+      },
+      "DspUltimateInfo": {
+        "type": "object",
+        "required": [
+          "mode",
+          "winning_rule",
+          "override_label",
+          "suggested_filter",
+          "suggested_rule",
+          "fired_rules",
+          "cache_hit",
+          "m30_dbfs",
+          "cached_m_dbfs",
+          "fixed_gain_db",
+          "quantizer_margin_db",
+          "peak_source",
+          "peak_scan_ms",
+          "a_tp_db",
+          "a_up_db",
+          "throughput_x_rt",
+          "warnings"
+        ],
+        "properties": {
+          "mode": { "type": "string" },
+          "winning_rule": { "type": "string" },
+          "override_label": { "type": ["string", "null"] },
+          "suggested_filter": { "type": ["string", "null"] },
+          "suggested_rule": { "type": ["string", "null"] },
+          "fired_rules": { "type": "array", "items": { "type": "string" } },
+          "cache_hit": { "type": "boolean" },
+          "m30_dbfs": { "type": ["number", "null"] },
+          "cached_m_dbfs": { "type": ["number", "null"] },
+          "fixed_gain_db": { "type": ["number", "null"] },
+          "quantizer_margin_db": { "type": ["number", "null"] },
+          "peak_source": { "type": ["string", "null"] },
+          "peak_scan_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "a_tp_db": { "type": ["number", "null"] },
+          "a_up_db": { "type": ["number", "null"] },
+          "throughput_x_rt": { "type": ["number", "null"] },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "DspChainInfo": {
+        "type": "object",
+        "required": [
+          "ratio",
+          "filter",
+          "filter_reason",
+          "filter_overridden",
+          "effective_nyquist_hz",
+          "hf_noise_filter",
+          "filter_metrics",
+          "deemphasis",
+          "deemphasis_name",
+          "convolver",
+          "convolver_active",
+          "delay",
+          "downsampler",
+          "requested_shaper",
+          "effective_shaper",
+          "shaper_overridden",
+          "output_bits",
+          "wire_format",
+          "headroom_mode",
+          "headroom_gain_db",
+          "conv_scale_db",
+          "total_gain_db",
+          "headroom_reason",
+          "ultimate"
+        ],
+        "properties": {
+          "ratio": { "type": "string" },
+          "filter": { "type": "string" },
+          "filter_reason": { "type": "string" },
+          "filter_overridden": { "type": "boolean" },
+          "effective_nyquist_hz": { "type": ["integer", "null"], "minimum": 1 },
+          "hf_noise_filter": { "type": "boolean" },
+          "filter_metrics": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/DspFilterMetrics" },
+              { "type": "null" }
+            ]
+          },
+          "deemphasis": { "type": "boolean" },
+          "deemphasis_name": { "type": "string" },
+          "convolver": { "type": "string" },
+          "convolver_active": { "type": "boolean" },
+          "delay": { "type": "string" },
+          "downsampler": { "type": "string" },
+          "requested_shaper": { "type": "string" },
+          "effective_shaper": { "type": "string" },
+          "shaper_overridden": { "type": "boolean" },
+          "output_bits": { "type": "integer", "minimum": 1 },
+          "wire_format": { "type": "string" },
+          "headroom_mode": { "type": "string" },
+          "headroom_gain_db": { "type": ["number", "null"] },
+          "conv_scale_db": { "type": ["number", "null"] },
+          "total_gain_db": { "type": ["number", "null"] },
+          "headroom_reason": { "type": "string" },
+          "ultimate": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/DspUltimateInfo" },
+              { "type": "null" }
+            ]
+          }
         }
       },
       "PeakInfo": {

@@ -98,21 +98,34 @@ fn field_apply_kind(field: &str) -> &'static str {
 
 fn filter_friendly_label(name: &str) -> &'static str {
     match name {
-        "auto" => "Automatic (recommended)",
-        "null" => "Bypass (no upsampling)",
-        "simple-test" => "Simple test filter",
-        "gauss-long-lp" => "Gaussian long, linear phase",
-        "gauss-hires-lp" => "Gaussian hi-res, linear phase",
-        "gauss-hires-mp" => "Gaussian hi-res, minimum phase",
-        "gauss-hires-ip" => "Gaussian hi-res, intermediate phase",
-        "gauss-apod-4m" => "Gaussian apodizing (4M taps)",
-        "sinc-steep-4m" => "Sinc steep (4M taps)",
-        "ext-sharp-lp" => "Extended sharp, linear phase",
-        "minphase-long" => "Minimum phase, long",
-        "intermediate-long" => "Intermediate phase, long",
-        "short-lp" => "Short, linear phase",
-        "short-mp" => "Short, minimum phase",
+        "auto" => "auto — Adaptive per-track (recommended)",
+        "null" => "null — 1:1 f64 pass-through (native 8fS)",
+        "simple-test" => "simple-test — Kaiser sinc (test only)",
+        "gauss-long-lp" => "gauss-long-lp — Linear-phase Gaussian (−300 dB)",
+        "gauss-hires-lp" => "gauss-hires-lp — Hi-res linear-phase Gaussian (−300 dB)",
+        "gauss-hires-mp" => "gauss-hires-mp — Minimum-phase Gaussian (−300 dB)",
+        "gauss-hires-ip" => "gauss-hires-ip — Intermediate-phase Gaussian (−300 dB)",
+        "gauss-apod-4m" => "gauss-apod-4m — Apodizing Gaussian (4M class, −300 dB)",
+        "sinc-steep-4m" => "sinc-steep-4m — Steep Kaiser sinc (4M class)",
+        "ext-sharp-lp" => "ext-sharp-lp — Extended-passband linear-phase sharp",
+        "minphase-long" => "minphase-long — Minimum-phase Gaussian (zero pre-ring)",
+        "intermediate-long" => "intermediate-long — Intermediate-phase Gaussian",
+        "short-lp" => "short-lp — Short linear-phase Gaussian (−150 dB)",
+        "short-mp" => "short-mp — Short minimum-phase Gaussian (−150 dB)",
         _ => "Custom filter",
+    }
+}
+
+fn shaper_friendly_label(name: &str) -> &'static str {
+    match name {
+        "auto" => "auto — ns-gentle-2 @ 4fS/8fS, tpdf ≤ 96 kHz",
+        "bypass" => "bypass — No dither (bit-exact native 32-bit 8fS)",
+        "tpdf" => "tpdf — Flat triangular dither (0 dB shaping)",
+        "ns-gentle-2" => "ns-gentle-2 — 2nd-order (−14.6 dB in-band, +6 dB pk)",
+        "ns-sharp-5" => "ns-sharp-5 — 5th-order (−58.7 dB in-band, +20 dB pk)",
+        "ns-smooth-15" => "ns-smooth-15 — 15th-order (−51.5 dB in-band, +15 dB pk)",
+        "ns-wide-9" => "ns-wide-9 — 9th-order 40 kHz (−40.6 dB, +18 dB pk)",
+        _ => "Custom shaper",
     }
 }
 
@@ -486,7 +499,12 @@ impl EngineControlBackend {
                     UI_SHAPER_CHOICES
                         .iter()
                         .copied()
-                        .map(JsonValue::from)
+                        .map(|name| {
+                            JsonValue::obj(vec![
+                                ("value", JsonValue::from(name)),
+                                ("label", JsonValue::from(shaper_friendly_label(name))),
+                            ])
+                        })
                         .collect(),
                 ),
             ),
