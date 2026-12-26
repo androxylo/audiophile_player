@@ -153,6 +153,49 @@ fn evaluate_network_profiles(profiles: &[String]) -> DoctorCheck {
     }
 }
 
+pub(crate) fn public_network_warning_from_profiles(profiles: &[String]) -> Option<String> {
+    let check = evaluate_network_profiles(profiles);
+    if !check.ok {
+        Some(
+            "Windows reports this network as Public, so phone UPnP apps (such as BubbleUPnP) can't discover the player. Switch your trusted home network to Private in Windows Settings -> Network & internet.".to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn detect_public_network_warning() -> Option<String> {
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { $_.NetworkCategory }; exit 0",
+    ]);
+    let Ok(Some(stdout)) =
+        run_command_stdout_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
+    else {
+        return None;
+    };
+    if stdout.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    let profiles: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    public_network_warning_from_profiles(&profiles)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn detect_public_network_warning() -> Option<String> {
+    None
+}
+
 fn evaluate_firewall_rules(
     rules: &[(bool, String, String)],
     current_exe: &Path,
@@ -294,6 +337,12 @@ fn run_command_stdout_with_timeout(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd.spawn()?;
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -1475,6 +1524,13 @@ mod tests {
         let pub_warn = evaluate_network_profiles(&["Public".to_string()]);
         assert!(!pub_warn.ok);
         assert_eq!(pub_warn.severity, "warn");
+        assert!(public_network_warning_from_profiles(&["Private".to_string()]).is_none());
+        assert!(public_network_warning_from_profiles(&[]).is_none());
+        assert!(public_network_warning_from_profiles(&["Public".to_string()]).is_some());
+        assert!(
+            public_network_warning_from_profiles(&["Private".to_string(), "Public".to_string()])
+                .is_some()
+        );
 
         let exe = Path::new(r"C:\Program Files\Audiophile Player\audiophile-player.exe");
         let missing_setup = evaluate_firewall_rules(&[], exe, "setup");

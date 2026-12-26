@@ -434,6 +434,26 @@
         }
       }
     },
+    "/api/v1/engine/retry": {
+      "post": {
+        "operationId": "engine_retry",
+        "summary": "Trigger an immediate check for a missing DAC or music folder while waiting",
+        "responses": {
+          "200": {
+            "description": "Retry attempt result (ap.action/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EngineRetryResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
     "/api/v1/shutdown": {
       "post": {
         "operationId": "shutdown",
@@ -622,7 +642,8 @@
             "type": "array",
             "items": { "type": "string" }
           },
-          "engine": { "$ref": "#/components/schemas/EngineStatusInfo" }
+          "engine": { "$ref": "#/components/schemas/EngineStatusInfo" },
+          "network_warning": { "type": ["string", "null"] }
         }
       },
       "EngineStatusInfo": {
@@ -689,6 +710,16 @@
           "ok": { "type": "boolean", "const": true },
           "action": { "type": "string", "const": "restart" },
           "when": { "type": "string", "enum": ["now", "after_track"] }
+        }
+      },
+      "EngineRetryResponse": {
+        "type": "object",
+        "required": ["schema", "ok", "action", "found"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.action/1" },
+          "ok": { "type": "boolean", "const": true },
+          "action": { "type": "string", "const": "retry" },
+          "found": { "type": "boolean" }
         }
       },
       "DeviceEntry": {

@@ -1867,6 +1867,23 @@ fn handle_api_v1(
                 Err(err) => write_backend_error(stream, err, deadline, stop),
             }
         }
+        ("POST", "/api/v1/engine/retry") => {
+            let Some(backend) = shared.backend() else {
+                json_err(
+                    stream,
+                    "404 Not Found",
+                    "not_found",
+                    "unknown API route POST /api/v1/engine/retry",
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            match backend.engine_retry() {
+                Ok(payload) => write_json_response(stream, "200 OK", &payload, deadline, stop),
+                Err(err) => write_backend_error(stream, err, deadline, stop),
+            }
+        }
         ("POST", "/api/v1/shutdown") => {
             if auth != ApiAuth::Bearer {
                 json_err(

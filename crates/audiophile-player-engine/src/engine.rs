@@ -1429,6 +1429,44 @@ fn resolve_upnp_config(
     ))
 }
 
+const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED_U32: u32 = 0x8889_000E;
+const DAC_RETRY_BACKOFF_SECS: &[u64] = &[2, 5, 10, 15];
+const MUSIC_FOLDER_RETRY_SECS: u64 = 30;
+const DAC_LOST_AUTO_RESUME_WINDOW: Duration = Duration::from_secs(300);
+
+fn is_device_lost_error(err: &OutputError) -> bool {
+    match err {
+        OutputError::DeviceNotFound(_) => true,
+        OutputError::Win32 { code, .. } => {
+            matches!(*code, 1167 | 433 | 0x8889_0004 | 0x8889_0026)
+        }
+        _ => false,
+    }
+}
+
+fn format_device_busy_detail(os_error: u32, detail: &str, for_wait_panel: bool) -> String {
+    if os_error == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED_U32
+        || detail.contains("AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED")
+    {
+        if for_wait_panel {
+            "Exclusive Mode is disabled for this device. Enable 'Allow applications to take exclusive control of this device' in Windows Sound settings.".to_string()
+        } else {
+            "Exclusive Mode is disabled for this device. Enable 'Allow applications to take exclusive control of this device' in Windows Sound settings, then press Resume.".to_string()
+        }
+    } else if for_wait_panel {
+        "in use by another app (exclusive). Close other audio apps (such as foobar2000 or Tidal), then wait or click Check now.".to_string()
+    } else {
+        "Another app (e.g. foobar2000, Tidal) is using your DAC (exclusive). Close it, then press Resume.".to_string()
+    }
+}
+
+struct WaitControlState {
+    wake_seq: u64,
+    in_wait_state: bool,
+    check_gen: u64,
+    last_check_found: bool,
+}
+
 struct SupervisorHub {
     shared: Arc<SharedControl>,
     upnp_server: Mutex<Option<UpnpRendererServer>>,
@@ -1436,6 +1474,7 @@ struct SupervisorHub {
     upnp_override: UpnpCliOverride,
     restart_now: AtomicBool,
     restart_after_track: AtomicBool,
+    ever_reached_running: AtomicBool,
     last_upnp_key: Mutex<Option<UpnpConfigKey>>,
     active_dac: std::sync::RwLock<
         Option<(
@@ -1443,6 +1482,9 @@ struct SupervisorHub {
             audiophile_player_core::format::DacOutputCapabilities,
         )>,
     >,
+    wait_lock: Mutex<WaitControlState>,
+    wait_cv: Condvar,
+    retry_done_cv: Condvar,
 }
 
 impl SupervisorHub {
@@ -1458,8 +1500,17 @@ impl SupervisorHub {
             upnp_override,
             restart_now: AtomicBool::new(false),
             restart_after_track: AtomicBool::new(false),
+            ever_reached_running: AtomicBool::new(false),
             last_upnp_key: Mutex::new(None),
             active_dac: std::sync::RwLock::new(None),
+            wait_lock: Mutex::new(WaitControlState {
+                wake_seq: 0,
+                in_wait_state: false,
+                check_gen: 0,
+                last_check_found: false,
+            }),
+            wait_cv: Condvar::new(),
+            retry_done_cv: Condvar::new(),
         })
     }
 
@@ -1473,6 +1524,75 @@ impl SupervisorHub {
 
     fn clear_active_dac(&self) {
         *self.active_dac.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn mark_reached_running(&self) {
+        self.ever_reached_running.store(true, Ordering::SeqCst);
+    }
+
+    fn has_reached_running(&self) -> bool {
+        self.ever_reached_running.load(Ordering::SeqCst)
+    }
+
+    fn notify_wake(&self) {
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.wake_seq = st.wake_seq.wrapping_add(1);
+        self.wait_cv.notify_all();
+    }
+
+    fn current_wake_seq(&self) -> u64 {
+        self.wait_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_seq
+    }
+
+    fn enter_wait_state(&self) {
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_wait_state = true;
+    }
+
+    fn finish_wait_attempt(&self, found: bool) {
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_check_found = found;
+        st.check_gen = st.check_gen.wrapping_add(1);
+        self.retry_done_cv.notify_all();
+    }
+
+    fn leave_wait_state(&self) {
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_wait_state = false;
+        st.last_check_found = true;
+        st.check_gen = st.check_gen.wrapping_add(1);
+        self.retry_done_cv.notify_all();
+    }
+
+    fn wait_until_wake_or_timeout(
+        &self,
+        last_wake_seq: u64,
+        timeout: Duration,
+        controller: &ShutdownController,
+    ) -> (u64, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if controller.current_signal().is_some() || self.is_restart_now() {
+                return (st.wake_seq, true);
+            }
+            if st.wake_seq != last_wake_seq {
+                return (st.wake_seq, true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return (st.wake_seq, false);
+            }
+            let step = (deadline - now).min(Duration::from_millis(200));
+            let (next_st, _) = self
+                .wait_cv
+                .wait_timeout(st, step)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
     }
 
     fn is_restart_now(&self) -> bool {
@@ -1566,6 +1686,7 @@ impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
             self.shared
                 .set_engine_status(EngineStatusInfo::restarting());
             self.shared.notify_engine_waiter(true);
+            self.notify_wake();
             RestartWhen::Now
         } else {
             self.restart_after_track.store(true, Ordering::SeqCst);
@@ -1576,6 +1697,9 @@ impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
     }
 
     fn restart_network_services(&self, cfg: &PlayerConfig) -> Result<(), String> {
+        if !self.has_reached_running() {
+            return Ok(());
+        }
         let was_upnp_playing = self.shared.snapshot().mode == PlayModeLabel::UpnpRenderer;
         self.start_or_reconcile_upnp(cfg, true)
             .map_err(|e| e.message)?;
@@ -1583,6 +1707,23 @@ impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
             self.shared.submit_command(ControlCommand::PauseUpnp);
         }
         Ok(())
+    }
+
+    fn retry_now(&self) -> bool {
+        let mut st = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.in_wait_state {
+            return true;
+        }
+        let before = st.check_gen;
+        st.wake_seq = st.wake_seq.wrapping_add(1);
+        self.wait_cv.notify_all();
+        let (next_st, _) = self
+            .retry_done_cv
+            .wait_timeout_while(st, Duration::from_secs(3), |s| {
+                s.in_wait_state && s.check_gen == before
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        !next_st.in_wait_state || next_st.last_check_found
     }
 
     fn active_dac_info(
@@ -1603,13 +1744,37 @@ impl crate::control_backend::EngineSupervisorHooks for SupervisorHub {
     }
 }
 
-struct PreparedGeneration {
+struct HostStartupConfig {
+    http_port: Option<u16>,
+    initial_music_dir: PathBuf,
+    initial_backend_label: &'static str,
+    initial_wanted_dac: Option<String>,
+    upnp_enabled: bool,
+}
+
+enum PrepareError {
+    MusicFolderMissing {
+        path: PathBuf,
+    },
+    DacNotFound {
+        wanted_dac: Option<String>,
+        #[allow(dead_code)]
+        detail: String,
+    },
+    DacBusy {
+        wanted_dac: Option<String>,
+        detail: String,
+    },
+    Other(CliError),
+}
+
+struct PreparedGeneration<S> {
     loaded_cfg: audiophile_player_core::config::LoadedPlayerConfig,
     effective_max_rate: Option<u32>,
     optimization: OptimizationLevel,
     music_dir: PathBuf,
     ultimate_ctx: Option<UltimateRuntimeContext>,
-    sink: HardwareAudioSink,
+    sink: S,
     dac_name: String,
     stop_handle: Arc<AtomicBool>,
     backend_label: &'static str,
@@ -1618,13 +1783,12 @@ struct PreparedGeneration {
     pipeline: AudioPipeline,
     resolved_filters_mode: Option<audiophile_player_core::user_filters::FilterMode>,
     capture_enabled: bool,
-    http_port: Option<u16>,
     effective_options_json: JsonValue,
 }
 
-fn prepare_engine_generation(
+fn validate_host_startup_config(
     overrides: &StartupCliOverrides,
-) -> Result<PreparedGeneration, CliError> {
+) -> Result<HostStartupConfig, CliError> {
     let loaded_cfg = PlayerConfig::discover_and_load(overrides.config_path.as_deref())
         .map_err(CliError::config)?;
     let effective_conv = overrides
@@ -1633,8 +1797,6 @@ fn prepare_engine_generation(
         .unwrap_or_else(|| loaded_cfg.config.convolution.clone());
     effective_conv.validate_paths().map_err(CliError::config)?;
 
-    // Merge `[player]` saved defaults with explicit CLI flags (CLI always wins, including explicit
-    // `--filter auto` and `--max-taps <default>`; Review #9 E3).
     let mut merged_policy = overrides.upsampler_policy;
     merged_policy.filter_override = match overrides.quantizer_override.filter {
         Some(explicit) => explicit,
@@ -1650,17 +1812,13 @@ fn prepare_engine_generation(
     } else if let Some(cfg_taps) = loaded_cfg.config.player.max_taps {
         merged_policy.max_taps = cfg_taps;
     }
-    let effective_policy = resolve_upsampler_policy(
+    let _ = resolve_upsampler_policy(
         merged_policy,
         overrides.quantizer_override,
         &loaded_cfg.config.quantizer,
     )
     .map_err(CliError::config)?;
 
-    let device_filter = overrides
-        .device_filter
-        .clone()
-        .or_else(|| loaded_cfg.config.player.device.clone());
     let effective_output = match overrides.output_transport_override {
         Some(t) => t,
         None => match loaded_cfg.config.player.output.as_deref() {
@@ -1669,14 +1827,93 @@ fn prepare_engine_generation(
             None => audiophile_player_core::config::OutputTransport::default(),
         },
     };
+    if !overrides.optimization_explicit
+        && let Some(ref cfg_opt) = loaded_cfg.config.player.opt
+    {
+        let _ = crate::cli_args::parse_optimization_level(cfg_opt).map_err(CliError::config)?;
+    }
+
+    let initial_music_dir = overrides
+        .music_dir_override
+        .clone()
+        .or_else(|| loaded_cfg.config.player.music_dir.clone())
+        .or_else(default_user_music_dir)
+        .unwrap_or_default();
+    let initial_wanted_dac = overrides
+        .device_filter
+        .clone()
+        .or_else(|| loaded_cfg.config.player.device.clone());
+    let http_port = overrides.http_port.or(loaded_cfg.config.player.port);
+    let upnp_enabled = loaded_cfg.config.upnp.enabled && !overrides.upnp_override.disabled;
+
+    Ok(HostStartupConfig {
+        http_port,
+        initial_music_dir,
+        initial_backend_label: effective_output.display_label(),
+        initial_wanted_dac,
+        upnp_enabled,
+    })
+}
+
+fn prepare_engine_generation(
+    overrides: &StartupCliOverrides,
+    preferred_dac_override: Option<&str>,
+) -> Result<PreparedGeneration<HardwareAudioSink>, PrepareError> {
+    let loaded_cfg = PlayerConfig::discover_and_load(overrides.config_path.as_deref())
+        .map_err(|e| PrepareError::Other(CliError::config(e)))?;
+    let effective_conv = overrides
+        .rew_override
+        .clone()
+        .unwrap_or_else(|| loaded_cfg.config.convolution.clone());
+    effective_conv
+        .validate_paths()
+        .map_err(|e| PrepareError::Other(CliError::config(e)))?;
+
+    // Merge `[player]` saved defaults with explicit CLI flags (CLI always wins, including explicit
+    // `--filter auto` and `--max-taps <default>`; Review #9 E3).
+    let mut merged_policy = overrides.upsampler_policy;
+    merged_policy.filter_override = match overrides.quantizer_override.filter {
+        Some(explicit) => explicit,
+        None => match loaded_cfg.config.player.filter.as_deref() {
+            Some(cfg_f) if !cfg_f.eq_ignore_ascii_case("auto") => Some(
+                FilterArchetype::from_str(cfg_f)
+                    .map_err(|e| PrepareError::Other(CliError::config(e)))?,
+            ),
+            _ => None,
+        },
+    };
+    if let Some(cli_taps) = overrides.quantizer_override.max_taps {
+        merged_policy.max_taps = cli_taps;
+    } else if let Some(cfg_taps) = loaded_cfg.config.player.max_taps {
+        merged_policy.max_taps = cfg_taps;
+    }
+    let effective_policy = resolve_upsampler_policy(
+        merged_policy,
+        overrides.quantizer_override,
+        &loaded_cfg.config.quantizer,
+    )
+    .map_err(|e| PrepareError::Other(CliError::config(e)))?;
+
+    let device_filter = preferred_dac_override
+        .map(str::to_string)
+        .or_else(|| overrides.device_filter.clone())
+        .or_else(|| loaded_cfg.config.player.device.clone());
+    let effective_output = match overrides.output_transport_override {
+        Some(t) => t,
+        None => match loaded_cfg.config.player.output.as_deref() {
+            Some(raw) => audiophile_player_core::config::OutputTransport::parse(raw)
+                .map_err(|e| PrepareError::Other(CliError::config(e)))?,
+            None => audiophile_player_core::config::OutputTransport::default(),
+        },
+    };
     let effective_max_rate = overrides
         .max_rate_override
         .or(loaded_cfg.config.player.max_rate);
-    let http_port = overrides.http_port.or(loaded_cfg.config.player.port);
     let (optimization, optimization_explicit) = if !overrides.optimization_explicit {
         if let Some(ref cfg_opt) = loaded_cfg.config.player.opt {
             (
-                crate::cli_args::parse_optimization_level(cfg_opt).map_err(CliError::config)?,
+                crate::cli_args::parse_optimization_level(cfg_opt)
+                    .map_err(|e| PrepareError::Other(CliError::config(e)))?,
                 true,
             )
         } else {
@@ -1706,14 +1943,14 @@ fn prepare_engine_generation(
         .or_else(|| loaded_cfg.config.player.music_dir.clone())
     {
         Some(dir) => dir,
-        None => default_user_music_dir()
-            .ok_or_else(|| CliError::config("could not resolve default ~/Music directory"))?,
+        None => default_user_music_dir().ok_or_else(|| {
+            PrepareError::Other(CliError::config(
+                "could not resolve default ~/Music directory",
+            ))
+        })?,
     };
     if !music_dir.is_dir() {
-        return Err(CliError::config(format!(
-            "music directory does not exist or is not a folder: '{}'",
-            music_dir.display()
-        )));
+        return Err(PrepareError::MusicFolderMissing { path: music_dir });
     }
 
     let optimization = if effective_ultimate.enabled && !optimization_explicit {
@@ -1735,7 +1972,7 @@ fn prepare_engine_generation(
         }
         db_env
             .validate_writable_paths_outside_roots()
-            .map_err(CliError::config)?;
+            .map_err(|e| PrepareError::Other(CliError::config(e)))?;
         let filter_mode = overrides
             .ultimate_override
             .filter_mode
@@ -1757,7 +1994,19 @@ fn prepare_engine_generation(
         optimization,
         overrides.trace_wavert,
     )
-    .map_err(|e| CliError::device(e.to_string()))?;
+    .map_err(|e| match e {
+        OutputError::DeviceNotFound(msg) => PrepareError::DacNotFound {
+            wanted_dac: device_filter.clone(),
+            detail: msg,
+        },
+        OutputError::DeviceBusy {
+            os_error, detail, ..
+        } => PrepareError::DacBusy {
+            wanted_dac: device_filter.clone(),
+            detail: format_device_busy_detail(os_error, &detail, true),
+        },
+        other => PrepareError::Other(CliError::device(other.to_string())),
+    })?;
     let dac_name = sink.friendly_name().to_string();
     let stop_handle = sink.stop_handle();
     let backend_label = effective_output.display_label();
@@ -1766,11 +2015,17 @@ fn prepare_engine_generation(
     let dac_caps = match sink.probe_capabilities(effective_max_rate).unwrap() {
         Ok(caps) => {
             if !caps.has_any_supported_rate() {
-                return Err(CliError::device(format!(
+                return Err(PrepareError::Other(CliError::device(format!(
                     "DAC '{dac_name}' did not accept any standard {backend_label} PCM format (44.1..=384 kHz)"
-                )));
+                ))));
             }
             caps
+        }
+        Err(OutputError::DeviceNotFound(msg)) => {
+            return Err(PrepareError::DacNotFound {
+                wanted_dac: device_filter,
+                detail: msg,
+            });
         }
         Err(OutputError::DeviceBusy { .. }) => {
             deferred_probe_needed = true;
@@ -1782,7 +2037,7 @@ fn prepare_engine_generation(
             );
             fallback
         }
-        Err(err) => return Err(CliError::device(err.to_string())),
+        Err(err) => return Err(PrepareError::Other(CliError::device(err.to_string()))),
     };
     let shared_dac_caps = Arc::new(std::sync::RwLock::new(dac_caps));
 
@@ -1791,7 +2046,7 @@ fn prepare_engine_generation(
         effective_conv,
         effective_ultimate.enabled,
     )
-    .map_err(CliError::config)?
+    .map_err(|e| PrepareError::Other(CliError::config(e)))?
     .with_shared_dac_capabilities(Arc::clone(&shared_dac_caps));
 
     let resolved_filters_mode = ultimate_ctx
@@ -1828,7 +2083,6 @@ fn prepare_engine_generation(
         pipeline,
         resolved_filters_mode,
         capture_enabled,
-        http_port,
         effective_options_json,
     })
 }
@@ -1993,6 +2247,565 @@ fn build_resumed_directive(
     )
 }
 
+struct WaitTimings {
+    dac_backoff: Vec<Duration>,
+    folder_retry: Duration,
+    folder_retry_display_s: u64,
+    dac_lost_auto_resume: Duration,
+    hotplug_settle_delay: Duration,
+    use_wasapi_watcher: bool,
+    spawn_capture_monitor: bool,
+}
+
+impl WaitTimings {
+    fn production() -> Self {
+        Self {
+            dac_backoff: DAC_RETRY_BACKOFF_SECS
+                .iter()
+                .map(|&s| Duration::from_secs(s))
+                .collect(),
+            folder_retry: Duration::from_secs(MUSIC_FOLDER_RETRY_SECS),
+            folder_retry_display_s: MUSIC_FOLDER_RETRY_SECS,
+            dac_lost_auto_resume: DAC_LOST_AUTO_RESUME_WINDOW,
+            hotplug_settle_delay: Duration::from_millis(150),
+            use_wasapi_watcher: true,
+            spawn_capture_monitor: true,
+        }
+    }
+}
+
+enum WaitState {
+    None,
+    WaitingForDac {
+        since_unix_s: u64,
+        attempts: u32,
+    },
+    DacLost {
+        wanted_dac: Option<String>,
+        since_unix_s: u64,
+        lost_at: Instant,
+        attempts: u32,
+    },
+    MusicFolderMissing {
+        since_unix_s: u64,
+        attempts: u32,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supervisor_loop<S, FPrepare, FOnRunning>(
+    shared: &Arc<SharedControl>,
+    supervisor: &Arc<SupervisorHub>,
+    upnp_state_handle: &Arc<UpnpStateHandle>,
+    controller: &ShutdownController,
+    http_url: &str,
+    timings: &WaitTimings,
+    mut prepare: FPrepare,
+    mut on_running: FOnRunning,
+) -> Result<(), CliError>
+where
+    S: BlockStreamAudioSink + Send + 'static,
+    FPrepare: FnMut(Option<&str>) -> Result<PreparedGeneration<S>, PrepareError>,
+    FOnRunning: FnMut(&PreparedGeneration<S>) -> Result<(), CliError>,
+{
+    let mut pending_resume: Option<ResumePlan> = None;
+    let mut wait_state = WaitState::None;
+    let mut hotplug_watcher: Option<
+        audiophile_player_output_win::wasapi_exclusive::WasapiDeviceChangeWatcher,
+    > = None;
+    let mut is_first_attempt = true;
+
+    while controller.current_signal().is_none() {
+        let was_restarting = supervisor.take_restart_now();
+        if was_restarting {
+            if matches!(wait_state, WaitState::DacLost { .. }) {
+                wait_state = WaitState::None;
+                pending_resume = None;
+            }
+            if !is_first_attempt {
+                shared.set_engine_status(EngineStatusInfo::restarting());
+            }
+        }
+        is_first_attempt = false;
+
+        let preferred_dac_override = match &wait_state {
+            WaitState::DacLost { wanted_dac, .. } => wanted_dac.clone(),
+            _ => None,
+        };
+        let wake_seq_before = supervisor.current_wake_seq();
+
+        let cur_gen = match prepare(preferred_dac_override.as_deref()) {
+            Ok(g) => {
+                hotplug_watcher = None;
+                let dac_lost_timed_out = match &wait_state {
+                    WaitState::DacLost { lost_at, .. } => {
+                        lost_at.elapsed() > timings.dac_lost_auto_resume
+                    }
+                    _ => false,
+                };
+                if dac_lost_timed_out && let Some(ref mut plan) = pending_resume {
+                    plan.was_playing = false;
+                }
+                wait_state = WaitState::None;
+                supervisor.clear_restart_flags();
+                supervisor.leave_wait_state();
+                (g, dac_lost_timed_out)
+            }
+            Err(err) => {
+                supervisor.clear_active_dac();
+                supervisor.enter_wait_state();
+                let (wait_dur, start_watcher) = match err {
+                    PrepareError::MusicFolderMissing { path } => {
+                        let (since, attempts) = match wait_state {
+                            WaitState::MusicFolderMissing {
+                                since_unix_s,
+                                attempts,
+                            } => (since_unix_s, attempts.saturating_add(1)),
+                            _ => (now_unix_secs(), 1),
+                        };
+                        let path_str = path.display().to_string();
+                        if attempts == 1 {
+                            shared.record_action(format!(
+                                "Music folder not found: '{path_str}' — waiting for drive"
+                            ));
+                        }
+                        shared.set_engine_status(EngineStatusInfo::music_folder_missing(
+                            path_str,
+                            Some(timings.folder_retry_display_s),
+                            attempts,
+                            Some(since),
+                        ));
+                        wait_state = WaitState::MusicFolderMissing {
+                            since_unix_s: since,
+                            attempts,
+                        };
+                        (timings.folder_retry, false)
+                    }
+                    PrepareError::DacNotFound { wanted_dac, .. } => {
+                        let (dur, next_state, status_info, attempts) =
+                            next_dac_wait_state(wait_state, wanted_dac, None, &timings.dac_backoff);
+                        if attempts == 1 {
+                            shared.record_action("Waiting for DAC to connect");
+                        }
+                        shared.set_engine_status(status_info);
+                        wait_state = next_state;
+                        (dur, true)
+                    }
+                    PrepareError::DacBusy { wanted_dac, detail } => {
+                        let (dur, next_state, status_info, attempts) = next_dac_wait_state(
+                            wait_state,
+                            wanted_dac,
+                            Some(detail.clone()),
+                            &timings.dac_backoff,
+                        );
+                        if attempts == 1 {
+                            shared.record_action(format!("DAC busy: {detail}"));
+                        }
+                        shared.set_engine_status(status_info);
+                        wait_state = next_state;
+                        (dur, true)
+                    }
+                    PrepareError::Other(cli_err) => {
+                        eprintln!("  [engine error] {}", cli_err.message);
+                        shared
+                            .record_action(format!("Settings reload failed: {}", cli_err.message));
+                        shared.set_engine_status(EngineStatusInfo::error(cli_err.message));
+                        wait_state = WaitState::None;
+                        supervisor.finish_wait_attempt(false);
+                        let _ = supervisor.wait_until_wake_or_timeout(
+                            wake_seq_before,
+                            Duration::from_secs(3600),
+                            controller,
+                        );
+                        continue;
+                    }
+                };
+                if start_watcher && timings.use_wasapi_watcher && hotplug_watcher.is_none() {
+                    let sup_cb = Arc::clone(supervisor);
+                    hotplug_watcher =
+                        audiophile_player_output_win::wasapi_exclusive::WasapiDeviceChangeWatcher::start(
+                            Some(Arc::new(move || sup_cb.notify_wake())),
+                        );
+                }
+                supervisor.finish_wait_attempt(false);
+                let (wake_after, woken_early) =
+                    supervisor.wait_until_wake_or_timeout(wake_seq_before, wait_dur, controller);
+                if woken_early
+                    && controller.current_signal().is_none()
+                    && !supervisor.is_restart_now()
+                    && timings.hotplug_settle_delay > Duration::ZERO
+                {
+                    let _ = supervisor.wait_until_wake_or_timeout(
+                        wake_after,
+                        timings.hotplug_settle_delay,
+                        controller,
+                    );
+                }
+                continue;
+            }
+        };
+
+        let dac_lost_timed_out = cur_gen.1;
+        let mut cur_gen = cur_gen.0;
+
+        shared.set_allowed_root(cur_gen.music_dir.clone());
+        shared.set_dac_name(cur_gen.dac_name.clone());
+        shared.set_output_backend(cur_gen.backend_label);
+        shared.set_effective_options(cur_gen.effective_options_json.clone());
+        shared.attach_sink_stop_flag(cur_gen.stop_handle.clone());
+        controller.attach_stop_flag(cur_gen.stop_handle.clone());
+
+        let dac_caps = *cur_gen
+            .shared_dac_caps
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        supervisor.set_active_dac(cur_gen.dac_name.clone(), dac_caps);
+
+        on_running(&cur_gen)?;
+        supervisor.mark_reached_running();
+
+        let capture_monitor = if timings.spawn_capture_monitor {
+            spawn_capture_monitor(cur_gen.capture_enabled, shared)
+        } else {
+            None
+        };
+        let capture_transport = capture_monitor.as_ref().map(|m| m.transport());
+
+        println!(
+            "audiophile-player v{} started ({}, streaming blocks, opt={:?}, DAC='{}', music='{}').",
+            env!("CARGO_PKG_VERSION"),
+            cur_gen.backend_label,
+            cur_gen.optimization,
+            cur_gen.dac_name,
+            cur_gen.music_dir.display()
+        );
+        if !dac_caps.is_native_8fs()
+            || dac_caps
+                .target_for_352800
+                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
+            || dac_caps
+                .target_for_384000
+                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
+        {
+            let fmt_t = |t: Option<audiophile_player_core::format::DacRateTarget>| match t {
+                Some(v) => format!("{} Hz {}", v.sample_rate_hz, v.wire_format.label()),
+                None => "unsupported".to_string(),
+            };
+            println!(
+                "DAC output ceiling (main DSP locked at 8fS f64, last-stage f64 downsample): 352.8k -> {}, 384k -> {}",
+                fmt_t(dac_caps.target_for_352800),
+                fmt_t(dac_caps.target_for_384000),
+            );
+        }
+        match &cur_gen.loaded_cfg.source_path {
+            Some(path) => println!("Config file: {}", path.display()),
+            None => println!("Config file: none (using built-in defaults; convolution disabled)"),
+        }
+        println!("Web control: {http_url}");
+        supervisor.log_upnp_status();
+        match capture_monitor.as_ref() {
+            Some(mon) if mon.is_driver_connected() => {
+                println!(
+                    "Exclusive capture: READY (\\\\.\\ApExclusiveAudio -> 'Line (Audiophile Player)' in Tidal Exclusive Mode; Windows mixer blocked)"
+                );
+            }
+            Some(_) => {
+                println!(
+                    "Exclusive capture: waiting for opt-in ACX driver (\\\\.\\ApExclusiveAudio)"
+                );
+            }
+            None => {
+                println!("Exclusive capture: disabled");
+            }
+        }
+        if let Some(ref ult) = cur_gen.ultimate_ctx {
+            let eff_mode = cur_gen.resolved_filters_mode.map_or("off", |m| m.as_str());
+            println!(
+                "Ultimate mode: ENABLED ({}s look-ahead, full-tail REW, VirtualLock RAM, genre_rules={}, learn_on_play={}, filters={}, filterdb='{}')",
+                ULTIMATE_MAX_BUFFERED_SECONDS,
+                ult.config.genre_rules,
+                ult.config.learn_on_play,
+                eff_mode,
+                ult.filter_db.root_dir().display()
+            );
+        }
+        println!("Press Ctrl+C or Ctrl+Break to stop gracefully.");
+        let _ = io::stdout().flush();
+
+        let stream_buf = if cur_gen.ultimate_ctx.is_some() {
+            BoundedBlockStreamBuffer::with_limits_and_pinning(
+                ULTIMATE_MAX_BUFFERED_FRAMES,
+                Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+                true,
+            )
+        } else {
+            BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES)
+        };
+        let initial_epoch = stream_buf.current_epoch();
+        let taken_resume = pending_resume.take();
+        let preserved_paused_track = if dac_lost_timed_out {
+            taken_resume
+                .as_ref()
+                .and_then(|p| p.last_started_track.clone())
+        } else {
+            None
+        };
+        let preserved_paused_play = if dac_lost_timed_out {
+            taken_resume.as_ref().map(|p| p.last_play.clone())
+        } else {
+            None
+        };
+        let (initial_dir, start_paused) = build_resumed_directive(taken_resume, &cur_gen.music_dir);
+        let prod_ctrl = ProducerControl::new(
+            initial_epoch,
+            if start_paused {
+                ProducerDirective::Paused
+            } else {
+                ProducerDirective::Active(initial_dir.clone())
+            },
+        );
+
+        let buf_bg = Arc::clone(&stream_buf);
+        let ctrl_bg = Arc::clone(&prod_ctrl);
+        let shared_bg = Arc::clone(shared);
+        let upnp_handle_bg = Arc::clone(upnp_state_handle);
+        let capture_bg = capture_transport.clone();
+        let pipeline_bg = cur_gen.pipeline;
+        let ult_bg = cur_gen.ultimate_ctx;
+        let producer_thread = thread::Builder::new()
+            .name("ap-dsp-stream".to_string())
+            .spawn(move || {
+                producer_loop_with_sources_and_handle(
+                    pipeline_bg,
+                    ctrl_bg,
+                    buf_bg,
+                    shared_bg,
+                    None,
+                    Some(upnp_handle_bg),
+                    capture_bg,
+                    ult_bg,
+                )
+            })
+            .map_err(|e| CliError::general(format!("failed spawning DSP streaming thread: {e}")))?;
+
+        let mut state = EngineState::with_sources(
+            initial_epoch,
+            initial_dir,
+            &stream_buf,
+            &prod_ctrl,
+            shared,
+            None,
+            capture_transport,
+        )
+        .with_upnp_handle(Arc::clone(upnp_state_handle));
+        if start_paused {
+            state.is_paused = true;
+            if dac_lost_timed_out {
+                state.resume_track = preserved_paused_track;
+                if let Some(lp) = preserved_paused_play {
+                    state.last_play = lp;
+                }
+                shared.set_paused(
+                    "DAC reconnected — paused because it was disconnected for more than 5 minutes",
+                );
+            } else {
+                shared.set_paused("Paused — settings applied (DAC released)");
+            }
+        }
+        if cur_gen.deferred_probe_needed {
+            state = state.with_deferred_dac_probe(
+                Arc::clone(&cur_gen.shared_dac_caps),
+                cur_gen.effective_max_rate,
+            );
+        }
+
+        shared.set_engine_status(EngineStatusInfo::running());
+
+        let mut restart_after_track = false;
+        let mut restart_requested = false;
+        let mut dac_lost = false;
+        while controller.current_signal().is_none() {
+            match step_consumer_once(
+                &mut state,
+                &stream_buf,
+                shared,
+                controller,
+                Some(supervisor.as_ref()),
+                &cur_gen.stop_handle,
+                &mut cur_gen.sink,
+                || producer_thread.is_finished(),
+            ) {
+                ConsumerStepResult::Continue => {}
+                ConsumerStepResult::RestartNow => {
+                    restart_requested = true;
+                    break;
+                }
+                ConsumerStepResult::RestartAfterTrack => {
+                    restart_requested = true;
+                    restart_after_track = true;
+                    break;
+                }
+                ConsumerStepResult::DacLost { detail: _ } => {
+                    dac_lost = true;
+                    break;
+                }
+                ConsumerStepResult::Exit => break,
+            }
+        }
+
+        if dac_lost && controller.current_signal().is_none() {
+            let snap = shared.snapshot();
+            let since_unix_s = now_unix_secs();
+            let retry_s = timings
+                .dac_backoff
+                .first()
+                .map_or(2, |d| d.as_secs().max(1));
+            pending_resume = Some(ResumePlan {
+                was_playing: true,
+                last_play: state.last_play.clone().unwrap_then(),
+                last_started_track: state.last_started_track.clone(),
+                position_s: snap.position_s.unwrap_or(0.0),
+                old_music_dir: cur_gen.music_dir.clone(),
+                after_track: false,
+            });
+            shared.set_paused("Your DAC was disconnected — waiting for it to return");
+            shared.set_engine_status(EngineStatusInfo::dac_lost(
+                Some(cur_gen.dac_name.clone()),
+                Some(retry_s),
+                0,
+                None,
+                Some(since_unix_s),
+            ));
+            wait_state = WaitState::DacLost {
+                wanted_dac: Some(cur_gen.dac_name.clone()),
+                since_unix_s,
+                lost_at: Instant::now(),
+                attempts: 0,
+            };
+        } else if restart_requested && controller.current_signal().is_none() {
+            let snap = shared.snapshot();
+            pending_resume = Some(ResumePlan {
+                was_playing: !state.is_paused && (snap.is_playing || restart_after_track),
+                last_play: state.last_play.clone().unwrap_then(),
+                last_started_track: state.last_started_track.clone(),
+                position_s: snap.position_s.unwrap_or(0.0),
+                old_music_dir: cur_gen.music_dir.clone(),
+                after_track: restart_after_track,
+            });
+        }
+
+        let active_epoch = state.active_epoch;
+        drop(state);
+        if let Some(mon) = capture_monitor {
+            mon.stop();
+        }
+        stream_buf.close();
+        prod_ctrl.set(active_epoch.wrapping_add(1), ProducerDirective::Shutdown);
+        drop(cur_gen.sink);
+        let _ = join_producer_bounded(
+            producer_thread,
+            controller,
+            Duration::from_millis(2500),
+            Duration::from_millis(1200),
+        );
+
+        if !(restart_requested || dac_lost) || controller.current_signal().is_some() {
+            break;
+        }
+    }
+
+    drop(hotplug_watcher);
+    Ok(())
+}
+
+fn next_dac_wait_state(
+    prev: WaitState,
+    wanted_dac: Option<String>,
+    detail: Option<String>,
+    backoff: &[Duration],
+) -> (Duration, WaitState, EngineStatusInfo, u32) {
+    let pick_delay = |attempt_idx: u32| -> Duration {
+        let idx = (attempt_idx.saturating_sub(1) as usize).min(backoff.len().saturating_sub(1));
+        backoff.get(idx).copied().unwrap_or(Duration::from_secs(2))
+    };
+    match prev {
+        WaitState::DacLost {
+            wanted_dac: prev_wanted,
+            since_unix_s,
+            lost_at,
+            attempts,
+        } => {
+            let next_attempts = attempts.saturating_add(1);
+            let dur = pick_delay(next_attempts);
+            let retry_s = dur.as_secs().max(1);
+            let target = prev_wanted.or(wanted_dac);
+            let info = EngineStatusInfo::dac_lost(
+                target.clone(),
+                Some(retry_s),
+                next_attempts,
+                detail,
+                Some(since_unix_s),
+            );
+            (
+                dur,
+                WaitState::DacLost {
+                    wanted_dac: target,
+                    since_unix_s,
+                    lost_at,
+                    attempts: next_attempts,
+                },
+                info,
+                next_attempts,
+            )
+        }
+        WaitState::WaitingForDac {
+            since_unix_s,
+            attempts,
+        } => {
+            let next_attempts = attempts.saturating_add(1);
+            let dur = pick_delay(next_attempts);
+            let retry_s = dur.as_secs().max(1);
+            let info = EngineStatusInfo::waiting_for_dac(
+                wanted_dac,
+                Some(retry_s),
+                next_attempts,
+                detail,
+                Some(since_unix_s),
+            );
+            (
+                dur,
+                WaitState::WaitingForDac {
+                    since_unix_s,
+                    attempts: next_attempts,
+                },
+                info,
+                next_attempts,
+            )
+        }
+        _ => {
+            let since_unix_s = now_unix_secs();
+            let dur = pick_delay(1);
+            let retry_s = dur.as_secs().max(1);
+            let info = EngineStatusInfo::waiting_for_dac(
+                wanted_dac,
+                Some(retry_s),
+                1,
+                detail,
+                Some(since_unix_s),
+            );
+            (
+                dur,
+                WaitState::WaitingForDac {
+                    since_unix_s,
+                    attempts: 1,
+                },
+                info,
+                1,
+            )
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_random_music_player_inner(
     config_path: Option<PathBuf>,
@@ -2042,23 +2855,18 @@ fn run_random_music_player_inner(
         ultimate_override,
     };
 
-    // Host initialization: load initial config, open DAC, start HTTP ControlServer ONCE so
-    // in-process engine restarts preserve the bound port and session cookie.
-    let initial_gen = prepare_engine_generation(&overrides)?;
+    // Host-first startup: validate static config/flags, then bring up HTTP ControlServer,
+    // RunStateGuard, and tray BEFORE opening any DAC or requiring music_dir to exist.
+    let host_cfg = validate_host_startup_config(&overrides)?;
     let api_token = generate_api_token_hex()?;
 
-    let shared = SharedControl::new(initial_gen.music_dir.clone(), initial_gen.dac_name.clone());
-    shared.set_output_backend(initial_gen.backend_label);
+    let shared = SharedControl::new(
+        host_cfg.initial_music_dir.clone(),
+        host_cfg.initial_wanted_dac.clone().unwrap_or_default(),
+    );
+    shared.set_output_backend(host_cfg.initial_backend_label);
     shared.set_api_token(api_token.clone());
-    shared.set_effective_options(initial_gen.effective_options_json.clone());
     shared.set_engine_status(EngineStatusInfo::starting());
-    shared.attach_shutdown_callback(Arc::new(move || {
-        controller.trigger(ShutdownSignal::ApiShutdown);
-    }));
-    shared.attach_sink_stop_flag(initial_gen.stop_handle.clone());
-    controller.attach_stop_flag(initial_gen.stop_handle.clone());
-    controller.attach_shared_control(shared.clone());
-    crate::signals::spawn_named_shutdown_event_watcher(controller);
 
     let upnp_state_handle = UpnpStateHandle::new(None);
     let supervisor = SupervisorHub::new(
@@ -2066,6 +2874,14 @@ fn run_random_music_player_inner(
         Arc::clone(&upnp_state_handle),
         upnp_override,
     );
+    let sup_for_shutdown = Arc::clone(&supervisor);
+    shared.attach_shutdown_callback(Arc::new(move || {
+        controller.trigger(ShutdownSignal::ApiShutdown);
+        sup_for_shutdown.notify_wake();
+    }));
+    controller.attach_shared_control(shared.clone());
+    crate::signals::spawn_named_shutdown_event_watcher(controller);
+
     let control_backend = Arc::new(crate::control_backend::EngineControlBackend::new(
         overrides.config_path.clone(),
         overrides.locked_fields(),
@@ -2074,7 +2890,7 @@ fn run_random_music_player_inner(
     ));
     shared.attach_backend(control_backend);
 
-    let mut http_server = ControlServer::start(shared.clone(), initial_gen.http_port)?;
+    let mut http_server = ControlServer::start(shared.clone(), host_cfg.http_port)?;
     let http_url = http_server.url();
 
     // Do not persist a live login nonce in run.json; `audiophile-player open` mints a fresh
@@ -2085,270 +2901,68 @@ fn run_random_music_player_inner(
         ui_url: None,
         token: api_token,
         argv: startup_argv,
-        effective_options: initial_gen.effective_options_json.clone(),
+        effective_options: JsonValue::Object(Vec::new()),
         started_unix_s: now_unix_secs(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let mut run_state_guard = RunStateGuard::write(run_state_file_path(), &run_state);
 
     if let Some(tx) = tray_ready.take() {
+        let sup_drive = Arc::clone(&supervisor);
         let _ = tx.send(crate::tray::TrayInit {
             shared: Arc::clone(&shared),
             url: http_url.clone(),
+            on_drive_arrival: Some(Arc::new(move || sup_drive.notify_wake())),
         });
     }
 
-    // Review #5 Finding #21: explicit UPnP port/bind failures abort cleanly (and RunStateGuard
-    // removes run.json); default zero-config UPnP bind failure logs a warning and continues!
-    supervisor.start_or_reconcile_upnp(&initial_gen.loaded_cfg.config, true)?;
-
-    let mut pending_gen: Option<PreparedGeneration> = Some(initial_gen);
-    let mut pending_resume: Option<ResumePlan> = None;
-
-    // Supervisor loop: each iteration runs one EngineGen (DSP producer + capture monitor + DAC sink)
-    // while keeping ControlServer, SharedControl, RunStateGuard, and session cookies alive.
-    while controller.current_signal().is_none() {
-        let mut cur_gen = match pending_gen.take() {
-            Some(g) => g,
-            None => {
-                supervisor.clear_restart_flags();
-                shared.set_engine_status(EngineStatusInfo::restarting());
-                match prepare_engine_generation(&overrides) {
-                    Ok(g) => {
-                        if let Err(err) =
-                            supervisor.start_or_reconcile_upnp(&g.loaded_cfg.config, false)
-                        {
-                            eprintln!("  [upnp warning] {}", err.message);
-                            shared.record_action(format!("UPnP restart error: {}", err.message));
-                        }
-                        shared.set_allowed_root(g.music_dir.clone());
-                        shared.set_dac_name(g.dac_name.clone());
-                        shared.set_output_backend(g.backend_label);
-                        shared.set_effective_options(g.effective_options_json.clone());
-                        shared.attach_sink_stop_flag(g.stop_handle.clone());
-                        controller.attach_stop_flag(g.stop_handle.clone());
-                        g
-                    }
-                    Err(err) => {
-                        eprintln!("  [restart error] {}", err.message);
-                        supervisor.clear_active_dac();
-                        shared.record_action(format!("Settings reload failed: {}", err.message));
-                        shared.set_engine_status(EngineStatusInfo::error(err.message));
-                        loop {
-                            if controller.current_signal().is_some() {
-                                break;
-                            }
-                            if supervisor.is_restart_now() {
-                                break;
-                            }
-                            let _ = shared.wait_for_command_or_interrupt(|| {
-                                supervisor.is_restart_now() || controller.current_signal().is_some()
-                            });
-                        }
-                        continue;
-                    }
-                }
-            }
-        };
-
-        let capture_monitor = spawn_capture_monitor(cur_gen.capture_enabled, &shared);
-        let capture_transport = capture_monitor.as_ref().map(|m| m.transport());
-
-        println!(
-            "audiophile-player v{} started ({}, streaming blocks, opt={:?}, DAC='{}', music='{}').",
-            env!("CARGO_PKG_VERSION"),
-            cur_gen.backend_label,
-            cur_gen.optimization,
-            cur_gen.dac_name,
-            cur_gen.music_dir.display()
-        );
-        let dac_caps = *cur_gen
-            .shared_dac_caps
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        supervisor.set_active_dac(cur_gen.dac_name.clone(), dac_caps);
-        if !dac_caps.is_native_8fs()
-            || dac_caps
-                .target_for_352800
-                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
-            || dac_caps
-                .target_for_384000
-                .is_some_and(|t| t.wire_format != DacWireFormat::Int32)
-        {
-            let fmt_t = |t: Option<audiophile_player_core::format::DacRateTarget>| match t {
-                Some(v) => format!("{} Hz {}", v.sample_rate_hz, v.wire_format.label()),
-                None => "unsupported".to_string(),
-            };
-            println!(
-                "DAC output ceiling (main DSP locked at 8fS f64, last-stage f64 downsample): 352.8k -> {}, 384k -> {}",
-                fmt_t(dac_caps.target_for_352800),
-                fmt_t(dac_caps.target_for_384000),
-            );
-        }
-        match &cur_gen.loaded_cfg.source_path {
-            Some(path) => println!("Config file: {}", path.display()),
-            None => println!("Config file: none (using built-in defaults; convolution disabled)"),
-        }
-        println!("Web control: {}", http_server.url());
-        supervisor.log_upnp_status();
-        match capture_monitor.as_ref() {
-            Some(mon) if mon.is_driver_connected() => {
-                println!(
-                    "Exclusive capture: READY (\\\\.\\ApExclusiveAudio -> 'Line (Audiophile Player)' in Tidal Exclusive Mode; Windows mixer blocked)"
-                );
-            }
-            Some(_) => {
-                println!(
-                    "Exclusive capture: waiting for opt-in ACX driver (\\\\.\\ApExclusiveAudio)"
-                );
-            }
-            None => {
-                println!("Exclusive capture: disabled");
-            }
-        }
-        if let Some(ref ult) = cur_gen.ultimate_ctx {
-            let eff_mode = cur_gen.resolved_filters_mode.map_or("off", |m| m.as_str());
-            println!(
-                "Ultimate mode: ENABLED ({}s look-ahead, full-tail REW, VirtualLock RAM, genre_rules={}, learn_on_play={}, filters={}, filterdb='{}')",
-                ULTIMATE_MAX_BUFFERED_SECONDS,
-                ult.config.genre_rules,
-                ult.config.learn_on_play,
-                eff_mode,
-                ult.filter_db.root_dir().display()
-            );
-        }
-        println!("Press Ctrl+C or Ctrl+Break to stop gracefully.");
-        let _ = io::stdout().flush();
-
-        let stream_buf = if cur_gen.ultimate_ctx.is_some() {
-            BoundedBlockStreamBuffer::with_limits_and_pinning(
-                ULTIMATE_MAX_BUFFERED_FRAMES,
-                Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
-                true,
-            )
-        } else {
-            BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES)
-        };
-        let initial_epoch = stream_buf.current_epoch();
-        let (initial_dir, start_paused) =
-            build_resumed_directive(pending_resume.take(), &cur_gen.music_dir);
-        let prod_ctrl = ProducerControl::new(
-            initial_epoch,
-            if start_paused {
-                ProducerDirective::Paused
-            } else {
-                ProducerDirective::Active(initial_dir.clone())
-            },
-        );
-
-        let buf_bg = Arc::clone(&stream_buf);
-        let ctrl_bg = Arc::clone(&prod_ctrl);
-        let shared_bg = Arc::clone(&shared);
-        let upnp_handle_bg = Arc::clone(&upnp_state_handle);
-        let capture_bg = capture_transport.clone();
-        let pipeline_bg = cur_gen.pipeline;
-        let ult_bg = cur_gen.ultimate_ctx;
-        let producer_thread = thread::Builder::new()
-            .name("ap-dsp-stream".to_string())
+    if host_cfg.upnp_enabled {
+        let shared_net = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("ap-net-profile".to_string())
             .spawn(move || {
-                producer_loop_with_sources_and_handle(
-                    pipeline_bg,
-                    ctrl_bg,
-                    buf_bg,
-                    shared_bg,
-                    None,
-                    Some(upnp_handle_bg),
-                    capture_bg,
-                    ult_bg,
-                )
-            })
-            .map_err(|e| format!("failed spawning DSP streaming thread: {e}"))?;
-
-        let mut state = EngineState::with_sources(
-            initial_epoch,
-            initial_dir,
-            &stream_buf,
-            &prod_ctrl,
-            &shared,
-            None,
-            capture_transport,
-        )
-        .with_upnp_handle(Arc::clone(&upnp_state_handle));
-        if start_paused {
-            state.is_paused = true;
-            shared.set_paused("Paused — settings applied (DAC released)");
-        }
-        if cur_gen.deferred_probe_needed {
-            state = state.with_deferred_dac_probe(
-                Arc::clone(&cur_gen.shared_dac_caps),
-                cur_gen.effective_max_rate,
-            );
-        }
-
-        shared.set_engine_status(EngineStatusInfo::running());
-
-        let mut restart_after_track = false;
-        let mut restart_requested = false;
-        while controller.current_signal().is_none() {
-            match step_consumer_once(
-                &mut state,
-                &stream_buf,
-                &shared,
-                controller,
-                Some(supervisor.as_ref()),
-                &cur_gen.stop_handle,
-                &mut cur_gen.sink,
-                || producer_thread.is_finished(),
-            ) {
-                ConsumerStepResult::Continue => {}
-                ConsumerStepResult::RestartNow => {
-                    restart_requested = true;
-                    break;
+                if let Some(msg) = crate::diag::detect_public_network_warning()
+                    && controller.current_signal().is_none()
+                {
+                    shared_net.record_action(format!("Network warning: {msg}"));
+                    shared_net.set_network_warning(Some(msg));
                 }
-                ConsumerStepResult::RestartAfterTrack => {
-                    restart_requested = true;
-                    restart_after_track = true;
-                    break;
-                }
-                ConsumerStepResult::Exit => break,
-            }
-        }
-
-        if restart_requested && controller.current_signal().is_none() {
-            let snap = shared.snapshot();
-            pending_resume = Some(ResumePlan {
-                was_playing: !state.is_paused && (snap.is_playing || restart_after_track),
-                last_play: state.last_play.clone().unwrap_then(),
-                last_started_track: state.last_started_track.clone(),
-                position_s: snap.position_s.unwrap_or(0.0),
-                old_music_dir: cur_gen.music_dir.clone(),
-                after_track: restart_after_track,
             });
-        }
-
-        let active_epoch = state.active_epoch;
-        drop(state);
-        if let Some(mon) = capture_monitor {
-            mon.stop();
-        }
-        stream_buf.close();
-        prod_ctrl.set(active_epoch.wrapping_add(1), ProducerDirective::Shutdown);
-        drop(cur_gen.sink);
-        let _ = join_producer_bounded(
-            producer_thread,
-            controller,
-            Duration::from_millis(2500),
-            Duration::from_millis(1200),
-        );
-
-        if !restart_requested || controller.current_signal().is_some() {
-            break;
-        }
     }
+
+    let sup_for_upnp = Arc::clone(&supervisor);
+    let shared_for_upnp = Arc::clone(&shared);
+    let mut first_upnp_start = true;
+    let loop_res = run_supervisor_loop(
+        &shared,
+        &supervisor,
+        &upnp_state_handle,
+        controller,
+        &http_url,
+        &WaitTimings::production(),
+        |preferred_dac| prepare_engine_generation(&overrides, preferred_dac),
+        |cur_gen| {
+            // Review #5 Finding #21: explicit UPnP port/bind failures abort cleanly on initial
+            // start (and RunStateGuard removes run.json); default zero-config bind failure logs
+            // a warning and continues.
+            if first_upnp_start {
+                sup_for_upnp.start_or_reconcile_upnp(&cur_gen.loaded_cfg.config, true)?;
+                first_upnp_start = false;
+            } else if let Err(err) =
+                sup_for_upnp.start_or_reconcile_upnp(&cur_gen.loaded_cfg.config, false)
+            {
+                eprintln!("  [upnp warning] {}", err.message);
+                shared_for_upnp.record_action(format!("UPnP restart error: {}", err.message));
+            }
+            Ok(())
+        },
+    );
 
     run_state_guard.remove_now();
     supervisor.shutdown_upnp();
     http_server.shutdown();
+
+    loop_res?;
 
     if let Some(sig) = controller.current_signal() {
         print_shutdown_banner(sig);
@@ -2677,11 +3291,12 @@ pub fn run_sequential_folder_with_sink<S: BlockStreamAudioSink>(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ConsumerStepResult {
     Continue,
     RestartNow,
     RestartAfterTrack,
+    DacLost { detail: String },
     Exit,
 }
 
@@ -3329,14 +3944,28 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         }
                         break;
                     }
-                    Err(err @ OutputError::DeviceBusy { .. }) => {
+                    Err(
+                        ref err @ OutputError::DeviceBusy {
+                            os_error,
+                            ref detail,
+                            ..
+                        },
+                    ) => {
                         let saved = state.last_started_track.clone();
-                        let msg = format!("DAC busy ({err}) — staying paused");
-                        eprintln!("  [busy] {msg}");
-                        state.pause_with_message(msg);
+                        let plain = format_device_busy_detail(os_error, detail, false);
+                        eprintln!("  [busy] {err}");
+                        state.pause_with_message(plain);
                         state.resume_track = saved;
                         state.paused_at_end_of_queue = false;
                         break;
+                    }
+                    Err(err) if is_device_lost_error(&err) => {
+                        eprintln!("  [dac lost] {err}");
+                        shared
+                            .record_action("Your DAC was disconnected — waiting for it to return");
+                        return ConsumerStepResult::DacLost {
+                            detail: err.to_string(),
+                        };
                     }
                     Err(err) => {
                         let saved = state.last_started_track.clone();
@@ -9239,5 +9868,663 @@ mod tests {
 
         srv.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeWaitSink {
+        mode: Arc<Mutex<VecDeque<FakeWaitSinkBehavior>>>,
+        played_count: Arc<std::sync::atomic::AtomicUsize>,
+        controller: Option<Arc<ShutdownController>>,
+        stop_on_second_play: bool,
+        open_idx: usize,
+        stop_flag: Arc<AtomicBool>,
+    }
+
+    enum FakeWaitSinkBehavior {
+        DisconnectAfterFirstBlock(Arc<std::sync::atomic::AtomicBool>),
+        PlayThenStop(Arc<ShutdownController>),
+    }
+
+    impl BlockStreamAudioSink for FakeWaitSink {
+        fn play_block_stream<F>(
+            &mut self,
+            _sample_rate_hz: u32,
+            _wire_format: DacWireFormat,
+            mut next_block: F,
+        ) -> Result<PlaybackStats, OutputError>
+        where
+            F: FnMut() -> audiophile_player_output_win::wdm_ks::StreamBlock,
+        {
+            self.played_count.fetch_add(1, Ordering::SeqCst);
+            let behavior = self.mode.lock().unwrap().pop_front();
+            match behavior {
+                Some(FakeWaitSinkBehavior::DisconnectAfterFirstBlock(flag)) => {
+                    for _ in 0..200 {
+                        if let audiophile_player_output_win::wdm_ks::StreamBlock::Ready(_) =
+                            next_block()
+                        {
+                            break;
+                        }
+                        if self.stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    flag.store(true, Ordering::SeqCst);
+                    Err(OutputError::DeviceNotFound("USB unplugged".to_string()))
+                }
+                Some(FakeWaitSinkBehavior::PlayThenStop(ctrl)) => {
+                    ctrl.trigger(ShutdownSignal::ApiShutdown);
+                    Ok(PlaybackStats::default())
+                }
+                None => {
+                    let _ = self.open_idx;
+                    let _ = self.stop_on_second_play;
+                    if let Some(ref ctrl) = self.controller {
+                        ctrl.trigger(ShutdownSignal::ApiShutdown);
+                    }
+                    Ok(PlaybackStats::default())
+                }
+            }
+        }
+    }
+
+    fn make_fake_prepared_gen(
+        music_dir: &Path,
+        dac_name: &str,
+        sink: FakeWaitSink,
+    ) -> PreparedGeneration<FakeWaitSink> {
+        let stop_handle = Arc::clone(&sink.stop_flag);
+        let caps = audiophile_player_core::format::DacOutputCapabilities::native_8fs_capped(None);
+        let shared_dac_caps = Arc::new(std::sync::RwLock::new(caps));
+        let pipeline = AudioPipeline::new(UpsamplerPolicy::default())
+            .unwrap()
+            .with_shared_dac_capabilities(Arc::clone(&shared_dac_caps));
+        PreparedGeneration {
+            loaded_cfg: audiophile_player_core::config::LoadedPlayerConfig {
+                config: PlayerConfig::default(),
+                source_path: None,
+            },
+            effective_max_rate: None,
+            optimization: OptimizationLevel::Normal,
+            music_dir: music_dir.to_path_buf(),
+            ultimate_ctx: None,
+            sink,
+            dac_name: dac_name.to_string(),
+            stop_handle,
+            backend_label: "WASAPI Exclusive",
+            deferred_probe_needed: false,
+            shared_dac_caps,
+            pipeline,
+            resolved_filters_mode: None,
+            capture_enabled: false,
+            effective_options_json: JsonValue::Object(Vec::new()),
+        }
+    }
+
+    fn fast_wait_timings(auto_resume: Duration, dac_backoff: Vec<Duration>) -> WaitTimings {
+        WaitTimings {
+            dac_backoff,
+            folder_retry: Duration::from_millis(20),
+            folder_retry_display_s: 30,
+            dac_lost_auto_resume: auto_resume,
+            hotplug_settle_delay: Duration::ZERO,
+            use_wasapi_watcher: false,
+            spawn_capture_monitor: false,
+        }
+    }
+
+    fn write_sine_flac(path: &Path, rate: u32, duration_s: usize, freq_hz: f64, amp: f64) {
+        use flac_codec::encode::{FlacSampleWriter, Options};
+        use std::f64::consts::PI;
+
+        let total_frames = (rate as usize) * duration_s;
+        let mut writer = FlacSampleWriter::create(
+            path,
+            Options::default(),
+            rate,
+            16,
+            2,
+            Some((total_frames * 2) as u64),
+        )
+        .expect("create flac");
+        let chunk = 8_192_usize;
+        let mut interleaved = vec![0_i32; chunk * 2];
+        let mut pos = 0_usize;
+        while pos < total_frames {
+            let take = (total_frames - pos).min(chunk);
+            for i in 0..take {
+                let t = ((pos + i) as f64) / f64::from(rate);
+                let v = (amp * (2.0 * PI * freq_hz * t).sin() * 32_768.0)
+                    .round()
+                    .clamp(-32_768.0, 32_767.0) as i32;
+                interleaved[i * 2] = v;
+                interleaved[i * 2 + 1] = v;
+            }
+            writer.write(&interleaved[..take * 2]).unwrap();
+            pos += take;
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn supervisor_waits_for_dac_not_found_three_times_then_runs_and_defers_upnp() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_sup_wait_dac_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let t1 = root.join("01_tone.flac");
+        write_sine_flac(&t1, 44_100, 2, 440.0, 0.35);
+
+        let shared = SharedControl::new(root.clone(), "Mojo 2");
+        let upnp_handle = UpnpStateHandle::new(None);
+        let sup = SupervisorHub::new(
+            Arc::clone(&shared),
+            Arc::clone(&upnp_handle),
+            UpnpCliOverride::default(),
+        );
+        let controller = Arc::new(ShutdownController::new());
+        controller.attach_shared_control(Arc::clone(&shared));
+        let attempts_seen = Arc::new(Mutex::new(Vec::<(String, u32)>::new()));
+        let upnp_started = Arc::new(AtomicBool::new(false));
+        let mut count = 0u32;
+
+        let shared_on_run = Arc::clone(&shared);
+        let upnp_on_run = Arc::clone(&upnp_started);
+        let ctrl_on_run = Arc::clone(&controller);
+        let sup_check = Arc::clone(&sup);
+        let attempts_check = Arc::clone(&attempts_seen);
+        let res = run_supervisor_loop(
+            &shared,
+            &sup,
+            &upnp_handle,
+            &controller,
+            "http://127.0.0.1:0",
+            &fast_wait_timings(Duration::from_secs(60), vec![Duration::from_millis(15)]),
+            |_| {
+                count += 1;
+                if count <= 3 {
+                    assert!(
+                        !upnp_on_run.load(Ordering::SeqCst),
+                        "UPnP must not start before engine reaches running"
+                    );
+                    if count > 1
+                        && let Some(es) = shared_on_run.engine_status()
+                    {
+                        attempts_check.lock().unwrap().push((es.state, es.attempts));
+                    }
+                    Err(PrepareError::DacNotFound {
+                        wanted_dac: Some("Mojo 2".to_string()),
+                        detail: "not found".to_string(),
+                    })
+                } else {
+                    if let Some(es) = shared_on_run.engine_status() {
+                        attempts_check.lock().unwrap().push((es.state, es.attempts));
+                    }
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::PlayThenStop(Arc::clone(&ctrl_on_run)),
+                        ]))),
+                        played_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        controller: Some(Arc::clone(&ctrl_on_run)),
+                        stop_on_second_play: false,
+                        open_idx: count as usize,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mojo 2", sink))
+                }
+            },
+            |_| {
+                upnp_on_run.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(upnp_started.load(Ordering::SeqCst));
+        assert!(sup_check.has_reached_running());
+        assert_eq!(
+            *attempts_seen.lock().unwrap(),
+            vec![
+                ("waiting_for_dac".to_string(), 1),
+                ("waiting_for_dac".to_string(), 2),
+                ("waiting_for_dac".to_string(), 3),
+            ]
+        );
+        assert_eq!(
+            shared.engine_status().map(|e| e.state),
+            Some("running".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_reports_dac_busy_plain_detail_and_recovers_on_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_sup_busy_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_sine_flac(&root.join("01.flac"), 44_100, 2, 440.0, 0.35);
+
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let upnp_handle = UpnpStateHandle::new(None);
+        let sup = SupervisorHub::new(
+            Arc::clone(&shared),
+            Arc::clone(&upnp_handle),
+            UpnpCliOverride::default(),
+        );
+        let controller = Arc::new(ShutdownController::new());
+        controller.attach_shared_control(Arc::clone(&shared));
+        let step = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let details = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let sup_bg = Arc::clone(&sup);
+        let shared_bg = Arc::clone(&shared);
+        let step_bg = Arc::clone(&step);
+        let details_bg = Arc::clone(&details);
+        let ctrl_bg = Arc::clone(&controller);
+        let root_bg = root.clone();
+
+        let worker = thread::spawn(move || {
+            use crate::control_backend::EngineSupervisorHooks;
+            // Wait for attempt 1 (AUDCLNT_E_DEVICE_IN_USE)
+            for _ in 0..200 {
+                if let Some(es) = shared_bg.engine_status()
+                    && es.state == "waiting_for_dac"
+                    && es.attempts == 1
+                {
+                    details_bg
+                        .lock()
+                        .unwrap()
+                        .push(es.detail.unwrap_or_default());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Trigger retry_now while still busy (attempt 2: AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)
+            assert!(!sup_bg.retry_now());
+            if let Some(es) = shared_bg.engine_status() {
+                details_bg
+                    .lock()
+                    .unwrap()
+                    .push(es.detail.unwrap_or_default());
+            }
+            // Flip to available and retry_now should return true and reach running.
+            step_bg.store(2, Ordering::SeqCst);
+            assert!(sup_bg.retry_now());
+            let _ = ctrl_bg;
+            let _ = root_bg;
+        });
+
+        let ctrl_run = Arc::clone(&controller);
+        let res = run_supervisor_loop(
+            &shared,
+            &sup,
+            &upnp_handle,
+            &controller,
+            "http://127.0.0.1:0",
+            &fast_wait_timings(Duration::from_secs(60), vec![Duration::from_secs(30)]),
+            |_| {
+                let s = step.fetch_add(1, Ordering::SeqCst);
+                if s == 0 {
+                    Err(PrepareError::DacBusy {
+                        wanted_dac: Some("Mock DAC".to_string()),
+                        detail: format_device_busy_detail(
+                            0x8889_000A,
+                            "AUDCLNT_E_DEVICE_IN_USE",
+                            true,
+                        ),
+                    })
+                } else if s == 1 {
+                    Err(PrepareError::DacBusy {
+                        wanted_dac: Some("Mock DAC".to_string()),
+                        detail: format_device_busy_detail(
+                            AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED_U32,
+                            "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED",
+                            true,
+                        ),
+                    })
+                } else {
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::PlayThenStop(Arc::clone(&ctrl_run)),
+                        ]))),
+                        played_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        controller: Some(Arc::clone(&ctrl_run)),
+                        stop_on_second_play: false,
+                        open_idx: 3,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC", sink))
+                }
+            },
+            |_| Ok(()),
+        );
+        worker.join().unwrap();
+        assert!(res.is_ok());
+
+        let captured = details.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0].contains("in use by another app (exclusive)"),
+            "unexpected busy detail: {}",
+            captured[0]
+        );
+        assert!(
+            captured[1].contains("Allow applications to take exclusive control"),
+            "unexpected exclusive-disabled detail: {}",
+            captured[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_dac_lost_re_resolves_by_name_and_auto_resumes_within_window() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_sup_dac_lost_ok_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_sine_flac(&root.join("01.flac"), 44_100, 2, 440.0, 0.35);
+
+        let shared = SharedControl::new(root.clone(), "Mock DAC 384");
+        let upnp_handle = UpnpStateHandle::new(None);
+        let sup = SupervisorHub::new(
+            Arc::clone(&shared),
+            Arc::clone(&upnp_handle),
+            UpnpCliOverride::default(),
+        );
+        let controller = Arc::new(ShutdownController::new());
+        controller.attach_shared_control(Arc::clone(&shared));
+        let preferred_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let saw_dac_lost_status = Arc::new(AtomicBool::new(false));
+        let unplugged = Arc::new(AtomicBool::new(false));
+        let resumed_plays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut prepare_calls = 0u32;
+
+        let shared_c = Arc::clone(&shared);
+        let saw_lost_c = Arc::clone(&saw_dac_lost_status);
+        let ctrl_c = Arc::clone(&controller);
+        let pref_c = Arc::clone(&preferred_seen);
+        let unplugged_c = Arc::clone(&unplugged);
+        let plays_c = Arc::clone(&resumed_plays);
+        let res = run_supervisor_loop(
+            &shared,
+            &sup,
+            &upnp_handle,
+            &controller,
+            "http://127.0.0.1:0",
+            &fast_wait_timings(Duration::from_secs(60), vec![Duration::from_millis(15)]),
+            |preferred_dac| {
+                prepare_calls += 1;
+                pref_c
+                    .lock()
+                    .unwrap()
+                    .push(preferred_dac.map(str::to_string));
+                if prepare_calls == 1 {
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::DisconnectAfterFirstBlock(Arc::clone(
+                                &unplugged_c,
+                            )),
+                        ]))),
+                        played_count: Arc::clone(&plays_c),
+                        controller: Some(Arc::clone(&ctrl_c)),
+                        stop_on_second_play: false,
+                        open_idx: 1,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC 384", sink))
+                } else if prepare_calls == 2 {
+                    Err(PrepareError::DacNotFound {
+                        wanted_dac: preferred_dac.map(str::to_string),
+                        detail: "still unplugged".to_string(),
+                    })
+                } else {
+                    if let Some(es) = shared_c.engine_status()
+                        && es.state == "dac_lost"
+                    {
+                        saw_lost_c.store(true, Ordering::SeqCst);
+                    }
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::PlayThenStop(Arc::clone(&ctrl_c)),
+                        ]))),
+                        played_count: Arc::clone(&plays_c),
+                        controller: Some(Arc::clone(&ctrl_c)),
+                        stop_on_second_play: true,
+                        open_idx: 3,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC 384", sink))
+                }
+            },
+            |_| Ok(()),
+        );
+        assert!(res.is_ok());
+        assert!(unplugged.load(Ordering::SeqCst));
+        assert!(saw_dac_lost_status.load(Ordering::SeqCst));
+        assert_eq!(
+            *preferred_seen.lock().unwrap(),
+            vec![
+                None,
+                Some("Mock DAC 384".to_string()),
+                Some("Mock DAC 384".to_string()),
+            ]
+        );
+        assert!(
+            resumed_plays.load(Ordering::SeqCst) >= 2,
+            "expected auto-resume playback after reconnect within window"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_dac_lost_stays_paused_after_five_minute_window() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_sup_dac_lost_pause_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_sine_flac(&root.join("01.flac"), 44_100, 2, 440.0, 0.35);
+
+        let shared = SharedControl::new(root.clone(), "Mock DAC 384");
+        let upnp_handle = UpnpStateHandle::new(None);
+        let sup = SupervisorHub::new(
+            Arc::clone(&shared),
+            Arc::clone(&upnp_handle),
+            UpnpCliOverride::default(),
+        );
+        let controller = Arc::new(ShutdownController::new());
+        controller.attach_shared_control(Arc::clone(&shared));
+        let unplugged = Arc::new(AtomicBool::new(false));
+        let resumed_plays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prepare_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let prepare_calls_p = Arc::clone(&prepare_calls);
+        let prepare_calls_r = Arc::clone(&prepare_calls);
+
+        let shared_on_run = Arc::clone(&shared);
+        let ctrl_on_run = Arc::clone(&controller);
+        let unplugged_c = Arc::clone(&unplugged);
+        let plays_c = Arc::clone(&resumed_plays);
+        let saw_paused_on_reconnect = Arc::new(AtomicBool::new(false));
+        let saw_paused_c = Arc::clone(&saw_paused_on_reconnect);
+        let mut watcher_handle = None;
+
+        let res = run_supervisor_loop(
+            &shared,
+            &sup,
+            &upnp_handle,
+            &controller,
+            "http://127.0.0.1:0",
+            &fast_wait_timings(Duration::from_millis(40), vec![Duration::from_millis(15)]),
+            |_| {
+                let call_no = prepare_calls_p.fetch_add(1, Ordering::SeqCst) + 1;
+                if call_no == 1 {
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::DisconnectAfterFirstBlock(Arc::clone(
+                                &unplugged_c,
+                            )),
+                        ]))),
+                        played_count: Arc::clone(&plays_c),
+                        controller: Some(Arc::clone(&ctrl_on_run)),
+                        stop_on_second_play: false,
+                        open_idx: 1,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC 384", sink))
+                } else {
+                    thread::sleep(Duration::from_millis(80));
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::new())),
+                        played_count: Arc::clone(&plays_c),
+                        controller: Some(Arc::clone(&ctrl_on_run)),
+                        stop_on_second_play: false,
+                        open_idx: 2,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC 384", sink))
+                }
+            },
+            |_| {
+                if prepare_calls_r.load(Ordering::SeqCst) == 2 {
+                    let sh = Arc::clone(&shared_on_run);
+                    let ct = Arc::clone(&ctrl_on_run);
+                    let sp = Arc::clone(&saw_paused_c);
+                    watcher_handle = Some(thread::spawn(move || {
+                        for _ in 0..200 {
+                            if sh.engine_status().map(|e| e.state).as_deref() == Some("running") {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                        if !sh.snapshot().is_playing {
+                            sp.store(true, Ordering::SeqCst);
+                        }
+                        ct.trigger(ShutdownSignal::ApiShutdown);
+                    }));
+                }
+                Ok(())
+            },
+        );
+        if let Some(h) = watcher_handle {
+            h.join().unwrap();
+        }
+        assert!(res.is_ok());
+        assert!(unplugged.load(Ordering::SeqCst));
+        assert!(saw_paused_on_reconnect.load(Ordering::SeqCst));
+        assert_eq!(
+            resumed_plays.load(Ordering::SeqCst),
+            1,
+            "expected reconnect after timeout window to stay paused instead of replaying"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_music_folder_missing_wakes_on_drive_arrival() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_sup_missing_dir_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_sine_flac(&root.join("01.flac"), 44_100, 2, 440.0, 0.35);
+
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let upnp_handle = UpnpStateHandle::new(None);
+        let sup = SupervisorHub::new(
+            Arc::clone(&shared),
+            Arc::clone(&upnp_handle),
+            UpnpCliOverride::default(),
+        );
+        let controller = Arc::new(ShutdownController::new());
+        controller.attach_shared_control(Arc::clone(&shared));
+        let folder_ready = Arc::new(AtomicBool::new(false));
+        let saw_missing = Arc::new(AtomicBool::new(false));
+
+        let sup_bg = Arc::clone(&sup);
+        let shared_bg = Arc::clone(&shared);
+        let ready_bg = Arc::clone(&folder_ready);
+        let saw_missing_bg = Arc::clone(&saw_missing);
+        let wake_thread = thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(es) = shared_bg.engine_status()
+                    && es.state == "music_folder_missing"
+                {
+                    assert_eq!(es.detail.as_deref(), Some(r"Z:\MissingMusic"));
+                    saw_missing_bg.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            ready_bg.store(true, Ordering::SeqCst);
+            sup_bg.notify_wake();
+        });
+
+        let ctrl_c = Arc::clone(&controller);
+        let ready_c = Arc::clone(&folder_ready);
+        let timings = WaitTimings {
+            dac_backoff: vec![Duration::from_secs(30)],
+            folder_retry: Duration::from_secs(30),
+            folder_retry_display_s: 30,
+            dac_lost_auto_resume: Duration::from_secs(60),
+            hotplug_settle_delay: Duration::ZERO,
+            use_wasapi_watcher: false,
+            spawn_capture_monitor: false,
+        };
+        let t0 = Instant::now();
+        let res = run_supervisor_loop(
+            &shared,
+            &sup,
+            &upnp_handle,
+            &controller,
+            "http://127.0.0.1:0",
+            &timings,
+            |_| {
+                if !ready_c.load(Ordering::SeqCst) {
+                    Err(PrepareError::MusicFolderMissing {
+                        path: PathBuf::from(r"Z:\MissingMusic"),
+                    })
+                } else {
+                    let sink = FakeWaitSink {
+                        mode: Arc::new(Mutex::new(VecDeque::from([
+                            FakeWaitSinkBehavior::PlayThenStop(Arc::clone(&ctrl_c)),
+                        ]))),
+                        played_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        controller: Some(Arc::clone(&ctrl_c)),
+                        stop_on_second_play: false,
+                        open_idx: 1,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    Ok(make_fake_prepared_gen(&root, "Mock DAC", sink))
+                }
+            },
+            |_| Ok(()),
+        );
+        wake_thread.join().unwrap();
+        assert!(res.is_ok());
+        assert!(saw_missing.load(Ordering::SeqCst));
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "notify_wake must interrupt the 30s music_folder_missing poll immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

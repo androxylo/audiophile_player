@@ -207,6 +207,7 @@
     updToastShown: false,
     localLog: [],
     lastLogKey: "",
+    networkBannerDismissed: false,
     prefs: { theme: "auto", accent: "violet", tech: false },
   };
 
@@ -625,6 +626,13 @@
     // Engine state (waiting for DAC, restarting, …) and updates
     const eng = renderEngine(s);
     renderUpdate(s);
+    if (typeof s.network_warning === "string" && s.network_warning.trim()) {
+      if (!st.networkBannerDismissed && (!bannerKind || bannerKind === "network")) {
+        showBanner("network", "Your network is set to Public", s.network_warning.trim(), null, null, "warn");
+      }
+    } else if (bannerKind === "network") {
+      hideBanner("network");
+    }
     if (s.updated_from && !st.updToastShown) {
       st.updToastShown = true; st.expectRestart = false;
       toast(`Updated to version ${s.version || "?"} — welcome back.`);
@@ -1342,8 +1350,8 @@
 
   // ---------------------------------------------------------------- engine state (DAC wait-and-retry, restart)
   const ENGINE_COPY = {
-    waiting_for_dac: (e) => ({ title: "Waiting for your DAC…", text: `Switch on and connect ${e.wanted_dac ? "“" + e.wanted_dac + "”" : "your DAC"}. The player keeps checking and starts by itself — you don't need to restart anything.`, btn: "Choose another DAC", focus: "device", tone: "warn" }),
-    dac_lost: (e) => ({ title: "Your DAC was disconnected", text: `${e.wanted_dac ? "“" + e.wanted_dac + "”" : "Your DAC"} was unplugged or switched off. Plug it back in and the player carries on by itself.`, btn: "Choose another DAC", focus: "device", tone: "warn" }),
+    waiting_for_dac: (e) => ({ title: "Waiting for your DAC…", text: `Switch on and connect ${e.wanted_dac ? "“" + e.wanted_dac + "”" : "your DAC"}. The player keeps checking and starts by itself — you don't need to restart anything.` + (typeof e.detail === "string" && e.detail.trim() ? " " + e.detail.trim() : ""), btn: "Choose another DAC", focus: "device", tone: "warn" }),
+    dac_lost: (e) => ({ title: "Your DAC was disconnected", text: `${e.wanted_dac ? "“" + e.wanted_dac + "”" : "Your DAC"} was unplugged or switched off. Plug it back in and the player carries on by itself.` + (typeof e.detail === "string" && e.detail.trim() ? " " + e.detail.trim() : ""), btn: "Choose another DAC", focus: "device", tone: "warn" }),
     music_folder_missing: (e) => ({ title: "Can't find your music folder", text: `${e.detail ? "“" + e.detail + "”" : "Your music folder"} isn't available. Connect the drive or choose another folder. Network playback still works.`, btn: "Choose music folder", focus: "music_dir", tone: "warn" }),
     restarting: () => ({ title: "Applying your settings…", text: "The sound engine is restarting. Music continues in a few seconds.", btn: null, tone: "info", busy: true }),
     starting: () => ({ title: "Starting…", text: "Getting your DAC ready.", btn: null, tone: "info", busy: true }),
@@ -1607,7 +1615,7 @@
   }
   function bind() {
     $$("[data-view]").forEach((b) => b.addEventListener("click", () => navigate({ view: b.dataset.view })));
-    el.bannerClose.addEventListener("click", () => hideBanner());
+    el.bannerClose.addEventListener("click", () => { if (bannerKind === "network") st.networkBannerDismissed = true; hideBanner(); });
     el.btnPlay.addEventListener("click", () => togglePlay(el.btnPlay));
     el.miniPlay.addEventListener("click", () => togglePlay(el.miniPlay));
     el.btnNext.addEventListener("click", () => { if (!engineGuard()) act(el.btnNext, () => post("/api/v1/next"), null); });

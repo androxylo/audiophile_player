@@ -176,6 +176,11 @@ pub trait EngineSupervisorHooks: Send + Sync {
     fn request_engine_restart(&self, when: RestartWhen) -> RestartWhen;
     /// Restart only the UPnP MediaRenderer using `cfg` without interrupting local playback.
     fn restart_network_services(&self, cfg: &PlayerConfig) -> Result<(), String>;
+    /// Trigger an immediate check while in a wait state. Returns `true` if a DAC/folder was found
+    /// (or if the engine is not currently waiting).
+    fn retry_now(&self) -> bool {
+        true
+    }
     /// Currently active DAC friendly name and cached output capabilities (non-opening).
     fn active_dac_info(&self) -> (Option<String>, Option<DacOutputCapabilities>) {
         (None, None)
@@ -1439,6 +1444,16 @@ impl ControlBackend for EngineControlBackend {
         ]))
     }
 
+    fn engine_retry(&self) -> Result<JsonValue, BackendError> {
+        let found = self.supervisor.retry_now();
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.action/1")),
+            ("ok", JsonValue::from(true)),
+            ("action", JsonValue::from("retry")),
+            ("found", JsonValue::from(found)),
+        ]))
+    }
+
     fn devices_get(&self) -> Result<JsonValue, BackendError> {
         let (_, cfg, _) = self.load_config_and_revision()?;
         let effective_output = if self.locked.output {
@@ -1590,6 +1605,7 @@ mod tests {
         restarts: Mutex<Vec<RestartWhen>>,
         network_restarts: Mutex<usize>,
         force_now: bool,
+        retry_found: std::sync::atomic::AtomicBool,
         active_dac: Mutex<(Option<String>, Option<DacOutputCapabilities>)>,
     }
 
@@ -1599,6 +1615,7 @@ mod tests {
                 restarts: Mutex::new(Vec::new()),
                 network_restarts: Mutex::new(0),
                 force_now,
+                retry_found: std::sync::atomic::AtomicBool::new(false),
                 active_dac: Mutex::new((None, None)),
             })
         }
@@ -1618,6 +1635,10 @@ mod tests {
         fn restart_network_services(&self, _cfg: &PlayerConfig) -> Result<(), String> {
             *self.network_restarts.lock().unwrap() += 1;
             Ok(())
+        }
+
+        fn retry_now(&self) -> bool {
+            self.retry_found.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn active_dac_info(&self) -> (Option<String>, Option<DacOutputCapabilities>) {
@@ -2112,6 +2133,23 @@ mod tests {
             .expect("expected timeout error");
         assert_eq!(timeout_err.status, "504 Gateway Timeout");
         assert_eq!(timeout_err.code, "busy");
+
+        // 6. engine_retry delegates to supervisor.retry_now().
+        sup.retry_found
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let r_false = backend.engine_retry().unwrap();
+        assert_eq!(
+            r_false.get("found").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            r_false.get("action").and_then(JsonValue::as_str),
+            Some("retry")
+        );
+        sup.retry_found
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r_true = backend.engine_retry().unwrap();
+        assert_eq!(r_true.get("found").and_then(JsonValue::as_bool), Some(true));
 
         let _ = fs::remove_dir_all(&root);
     }

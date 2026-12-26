@@ -207,6 +207,59 @@ impl EngineStatusInfo {
         s
     }
 
+    pub fn waiting_for_dac(
+        wanted_dac: Option<String>,
+        retry_in_s: Option<u64>,
+        attempts: u32,
+        detail: Option<String>,
+        since_unix_s: Option<u64>,
+    ) -> Self {
+        Self {
+            state: "waiting_for_dac".to_string(),
+            detail,
+            wanted_dac,
+            retry_in_s,
+            attempts,
+            since_unix_s: since_unix_s
+                .unwrap_or_else(audiophile_player_core::track_db::now_unix_secs),
+        }
+    }
+
+    pub fn dac_lost(
+        wanted_dac: Option<String>,
+        retry_in_s: Option<u64>,
+        attempts: u32,
+        detail: Option<String>,
+        since_unix_s: Option<u64>,
+    ) -> Self {
+        Self {
+            state: "dac_lost".to_string(),
+            detail,
+            wanted_dac,
+            retry_in_s,
+            attempts,
+            since_unix_s: since_unix_s
+                .unwrap_or_else(audiophile_player_core::track_db::now_unix_secs),
+        }
+    }
+
+    pub fn music_folder_missing(
+        detail: impl Into<String>,
+        retry_in_s: Option<u64>,
+        attempts: u32,
+        since_unix_s: Option<u64>,
+    ) -> Self {
+        Self {
+            state: "music_folder_missing".to_string(),
+            detail: Some(detail.into()),
+            wanted_dac: None,
+            retry_in_s,
+            attempts,
+            since_unix_s: since_unix_s
+                .unwrap_or_else(audiophile_player_core::track_db::now_unix_secs),
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         JsonValue::obj(vec![
             ("state", JsonValue::from(self.state.as_str())),
@@ -301,6 +354,7 @@ pub trait ControlBackend: Send + Sync {
     fn settings_get(&self) -> Result<JsonValue, BackendError>;
     fn settings_apply(&self, body: &JsonValue) -> Result<JsonValue, BackendError>;
     fn restart_engine(&self, when: RestartWhen) -> Result<JsonValue, BackendError>;
+    fn engine_retry(&self) -> Result<JsonValue, BackendError>;
     fn devices_get(&self) -> Result<JsonValue, BackendError>;
     fn folders_list(&self, path: Option<&str>) -> Result<JsonValue, BackendError>;
 }
@@ -326,6 +380,7 @@ struct InnerState {
     shutdown_after_track: bool,
     restart_pending: bool,
     engine_status: Option<EngineStatusInfo>,
+    network_warning: Option<String>,
     shutdown_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     api_token: Option<String>,
     login_nonces: VecDeque<(String, Instant)>,
@@ -381,6 +436,7 @@ impl SharedControl {
                 shutdown_after_track: false,
                 restart_pending: false,
                 engine_status: None,
+                network_warning: None,
                 shutdown_callback: None,
                 api_token: None,
                 login_nonces: VecDeque::new(),
@@ -502,6 +558,32 @@ impl SharedControl {
         st.engine_status = Some(info);
         st.state_seq = st.state_seq.wrapping_add(1);
         self.state_cv.notify_all();
+    }
+
+    /// Current structured engine lifecycle status, if set.
+    pub fn engine_status(&self) -> Option<EngineStatusInfo> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine_status
+            .clone()
+    }
+
+    /// Set or clear an optional Public-network warning surfaced in `status.network_warning` and tray balloons.
+    pub fn set_network_warning(&self, warning: Option<String>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.network_warning = warning;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Retrieve the current Public-network warning, if any.
+    pub fn network_warning(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .network_warning
+            .clone()
     }
 
     /// Set whether an in-process engine restart is pending at track end.
@@ -884,6 +966,7 @@ impl SharedControl {
             last_playback_stats,
             restart_pending,
             engine_status,
+            network_warning,
             started_unix_s,
             version,
         ) = {
@@ -893,6 +976,7 @@ impl SharedControl {
                 st.last_playback_stats.clone(),
                 st.shutdown_after_track || st.restart_pending,
                 st.engine_status.clone(),
+                st.network_warning.clone(),
                 st.started_unix_s,
                 st.version.clone(),
             )
@@ -952,6 +1036,9 @@ impl SharedControl {
         ];
         if let Some(ref eng) = engine_status {
             fields.push(("engine", eng.to_json()));
+        }
+        if let Some(ref nw) = network_warning {
+            fields.push(("network_warning", JsonValue::from(nw.as_str())));
         }
         JsonValue::obj(fields)
     }

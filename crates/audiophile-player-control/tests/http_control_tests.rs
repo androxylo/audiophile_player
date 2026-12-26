@@ -2285,6 +2285,15 @@ impl audiophile_player_control::state::ControlBackend for StubBackend {
         ]))
     }
 
+    fn engine_retry(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
+        Ok(JsonValue::obj(vec![
+            ("schema", JsonValue::from("ap.action/1")),
+            ("ok", JsonValue::from(true)),
+            ("action", JsonValue::from("retry")),
+            ("found", JsonValue::from(false)),
+        ]))
+    }
+
     fn devices_get(&self) -> Result<JsonValue, audiophile_player_control::state::BackendError> {
         Ok(JsonValue::obj(vec![
             ("schema", JsonValue::from("ap.devices/2")),
@@ -2762,6 +2771,121 @@ fn devices_folders_and_login_view_redirect_allowlist() {
             "view={view_q} expected Location '{expected_loc}', got:\n{resp}"
         );
     }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_retry_route_and_wait_status_with_network_warning() {
+    let root = make_temp_music_dir("engine_retry_status");
+    let shared = SharedControl::new(root.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    shared.attach_backend(StubBackend::new("rev-1"));
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+    let port = addr.port();
+    let (cookie, _) = login_and_get_cookie(addr, &shared);
+
+    // 1. Cookie POST with Origin and empty body (no Content-Type) returns 200.
+    let retry_cookie = http_request(
+        addr,
+        &format!(
+            "POST /api/v1/engine/retry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert!(
+        retry_cookie.starts_with("HTTP/1.1 200 OK"),
+        "{retry_cookie}"
+    );
+    let rj = parse_json_body(&retry_cookie);
+    assert_eq!(
+        rj.get("schema").and_then(JsonValue::as_str),
+        Some("ap.action/1")
+    );
+    assert_eq!(rj.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(rj.get("action").and_then(JsonValue::as_str), Some("retry"));
+    assert_eq!(rj.get("found").and_then(JsonValue::as_bool), Some(false));
+
+    // 2. Bearer POST returns 200.
+    let retry_bearer = bearer_req(addr, "POST", "/api/v1/engine/retry", TEST_TOKEN, "");
+    assert!(
+        retry_bearer.starts_with("HTTP/1.1 200 OK"),
+        "{retry_bearer}"
+    );
+
+    // 3. Status exposes waiting_for_dac, dac_lost, music_folder_missing, and network_warning.
+    shared.set_network_warning(Some("Public network detected".to_string()));
+    shared.set_engine_status(
+        audiophile_player_control::state::EngineStatusInfo::waiting_for_dac(
+            Some("Mojo 2".to_string()),
+            Some(2),
+            1,
+            Some("in use".to_string()),
+            Some(1234),
+        ),
+    );
+    let st_wait = parse_json_body(&bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, ""));
+    assert_eq!(
+        st_wait.get("network_warning").and_then(JsonValue::as_str),
+        Some("Public network detected")
+    );
+    let eng = st_wait.get("engine").expect("engine field missing");
+    assert_eq!(
+        eng.get("state").and_then(JsonValue::as_str),
+        Some("waiting_for_dac")
+    );
+    assert_eq!(
+        eng.get("wanted_dac").and_then(JsonValue::as_str),
+        Some("Mojo 2")
+    );
+    assert_eq!(eng.get("retry_in_s").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(eng.get("attempts").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(
+        eng.get("detail").and_then(JsonValue::as_str),
+        Some("in use")
+    );
+    assert_eq!(
+        eng.get("since_unix_s").and_then(JsonValue::as_u64),
+        Some(1234)
+    );
+
+    shared.set_engine_status(
+        audiophile_player_control::state::EngineStatusInfo::dac_lost(
+            Some("Mojo 2".to_string()),
+            Some(5),
+            2,
+            None,
+            Some(5678),
+        ),
+    );
+    let st_lost = parse_json_body(&bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, ""));
+    assert_eq!(
+        st_lost
+            .get("engine")
+            .and_then(|e| e.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("dac_lost")
+    );
+
+    shared.set_engine_status(
+        audiophile_player_control::state::EngineStatusInfo::music_folder_missing(
+            r"Z:\Music",
+            Some(30),
+            3,
+            Some(9999),
+        ),
+    );
+    let st_dir = parse_json_body(&bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, ""));
+    let eng_dir = st_dir.get("engine").expect("engine field missing");
+    assert_eq!(
+        eng_dir.get("state").and_then(JsonValue::as_str),
+        Some("music_folder_missing")
+    );
+    assert_eq!(
+        eng_dir.get("detail").and_then(JsonValue::as_str),
+        Some(r"Z:\Music")
+    );
 
     server.shutdown();
     let _ = fs::remove_dir_all(&root);

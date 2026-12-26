@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use audiophile_player_control::state::ControlSnapshot;
+use audiophile_player_control::state::{ControlSnapshot, EngineStatusInfo};
 
 use crate::exit_codes::{
     CliError, EXIT_CONFIG_ERROR, EXIT_DEVICE_ERROR, EXIT_INSTANCE_STATE, EXIT_USAGE_ERROR,
@@ -31,7 +31,16 @@ pub const LOG_ROTATE_MAX_BYTES: u64 = 1024 * 1024;
 /// Total log files retained (`player.log`, `player.log.1`, `player.log.2`).
 pub const LOG_MAX_FILES: usize = 3;
 
-/// Menu item state computed directly from a [`ControlSnapshot`] and autostart flag.
+/// One-shot tray balloon notification descriptor keyed per state transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayBalloon {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Menu item state computed directly from a [`ControlSnapshot`], optional [`EngineStatusInfo`],
+/// and autostart flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuState {
     pub tooltip: String,
@@ -40,6 +49,8 @@ pub struct TrayMenuState {
     pub autostart_checked: bool,
     pub settings_label: &'static str,
     pub settings_enabled: bool,
+    pub is_waiting: bool,
+    pub balloon: Option<TrayBalloon>,
 }
 
 /// Format the tray icon tooltip, safely bounded to 127 UTF-16 code units.
@@ -74,9 +85,11 @@ fn truncate_utf16_with_ellipsis(text: &str, max_units: usize) -> String {
     out
 }
 
-/// Derive tray tooltip and menu labels from a [`ControlSnapshot`].
-pub fn tray_menu_state_from_snapshot(
+/// Derive tray tooltip, icon state, balloon, and menu labels from a [`ControlSnapshot`] and
+/// optional [`EngineStatusInfo`].
+pub fn tray_menu_state_from_control(
     snap: &ControlSnapshot,
+    engine: Option<&EngineStatusInfo>,
     autostart_checked: bool,
 ) -> TrayMenuState {
     let (toggle_label, toggle_resumes) = if snap.is_playing {
@@ -84,14 +97,96 @@ pub fn tray_menu_state_from_snapshot(
     } else {
         ("Resume", true)
     };
+    let (tooltip, is_waiting, balloon) = match engine.map(|e| (e.state.as_str(), e)) {
+        Some(("waiting_for_dac", e)) => {
+            let body = e
+                .detail
+                .clone()
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| {
+                    "Switch on or plug in your DAC. Playback starts automatically when it appears."
+                        .to_string()
+                });
+            (
+                truncate_utf16_with_ellipsis(
+                    "Audiophile Player: Waiting for your DAC…",
+                    MAX_TRAY_TOOLTIP_UTF16,
+                ),
+                true,
+                Some(TrayBalloon {
+                    key: format!("waiting_for_dac:{}", e.since_unix_s),
+                    title: "Waiting for your DAC…".to_string(),
+                    body,
+                }),
+            )
+        }
+        Some(("dac_lost", e)) => (
+            truncate_utf16_with_ellipsis(
+                "Audiophile Player: Waiting for your DAC…",
+                MAX_TRAY_TOOLTIP_UTF16,
+            ),
+            true,
+            Some(TrayBalloon {
+                key: format!("dac_lost:{}", e.since_unix_s),
+                title: "Your DAC was disconnected".to_string(),
+                body: "Plug your DAC back in and playback will carry on automatically.".to_string(),
+            }),
+        ),
+        Some(("music_folder_missing", e)) => (
+            truncate_utf16_with_ellipsis(
+                "Audiophile Player: Music folder not found",
+                MAX_TRAY_TOOLTIP_UTF16,
+            ),
+            true,
+            Some(TrayBalloon {
+                key: format!("music_folder_missing:{}", e.since_unix_s),
+                title: "Music folder not found".to_string(),
+                body: "Connect the drive or open Settings to choose another music folder."
+                    .to_string(),
+            }),
+        ),
+        Some(("error", e)) => (
+            truncate_utf16_with_ellipsis(
+                "Audiophile Player: Needs attention",
+                MAX_TRAY_TOOLTIP_UTF16,
+            ),
+            true,
+            Some(TrayBalloon {
+                key: format!("error:{}", e.since_unix_s),
+                title: "Audiophile Player needs attention".to_string(),
+                body: e
+                    .detail
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "Open the player window or check the log folder for details.".to_string()
+                    }),
+            }),
+        ),
+        _ => (
+            format_tray_tooltip(snap.current_track.as_deref()),
+            false,
+            None,
+        ),
+    };
     TrayMenuState {
-        tooltip: format_tray_tooltip(snap.current_track.as_deref()),
+        tooltip,
         toggle_label,
         toggle_resumes,
         autostart_checked,
         settings_label: "Settings…",
         settings_enabled: true,
+        is_waiting,
+        balloon,
     }
+}
+
+/// Derive tray tooltip and menu labels from a [`ControlSnapshot`].
+pub fn tray_menu_state_from_snapshot(
+    snap: &ControlSnapshot,
+    autostart_checked: bool,
+) -> TrayMenuState {
+    tray_menu_state_from_control(snap, None, autostart_checked)
 }
 
 /// Ensure `--tray` is preserved in `run.json`'s `startup_argv` whenever tray mode was enabled
@@ -256,6 +351,7 @@ fn rotated_log_path(base: &Path, idx: usize) -> PathBuf {
 pub struct TrayInit {
     pub shared: std::sync::Arc<audiophile_player_control::state::SharedControl>,
     pub url: String,
+    pub on_drive_arrival: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Notify handle allowing the engine worker thread to wake the tray message loop on exit
@@ -551,7 +647,7 @@ mod win32 {
     use super::{
         AUTOSTART_REG_SUBKEY, AUTOSTART_REG_VALUE_NAME, LOG_MAX_FILES, LOG_ROTATE_MAX_BYTES,
         TrayInit, TrayWindowNotifier, format_tray_error_dialog, rotate_log_if_needed,
-        should_debounce_tray_open, tray_menu_state_from_snapshot,
+        should_debounce_tray_open, tray_menu_state_from_control,
     };
     use crate::exit_codes::CliError;
     use crate::signals::{ShutdownController, ShutdownSignal};
@@ -562,6 +658,7 @@ mod win32 {
     pub const WM_QUERYENDSESSION: u32 = 0x0011;
     pub const WM_ENDSESSION: u32 = 0x0016;
     pub const WM_TIMER: u32 = 0x0113;
+    pub const WM_DEVICECHANGE: u32 = 0x0219;
     pub const WM_LBUTTONUP: u32 = 0x0202;
     pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
     pub const WM_RBUTTONUP: u32 = 0x0205;
@@ -570,6 +667,9 @@ mod win32 {
     pub const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
     pub const WM_APP_ENGINE_DONE: u32 = WM_APP + 2;
 
+    const DBT_DEVICEARRIVAL: usize = 0x8000;
+    const DBT_DEVTYP_VOLUME: u32 = 0x0000_0002;
+
     const WS_POPUP: u32 = 0x8000_0000;
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_MODIFY: u32 = 0x0000_0001;
@@ -577,7 +677,12 @@ mod win32 {
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_WARNING: u32 = 0x0000_0002;
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
     const TRAY_ICON_ID: u32 = 1;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
 
     const MF_STRING: u32 = 0x0000;
     const MF_GRAYED: u32 = 0x0001;
@@ -600,9 +705,9 @@ mod win32 {
 
     const TIMER_TOOLTIP_ID: usize = 1;
     const TIMER_MENU_ID: usize = 2;
-    const TOOLTIP_POLL_MS: u32 = 5_000;
+    const TOOLTIP_POLL_MS: u32 = 2_000;
     const MENU_POLL_MS: u32 = 1_000;
-    const LOG_ROTATE_CHECK_EVERY_TICKS: u32 = 12; // ~60 s at 5 s tooltip poll
+    const LOG_ROTATE_CHECK_EVERY_TICKS: u32 = 30; // ~60 s at 2 s tooltip poll
 
     const IDI_APPLICATION: *const u16 = 32512 as *const u16;
     const IMAGE_ICON: u32 = 1;
@@ -700,6 +805,77 @@ mod win32 {
         hbmp_item: *mut c_void,
     }
 
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    pub(super) struct DevBroadcastHdr {
+        dbch_size: u32,
+        dbch_devicetype: u32,
+        dbch_reserved: u32,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    pub(super) struct ICONINFO {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    pub(super) struct BITMAP {
+        bm_type: i32,
+        bm_width: i32,
+        bm_height: i32,
+        bm_width_bytes: i32,
+        bm_planes: u16,
+        bm_bits_pixel: u16,
+        bm_bits: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    pub(super) struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BITMAPINFOHEADER,
+            usage: u32,
+        ) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BITMAPINFOHEADER,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
@@ -758,6 +934,8 @@ mod win32 {
             fu_load: u32,
         ) -> *mut c_void;
         fn DestroyIcon(h_icon: *mut c_void) -> i32;
+        fn GetIconInfo(h_icon: *mut c_void, piconinfo: *mut ICONINFO) -> i32;
+        fn CreateIconIndirect(piconinfo: *const ICONINFO) -> *mut c_void;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDoubleClickTime() -> u32;
         fn CreatePopupMenu() -> *mut c_void;
@@ -865,10 +1043,145 @@ mod win32 {
             .collect()
     }
 
-    fn copy_wide_tip(dst: &mut [u16; 128], text: &str) {
+    fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
         dst.fill(0);
-        for (idx, unit) in text.encode_utf16().take(127).enumerate() {
+        for (idx, unit) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
             dst[idx] = unit;
+        }
+    }
+
+    fn copy_wide_tip(dst: &mut [u16; 128], text: &str) {
+        copy_wide_fixed(dst, text);
+    }
+
+    fn create_waiting_icon(src_icon: *mut c_void) -> Option<*mut c_void> {
+        if src_icon.is_null() {
+            return None;
+        }
+        let mut ii = ICONINFO {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            hbm_mask: ptr::null_mut(),
+            hbm_color: ptr::null_mut(),
+        };
+        if unsafe { GetIconInfo(src_icon, &mut ii) } == 0 {
+            return None;
+        }
+        let mut out_icon: *mut c_void = ptr::null_mut();
+        if !ii.hbm_color.is_null() {
+            let mut bm = BITMAP {
+                bm_type: 0,
+                bm_width: 0,
+                bm_height: 0,
+                bm_width_bytes: 0,
+                bm_planes: 0,
+                bm_bits_pixel: 0,
+                bm_bits: ptr::null_mut(),
+            };
+            let obj_ok = unsafe {
+                GetObjectW(
+                    ii.hbm_color,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    (&mut bm as *mut BITMAP).cast::<c_void>(),
+                )
+            };
+            if obj_ok != 0 && bm.bm_width > 0 && bm.bm_height > 0 {
+                let width = bm.bm_width;
+                let height = bm.bm_height;
+                let byte_len = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                let mut pixels = vec![0u8; byte_len];
+                let mut bmi = BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: width,
+                    bi_height: -height,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: byte_len as u32,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                };
+                let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+                if !hdc.is_null() {
+                    let lines = unsafe {
+                        GetDIBits(
+                            hdc,
+                            ii.hbm_color,
+                            0,
+                            height as u32,
+                            pixels.as_mut_ptr().cast::<c_void>(),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        )
+                    };
+                    if lines > 0 {
+                        for px in pixels.as_chunks_mut::<4>().0 {
+                            let b = u32::from(px[0]);
+                            let g = u32::from(px[1]);
+                            let r = u32::from(px[2]);
+                            let lum =
+                                ((r * 299 + g * 587 + b * 114) / 1000 * 70 / 100).min(255) as u8;
+                            px[0] = lum;
+                            px[1] = lum;
+                            px[2] = lum;
+                        }
+                        let mut dib_bits: *mut c_void = ptr::null_mut();
+                        let new_color = unsafe {
+                            CreateDIBSection(
+                                hdc,
+                                &bmi,
+                                DIB_RGB_COLORS,
+                                &mut dib_bits,
+                                ptr::null_mut(),
+                                0,
+                            )
+                        };
+                        if !new_color.is_null() && !dib_bits.is_null() {
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    pixels.as_ptr(),
+                                    dib_bits.cast::<u8>(),
+                                    byte_len,
+                                );
+                            }
+                            let new_ii = ICONINFO {
+                                f_icon: 1,
+                                x_hotspot: 0,
+                                y_hotspot: 0,
+                                hbm_mask: ii.hbm_mask,
+                                hbm_color: new_color,
+                            };
+                            out_icon = unsafe { CreateIconIndirect(&new_ii) };
+                        }
+                        if !new_color.is_null() {
+                            unsafe {
+                                let _ = DeleteObject(new_color);
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = DeleteDC(hdc);
+                    }
+                }
+            }
+        }
+        unsafe {
+            if !ii.hbm_color.is_null() {
+                let _ = DeleteObject(ii.hbm_color);
+            }
+            if !ii.hbm_mask.is_null() {
+                let _ = DeleteObject(ii.hbm_mask);
+            }
+        }
+        if out_icon.is_null() {
+            None
+        } else {
+            Some(out_icon)
         }
     }
 
@@ -1177,20 +1490,32 @@ mod win32 {
         url: String,
         controller: &'a ShutdownController,
         notifier: TrayWindowNotifier,
+        on_drive_arrival: Option<Arc<dyn Fn() + Send + Sync>>,
         log_path: Option<PathBuf>,
         log_manager: Option<Arc<Mutex<StdioLogManager>>>,
         h_icon: *mut c_void,
         owns_icon: bool,
+        h_icon_waiting: *mut c_void,
+        owns_waiting_icon: bool,
         taskbar_created_msg: u32,
         headless_test: bool,
         active_menu: Cell<*mut c_void>,
         last_tooltip: RefCell<String>,
+        last_waiting_icon: Cell<bool>,
+        last_balloon_key: RefCell<Option<String>>,
+        shown_network_balloon: Cell<bool>,
         last_open_at: Cell<Option<Instant>>,
         log_check_ticks: Cell<u32>,
     }
 
     impl Drop for TrayContext<'_> {
         fn drop(&mut self) {
+            if self.owns_waiting_icon && !self.h_icon_waiting.is_null() {
+                unsafe {
+                    let _ = DestroyIcon(self.h_icon_waiting);
+                }
+                self.h_icon_waiting = ptr::null_mut();
+            }
             if self.owns_icon && !self.h_icon.is_null() {
                 unsafe {
                     let _ = DestroyIcon(self.h_icon);
@@ -1201,14 +1526,20 @@ mod win32 {
     }
 
     impl TrayContext<'_> {
-        fn notify_data(&self, hwnd: *mut c_void, flags: u32, tip: &str) -> NOTIFYICONDATAW {
+        fn notify_data_with_icon(
+            &self,
+            hwnd: *mut c_void,
+            flags: u32,
+            tip: &str,
+            h_icon: *mut c_void,
+        ) -> NOTIFYICONDATAW {
             let mut nid = NOTIFYICONDATAW {
                 cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 h_wnd: hwnd,
                 u_id: TRAY_ICON_ID,
                 u_flags: flags,
                 u_callback_message: WM_APP_TRAY_CALLBACK,
-                h_icon: self.h_icon,
+                h_icon,
                 sz_tip: [0; 128],
                 dw_state: 0,
                 dw_state_mask: 0,
@@ -1223,16 +1554,54 @@ mod win32 {
             nid
         }
 
+        fn notify_data(&self, hwnd: *mut c_void, flags: u32, tip: &str) -> NOTIFYICONDATAW {
+            let icon = if self.last_waiting_icon.get() && !self.h_icon_waiting.is_null() {
+                self.h_icon_waiting
+            } else {
+                self.h_icon
+            };
+            self.notify_data_with_icon(hwnd, flags, tip, icon)
+        }
+
+        fn show_balloon(&self, hwnd: *mut c_void, title: &str, body: &str) {
+            if self.headless_test {
+                return;
+            }
+            let tip = self.last_tooltip.borrow().clone();
+            let mut nid = self.notify_data(hwnd, NIF_INFO, &tip);
+            copy_wide_fixed(&mut nid.sz_info_title, title);
+            copy_wide_fixed(&mut nid.sz_info, body);
+            nid.dw_info_flags = NIIF_WARNING | NIIF_NOSOUND;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
+
         fn add_icon(&self, hwnd: *mut c_void) {
             if self.headless_test {
                 return;
             }
             let snap = self.shared.snapshot();
-            let state = tray_menu_state_from_snapshot(&snap, reg_read_autostart().is_some());
+            let eng = self.shared.engine_status();
+            let state =
+                tray_menu_state_from_control(&snap, eng.as_ref(), reg_read_autostart().is_some());
+            self.last_waiting_icon.set(state.is_waiting);
             let nid = self.notify_data(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP, &state.tooltip);
             *self.last_tooltip.borrow_mut() = state.tooltip;
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+            if let Some(ref b) = state.balloon {
+                *self.last_balloon_key.borrow_mut() = Some(b.key.clone());
+                self.show_balloon(hwnd, &b.title, &b.body);
+            } else {
+                *self.last_balloon_key.borrow_mut() = None;
+            }
+            if !self.shown_network_balloon.get()
+                && let Some(nw) = self.shared.network_warning()
+            {
+                self.shown_network_balloon.set(true);
+                self.show_balloon(hwnd, "Network is set to Public", &nw);
             }
         }
 
@@ -1241,14 +1610,43 @@ mod win32 {
                 return;
             }
             let snap = self.shared.snapshot();
-            let state = tray_menu_state_from_snapshot(&snap, reg_read_autostart().is_some());
-            let changed = self.last_tooltip.borrow().as_str() != state.tooltip.as_str();
-            if changed {
-                let nid = self.notify_data(hwnd, NIF_TIP, &state.tooltip);
+            let eng = self.shared.engine_status();
+            let state =
+                tray_menu_state_from_control(&snap, eng.as_ref(), reg_read_autostart().is_some());
+            let tip_changed = self.last_tooltip.borrow().as_str() != state.tooltip.as_str();
+            let icon_changed = self.last_waiting_icon.get() != state.is_waiting;
+            if tip_changed || icon_changed {
+                let mut flags = 0u32;
+                if tip_changed {
+                    flags |= NIF_TIP;
+                }
+                if icon_changed {
+                    self.last_waiting_icon.set(state.is_waiting);
+                    flags |= NIF_ICON;
+                }
+                let nid = self.notify_data(hwnd, flags, &state.tooltip);
                 *self.last_tooltip.borrow_mut() = state.tooltip;
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 }
+            }
+            match state.balloon {
+                Some(ref b) => {
+                    let is_new = self.last_balloon_key.borrow().as_deref() != Some(b.key.as_str());
+                    if is_new {
+                        *self.last_balloon_key.borrow_mut() = Some(b.key.clone());
+                        self.show_balloon(hwnd, &b.title, &b.body);
+                    }
+                }
+                None => {
+                    *self.last_balloon_key.borrow_mut() = None;
+                }
+            }
+            if !self.shown_network_balloon.get()
+                && let Some(nw) = self.shared.network_warning()
+            {
+                self.shown_network_balloon.set(true);
+                self.show_balloon(hwnd, "Network is set to Public", &nw);
             }
             let active_menu = self.active_menu.get();
             if !active_menu.is_null() {
@@ -1314,7 +1712,8 @@ mod win32 {
         fn show_context_menu(&self, hwnd: *mut c_void) {
             let snap = self.shared.snapshot();
             let autostart_on = reg_read_autostart().is_some();
-            let state = tray_menu_state_from_snapshot(&snap, autostart_on);
+            let eng = self.shared.engine_status();
+            let state = tray_menu_state_from_control(&snap, eng.as_ref(), autostart_on);
             self.update_tooltip(hwnd);
 
             let menu = unsafe { CreatePopupMenu() };
@@ -1466,6 +1865,19 @@ mod win32 {
                     ctx.update_tooltip(hwnd);
                     return 0;
                 }
+                WM_DEVICECHANGE if w_param == DBT_DEVICEARRIVAL => {
+                    let is_volume = if l_param == 0 {
+                        true
+                    } else {
+                        let hdr = unsafe { &*(l_param as *const DevBroadcastHdr) };
+                        hdr.dbch_size >= std::mem::size_of::<DevBroadcastHdr>() as u32
+                            && hdr.dbch_devicetype == DBT_DEVTYP_VOLUME
+                    };
+                    if is_volume && let Some(ref cb) = ctx.on_drive_arrival {
+                        cb();
+                    }
+                    return 0;
+                }
                 WM_APP_ENGINE_DONE => {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -1601,6 +2013,14 @@ mod win32 {
                 (fallback, false)
             }
         };
+        let (h_icon_waiting, owns_waiting_icon) = if headless_test {
+            (ptr::null_mut(), false)
+        } else {
+            match create_waiting_icon(h_icon) {
+                Some(gray) => (gray, true),
+                None => (h_icon, false),
+            }
+        };
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(wide_z("TaskbarCreated").as_ptr()) };
 
@@ -1609,14 +2029,20 @@ mod win32 {
             url: init.url,
             controller,
             notifier: notifier.clone(),
+            on_drive_arrival: init.on_drive_arrival,
             log_path,
             log_manager,
             h_icon,
             owns_icon,
+            h_icon_waiting,
+            owns_waiting_icon,
             taskbar_created_msg,
             headless_test,
             active_menu: Cell::new(ptr::null_mut()),
             last_tooltip: RefCell::new(String::new()),
+            last_waiting_icon: Cell::new(false),
+            last_balloon_key: RefCell::new(None),
+            shown_network_balloon: Cell::new(false),
             last_open_at: Cell::new(None),
             log_check_ticks: Cell::new(0),
         });
@@ -1673,7 +2099,56 @@ mod win32 {
             TrayInit {
                 shared: SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC".to_string()),
                 url: "http://127.0.0.1:8085".to_string(),
+                on_drive_arrival: None,
             }
+        }
+
+        #[test]
+        fn wm_devicechange_dbt_devicearrival_fires_drive_callback() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            unsafe extern "system" {
+                fn SendMessageW(
+                    h_wnd: *mut c_void,
+                    msg: u32,
+                    w_param: usize,
+                    l_param: isize,
+                ) -> isize;
+            }
+            let controller = ShutdownController::new();
+            let notifier = TrayWindowNotifier::new();
+            let called = Arc::new(AtomicBool::new(false));
+            let called_cb = Arc::clone(&called);
+            let mut init = dummy_init();
+            init.on_drive_arrival = Some(Arc::new(move || {
+                called_cb.store(true, Ordering::SeqCst);
+            }));
+            let res = run_message_loop_inner(
+                init,
+                &controller,
+                notifier,
+                None,
+                None,
+                true,
+                Some(Box::new(|hwnd| unsafe {
+                    let hdr = DevBroadcastHdr {
+                        dbch_size: std::mem::size_of::<DevBroadcastHdr>() as u32,
+                        dbch_devicetype: DBT_DEVTYP_VOLUME,
+                        dbch_reserved: 0,
+                    };
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_DEVICECHANGE,
+                        DBT_DEVICEARRIVAL,
+                        (&hdr as *const DevBroadcastHdr) as isize,
+                    );
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                })),
+            );
+            assert!(res.is_ok());
+            assert!(
+                called.load(Ordering::SeqCst),
+                "WM_DEVICECHANGE(DBT_DEVICEARRIVAL) must invoke on_drive_arrival"
+            );
         }
 
         #[test]
@@ -1758,13 +2233,20 @@ mod win32 {
 
     #[cfg(all(test, target_arch = "x86_64"))]
     mod abi_tests {
-        use super::{MENUITEMINFOW, NOTIFYICONDATAW, WNDCLASSEXW};
+        use super::{
+            BITMAP, BITMAPINFOHEADER, DevBroadcastHdr, ICONINFO, MENUITEMINFOW, NOTIFYICONDATAW,
+            WNDCLASSEXW,
+        };
 
         #[test]
         fn win32_struct_sizes_match_sdk_x64() {
             assert_eq!(std::mem::size_of::<NOTIFYICONDATAW>(), 976);
             assert_eq!(std::mem::size_of::<WNDCLASSEXW>(), 80);
             assert_eq!(std::mem::size_of::<MENUITEMINFOW>(), 80);
+            assert_eq!(std::mem::size_of::<DevBroadcastHdr>(), 12);
+            assert_eq!(std::mem::size_of::<ICONINFO>(), 32);
+            assert_eq!(std::mem::size_of::<BITMAP>(), 32);
+            assert_eq!(std::mem::size_of::<BITMAPINFOHEADER>(), 40);
         }
     }
 }
@@ -1833,6 +2315,73 @@ mod tests {
         assert!(paused.settings_enabled);
         assert_eq!(paused.settings_label, "Settings…");
         assert_eq!(paused.tooltip, "Audiophile Player: idle");
+        assert!(!paused.is_waiting);
+        assert!(paused.balloon.is_none());
+    }
+
+    #[test]
+    fn menu_state_reflects_waiting_error_and_balloon_keys() {
+        let snap = sample_snapshot(false, None);
+
+        let w_dac = tray_menu_state_from_control(
+            &snap,
+            Some(&EngineStatusInfo::waiting_for_dac(
+                Some("Mojo 2".to_string()),
+                Some(2),
+                1,
+                None,
+                Some(100),
+            )),
+            false,
+        );
+        assert!(w_dac.is_waiting);
+        assert_eq!(w_dac.tooltip, "Audiophile Player: Waiting for your DAC…");
+        let b1 = w_dac.balloon.expect("balloon expected");
+        assert_eq!(b1.key, "waiting_for_dac:100");
+        assert_eq!(b1.title, "Waiting for your DAC…");
+
+        let lost = tray_menu_state_from_control(
+            &snap,
+            Some(&EngineStatusInfo::dac_lost(
+                Some("Mojo 2".to_string()),
+                Some(5),
+                2,
+                None,
+                Some(200),
+            )),
+            false,
+        );
+        assert!(lost.is_waiting);
+        assert_eq!(lost.tooltip, "Audiophile Player: Waiting for your DAC…");
+        assert_eq!(lost.balloon.unwrap().key, "dac_lost:200");
+
+        let missing = tray_menu_state_from_control(
+            &snap,
+            Some(&EngineStatusInfo::music_folder_missing(
+                r"Z:\Music",
+                Some(30),
+                1,
+                Some(300),
+            )),
+            false,
+        );
+        assert!(missing.is_waiting);
+        assert_eq!(missing.tooltip, "Audiophile Player: Music folder not found");
+        assert_eq!(missing.balloon.unwrap().key, "music_folder_missing:300");
+
+        let err = tray_menu_state_from_control(
+            &snap,
+            Some(&EngineStatusInfo::error("bad config")),
+            false,
+        );
+        assert!(err.is_waiting);
+        assert_eq!(err.tooltip, "Audiophile Player: Needs attention");
+        assert_eq!(err.balloon.unwrap().body, "bad config");
+
+        let running =
+            tray_menu_state_from_control(&snap, Some(&EngineStatusInfo::running()), false);
+        assert!(!running.is_waiting);
+        assert!(running.balloon.is_none());
     }
 
     #[test]
