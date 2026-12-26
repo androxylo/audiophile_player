@@ -11,7 +11,7 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 - **Packaging & diagnostics hardening:** Unified `InstallKind` detection (added `Bootstrap`, `Chocolatey`, marker-file checks for Scoop/Cargo/machine-scope winget), fixed winget upgrade command (`--id androxylo.AudiophilePlayer --exact`), fixed firewall `doctor` check (`Inbound` + `Block` override + final resolved paths), linked VCRuntime statically for `cargo install` (`static_vcruntime`), added optional Inno Setup `addtopath` task (`MinVersion=10.0.19045`, `ArchitecturesAllowed=x64os`), switched release zips to POSIX forward slashes, upgraded winget manifest templates to schema `1.28.0`, and added gated `publish-packages` CI automation.
 - **Brand cleanup & notices:** Renamed driver zip to `ADVANCED-exclusive-capture-driver-v*-win-x64.zip`, `rew-fft-f64` → `conv-fft-f64`, mode label `"Exclusive Stream (Live capture)"`, Web UI labels (`Convolution`, `Desktop app exclusive capture`), persisted YAML key `ir_filter_hash` (still reads all legacy aliases), `source_kind` (`#[deprecated] pub mod tidal`), `with_convolution_config*` (`#[deprecated] with_rew_config*`), `upnp-av` keyword, removed `<dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC>` and `xmlns:dlna` from UPnP MediaRenderer description XML (standard UPnP AV 1.0 renderer), and added trademark notices across README, CLI footer, and Web UI footer.
 
-## v0.7.1 — Cross-Platform Crate Publish Fix
+## v0.7.1 (2026-12-26) — Cross-Platform Crate Publish Fix
 
 **For listeners:** Identical playback, Web UI, and Windows installer features to v0.7.0, with a small packaging fix so all 11 crates publish cleanly to crates.io (`cargo install audiophile-player --locked`).
 
@@ -19,7 +19,7 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 |---|---|
 | 📦 **Crates.io packaging fix** | Fixed `#[cfg(not(windows))]` visibility of `open_url_in_browser` and gated Windows-only imports/variables in `audiophile-player-engine` so `cargo publish` verification succeeds cleanly on Linux runners. |
 
-## v0.7.0 — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
+## v0.7.0 (2026-12-26) — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
 
 **For listeners:** You can now change your music folder, DAC, sound settings, UPnP name, and startup options right in your browser without touching a terminal. If your DAC is turned off or a drive is unplugged, the player waits patiently in the tray and starts automatically when it reconnects, and updates are now one-click and cryptographically verified.
 
@@ -32,7 +32,7 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 | 🪟 **Installer & release pipeline polish** | Wizard defaults to **Automatic** DAC (no longer silently pins one device), resolves `FOLDERID_Music` (OneDrive-safe), checks mapped drives & bounded FLAC presence as the original user, offers damaged `config.toml` backup/reset, adds a **Refresh list** button, relaunches tray on silent upgrades (unless `/NORELAUNCH`), adds portable UPnP firewall check in `doctor`, pins CI/release runners (`windows-2025`), adds prerelease/immutable/draft-then-publish guards, stable version-less latest assets, `SECURITY.md`, `docs/RELEASING.md`, `cargo-binstall` metadata, and Scoop/winget templates. |
 | 🏷️ **Notable renames / breaking notes** | Standalone opt-in kernel driver zip renamed from `audiophile-player-driver-v*-win-x64.zip` to `ADVANCED-tidal-kernel-driver-v*-win-x64.zip`; per-file `.sha256` assets dropped in favor of signed `SHA256SUMS` + `SHA256SUMS.minisig`. |
 
-## v0.6.1 — Deep-Review Hardening, Compact Web UI & Round-Trip Test Harness
+## v0.6.1 (2026-12-25) — Deep-Review Hardening, Compact Web UI & Round-Trip Test Harness
 
 | | |
 |---|---|
@@ -40,7 +40,7 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 | 🎨 **Compact Web UI layout** | Removed the redundant "Now Playing" header line and compacted DAC, Mode, Peak, and Peak Source into a single horizontal metadata row. |
 | 🧪 **Round-trip, OpenAPI & corpus verification** | Added internal `audiophile-player-testkit` (`AP_CORPUS_DIR`), OpenAPI schema conformance tests, workspace clippy cleanups (`-D warnings`), and nightly extended verification workflow. |
 
-## v0.6.0 — Windows Installer, Tray Mode & Web UI Hardening
+## v0.6.0 (2026-12-24) — Windows Installer, Tray Mode & Web UI Hardening
 
 | | |
 |---|---|
@@ -49,15 +49,15 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 | 🩺 **Installer & network diagnostics** | Added `devices --names` (`* ` prefix on auto-selected DAC) and `doctor` checks for Windows network profile (warns on Public), Private-only firewall rule, tray autostart target, and `setup`/`zip` install kinds. |
 | 🌐 **Authenticated SPA Web UI & UPnP hardening** | Replaced legacy server-rendered HTML with an embedded dark-only SPA using single-use 60 s login nonces, ephemeral `HttpOnly; SameSite=Strict` cookies, CSRF header validation, `GET /api/v1/browse`, SSRF destination blocking on UPnP/HTTP streams, and `Next` advertisement in `CurrentTransportActions`. |
 
-## v0.5.1 — Crates.io Keywords, Refreshed Crate READMEs & Doc Fixes
+## v0.5.1 (2026-12-24) — Crates.io Keywords, Refreshed Crate READMEs & Doc Fixes
 
 | | |
 |---|---|
 | 🏷️ **Crates.io discoverability** | Added `signal-processing`, `dsp`, and `fft` keywords to workspace crates. |
-| 📄 **Refreshed crates.io READMEs & docs** | Updated READMEs across all 11 crates (including `--locked` on `cargo install roomfir`), fixed `Schema-3` / `tp8x-64` and `cli_spec.rs` / `tidal.rs` doc drift, added missing `[filters.roots]` / `[trackdb]` CLI reference entries, and added `docs/PRODUCTIZATION.md`. |
+| 📄 **Refreshed crates.io READMEs & docs** | Updated READMEs across all 11 crates (including `--locked` on `cargo install roomfir`), fixed `Schema-3` / `tp8x-64` and `cli_spec.rs` / `tidal.rs` doc drift, added missing `[filters.roots]` / `[trackdb]` CLI reference entries, and added `docs/design/PRODUCTIZATION.md` (formerly `docs/PRODUCTIZATION.md`). |
 | 🧪 **CI test stability** | Raised `e3_scan_deadline` in non-deadline E3 unit tests (`t1`, `t3`, `t5`, `t9`, `t13`) to avoid timeouts on contended CI runners (production 2 s deadline unchanged). |
 
-## v0.5.0 — Published on crates.io
+## v0.5.0 (2026-12-24) — Published on crates.io
 
 | | |
 |---|---|
@@ -67,7 +67,7 @@ Release highlights for Audiophile Player. For upgrade instructions, see [Quick S
 
 This is a packaging release: audio processing, CLI flags and config keys are unchanged.
 
-## v0.4.1 — UPnP Race & Resume Fixes, Virtual Capture Exclusion & Hardening
+## v0.4.1 (2026-12-23) — UPnP Race & Resume Fixes, Virtual Capture Exclusion & Hardening
 
 | | |
 |---|---|
@@ -77,7 +77,7 @@ This is a packaging release: audio processing, CLI flags and config keys are unc
 | 🛡️ **Filter DB, XML & duration sanitization (`T3-AP-1..6`)** | Preserved leading/trailing spaces and literal backslashes in `normalize_rel_path`/`split_root_key`, filtered non-finite floats when serializing analysis entries, replaced XML 1.0 invalid control characters with `U+FFFD`, and clamped/validated UPnP duration formatting and parsing. |
 | 🧪 **Non-Windows build gates & Stage-3 review tests** | Fixed non-Windows stubs, Windows-only test gates, and `approx_constant` (`B-1..B-4`), added Stage-3 roundtrip review tests across core, control, DSP, source, player, UPnP, WASAPI, and capture, and linked the SBAF and Head-Fi community threads in `README.md`. |
 
-## v0.4.0 — Calibrated WASAPI Exclusive Mic Capture (`audiophile-player-capture`) & Multi-Position Passthrough
+## v0.4.0 (2026-11-29) — Calibrated WASAPI Exclusive Mic Capture (`audiophile-player-capture`) & Multi-Position Passthrough
 
 | | |
 |---|---|
@@ -85,7 +85,7 @@ This is a packaging release: audio processing, CLI flags and config keys are unc
 | 🛡️ **CAP1–CAP5 capture integrity hardening** | Added `CaptureStreamAccumulator` enforcing strict capture completeness (rejecting short/timed-out captures), failing immediately on mid-stream `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`, excluding virtual loopback endpoints from mic auto-selection, and bounding initial frame preallocation. |
 | ⏱️ **Long multi-pass capture & position metadata** | Widened Exclusive capture deadline slack (`duration_s * 1.15 + 5.0`) for long 6-pass continuous room-verification sweeps and added optional `position_label` / `position_m` passthrough metadata (`CapturedAudio::with_position`) for multi-position `roomfir` campaigns. |
 
-## v0.3.0 — Known-Peak Headroom v2, Schema-3 Cache, Exact Gapless & Hardening
+## v0.3.0 (2026-11-28) — Known-Peak Headroom v2, Schema-3 Cache, Exact Gapless & Hardening
 
 | | |
 |---|---|
@@ -95,7 +95,7 @@ This is a packaging release: audio processing, CLI flags and config keys are unc
 | 🛡️ **Security, installer & control-surface hardening** | Fixed `ShutdownController::trigger` deadlock, non-retryable HTTP cancel (`SR1`), Ogg/WAV/GENA/XML bounds, MCP/CLI/config path confinement (rejecting UNC/device paths and writable DB paths inside `music_dir`), `after_track` default for MCP `player_stop`, `phase:` vs `filter:` specificity ordering, $O(n)$ JSON parsing, driver SHA-256/BitLocker/cert trust hardening, and least-privilege split CI/release workflows with mandatory `-Binary` attestation. |
 | 🧪 **Non-tautological verification & cepstrum ceiling** | Switched `audiophile-player-verify` to use pipeline headroom verbatim (`TV1`), enabled full L+R coherence and `±1 dB` NTF PSD checks on all L10 matrix cells (`TV2`/`TV12`), hardened the WaveRT drift simulator, marked live hardware tests `#[ignore = "hardware"]`, and raised `MAX_CEPSTRUM_K` to `2^21` for 2x oversampling at 1M-tap minimum-phase FIR designs. |
 
-## v0.2.0 — WASAPI Exclusive Default, Timing Hardening & Pipeline Verification
+## v0.2.0 (2026-11-27) — WASAPI Exclusive Default, Timing Hardening & Pipeline Verification
 
 | | |
 |---|---|
@@ -105,7 +105,7 @@ This is a packaging release: audio processing, CLI flags and config keys are unc
 | 🎵 **FLAC zero-residual decode fix** | Added `SafeFlacSampleReader` to cleanly decode valid FLAC subframes whose first Rice partition has zero residual samples (working around an upstream `flac-codec 1.3.3` panic) and tightened Ultimate Mode DAC headroom margin + quantizer overs reporting. |
 | 🎛️ **Room-FIR DSP building blocks (`audiophile-player-dsp`)** | Added stereo WAV writer, mono WAV loader, gain metrics, and generalized cepstrum helpers with full unit coverage. |
 
-## v0.1.0 — Initial Public Release
+## v0.1.0 (2026-11-26) — Initial Public Release
 
 | | |
 |---|---|

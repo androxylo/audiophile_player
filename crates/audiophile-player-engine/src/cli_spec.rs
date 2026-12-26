@@ -1012,7 +1012,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::General,
         restart: Restart::Always,
         summary: "Explicit TOML config file path (default: auto-discover)",
-        details: "Overrides the default config discovery order (./audiophile-player.toml then %APPDATA%\\audiophile-player\\config.toml). Must exist and parse cleanly.",
+        details: "Overrides the default config discovery order (<exe dir>\\audiophile-player.toml then %APPDATA%\\audiophile-player\\config.toml). Must exist and parse cleanly.",
         examples: &["audiophile-player --config C:\\Cfg\\player.toml"],
         since: "0.1.0",
     },

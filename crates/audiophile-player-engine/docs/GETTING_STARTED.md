@@ -54,7 +54,7 @@ The player looks for its settings in this order:
 
 ```mermaid
 flowchart LR
-    A["--config &lt;file&gt;"] -->|not given| B[".\audiophile-player.toml<br/>(folder you start from)"] -->|missing| C["%APPDATA%\audiophile-player\config.toml"] -->|missing| D["Built-in defaults<br/>(no room correction)"]
+    A["--config &lt;file&gt;"] -->|not given| B["&lt;exe dir&gt;\audiophile-player.toml<br/>(next to the exe)"] -->|missing| C["%APPDATA%\audiophile-player\config.toml"] -->|missing| D["Built-in defaults<br/>(no room correction)"]
 ```
 
 Options on the command line always win over the file. Unknown sections or keys are reported as errors, so typos don't fail silently.

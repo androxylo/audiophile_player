@@ -10,7 +10,7 @@
 //!
 //! ## Config Discovery Order
 //! 1. Explicit `--config <PATH>` (must exist and parse cleanly).
-//! 2. `./audiophile-player.toml` (next to working directory, if present).
+//! 2. `<exe dir>\audiophile-player.toml` (portable config next to the executable, if present).
 //! 3. `%APPDATA%\audiophile-player\config.toml` on Windows (or `$HOME/.config/audiophile-player/config.toml`).
 //! 4. If no config file is found: safe default with convolution **disabled** (null pass-through),
 //!    quantizer `dac_bits = 24` (`shaper = auto`), and UPnP enabled.
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::track_db::atomic_write_yaml;
 use crate::user_filters::{FilterMode, is_known_filter_name};
 
-/// Standard local config filename (portable / current working directory).
+/// Standard portable config filename (checked next to the executable).
 pub const LOCAL_CONFIG_FILENAME: &str = "audiophile-player.toml";
 
 /// Standard per-user subdirectory + filename under `%APPDATA%`.
@@ -1030,7 +1030,7 @@ impl PlayerConfig {
 
     /// Discover and load config using the standard search order:
     /// 1. `explicit_path` (if `Some`, file MUST exist)
-    /// 2. `./audiophile-player.toml` (if present in `cwd`)
+    /// 2. `<exe dir>/audiophile-player.toml` (if present next to the executable)
     /// 3. `user_config_path` (`%APPDATA%\audiophile-player\config.toml`, if present)
     /// 4. Otherwise default config (convolution disabled).
     pub fn discover_and_load_with_paths(
@@ -1072,13 +1072,15 @@ impl PlayerConfig {
         })
     }
 
-    /// Discover and load config using the live process working directory and `%APPDATA%`.
+    /// Discover and load config from the executable directory (portable) and `%APPDATA%`.
     pub fn discover_and_load(explicit_path: Option<&Path>) -> Result<LoadedPlayerConfig, String> {
-        let local_path = PathBuf::from(LOCAL_CONFIG_FILENAME);
+        let local_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(LOCAL_CONFIG_FILENAME)));
         let user_path = Self::default_user_config_path();
         Self::discover_and_load_with_paths(
             explicit_path,
-            Some(local_path.as_path()),
+            local_path.as_deref(),
             user_path.as_deref(),
         )
     }
@@ -1575,7 +1577,7 @@ pub fn config_revision(bytes: &[u8]) -> String {
 }
 
 /// Resolve the target config file path for CLI/API writes:
-/// explicit `--config` > `./audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
+/// explicit `--config` > `<exe dir>\audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
 pub fn resolve_writable_config_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());

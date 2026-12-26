@@ -34,7 +34,7 @@ For Start Menu shortcut and Private-only firewall rule on a standalone binary, r
 
 ## Configure
 
-The config file is `%APPDATA%\audiophile-player\config.toml`. A file named `audiophile-player.toml` in the folder you start from takes priority, and so does `--config <file>`. Command-line options override the file. Minimal config:
+The config file is `%APPDATA%\audiophile-player\config.toml`. A file named `audiophile-player.toml` next to `audiophile-player.exe` takes priority, and so does `--config <file>`. Command-line options override the file. Minimal config:
 
 ```toml
 [player]

@@ -5,7 +5,7 @@
 #
 # Copy this file to ONE of the following locations:
 #   1. %APPDATA%\audiophile-player\config.toml   (recommended per-user Windows location)
-#   2. .\audiophile-player.toml                  (portable, next to working directory)
+#   2. <exe dir>\audiophile-player.toml          (portable, next to the executable)
 #   3. Any path passed via: audiophile-player --config <PATH>
 #
 # Upsampling and noise shaping have strong automatic defaults; only room-specific

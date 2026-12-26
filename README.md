@@ -104,7 +104,7 @@ flowchart LR
 | Logs, runtime state, setup record, updates | `%LOCALAPPDATA%\audiophile-player\` (`logs\player.log`, `run.json`, `setup.json`, `mcp-audit.log`, `updates\`) |
 | Start with Windows | `HKCU\…\CurrentVersion\Run\AudiophilePlayer` |
 
-> A file named `audiophile-player.toml` in the current working directory overrides `%APPDATA%`. Run `audiophile-player doctor` to see which config file is active.
+> A file named `audiophile-player.toml` next to `audiophile-player.exe` overrides `%APPDATA%`. Run `audiophile-player doctor` to see which config file is active.
 
 **Optional standalone setup:**
 - `audiophile-player setup` — idempotent per-user setup: Start-menu shortcut, optional Start with Windows, and Private-only inbound Windows Firewall rule (elevates via UAC only for the firewall step).

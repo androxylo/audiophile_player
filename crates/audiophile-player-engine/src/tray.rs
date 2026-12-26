@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 androxylo
 
-//! Windows system-tray host mode (`--tray`, `docs/WINDOWS_INSTALLER_PLAN.md` §3).
+//! Windows system-tray host mode (`--tray`, `docs/design/WINDOWS_INSTALLER_PLAN.md` §3).
 //!
 //! Pure helpers (tooltip formatting, menu-state derivation, auto-tray detection, startup error
 //! advice, autostart command/path parsing, and log rotation) compile and run unit tests on all
@@ -202,7 +202,7 @@ pub fn effective_startup_argv(raw_argv: &[String], is_tray_launch: bool) -> Vec<
 
 /// Pure rule deciding whether launching with no CLI arguments should auto-enter tray mode.
 ///
-/// Matches the Windows 11 Build 26300 spike (`docs/WINDOWS_INSTALLER_PLAN.md` Item 1):
+/// Matches the Windows 11 Build 26300 spike (`docs/design/WINDOWS_INSTALLER_PLAN.md` Item 1):
 /// - `console_procs == 0`: Win 11 24H2+ Explorer/shortcut launch under `consoleAllocationPolicy=detached`.
 /// - `console_procs == 1 && !stdio_is_redirected`: Win 10 / Win 11 < 24H2 Explorer launch (caller frees console).
 /// - `console_procs >= 2` or redirected stdio (pipes/files): terminal, script, or MCP launch stays in CLI mode.

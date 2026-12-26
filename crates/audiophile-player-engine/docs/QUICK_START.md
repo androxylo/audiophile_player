@@ -321,7 +321,7 @@ It lists every audio output Windows offers over kernel streaming, and probes whi
 The player picks the best USB DAC by itself, but it's good to pin your choice. Any unique part of the name works:
 
 ```powershell
-audiophile-player config set device "Gungnir"
+audiophile-player config set device "USB DAC"
 ```
 
 ### 4. Tell it where your music is
@@ -428,7 +428,7 @@ agy --mode=auto
 
 Then type one of these prompts (edit the parts in *italics* for your setup):
 
-> **Install:** "Install and run https://github.com/androxylo/audiophile_player on this PC. Follow its AGENTS.md. Build from source. My DAC is a *Schiit Gungnir* and my music is in *D:\Music*."
+> **Install:** "Install and run https://github.com/androxylo/audiophile_player on this PC. Follow its AGENTS.md. Build from source. My DAC is a *USB DAC* and my music is in *D:\Music*."
 
 > **Prebuilt instead:** "Install https://github.com/androxylo/audiophile_player using the verified prebuilt binary (bootstrap.ps1 -Binary), following its AGENTS.md. My music is in *D:\Music*."
 
@@ -446,7 +446,7 @@ sequenceDiagram
     actor U as 👤 You
     participant A as 🤖 Agent
     participant W as 🖥️ Windows
-    U->>A: "Install and run … My DAC is a Gungnir, music in D:\Music"
+    U->>A: "Install and run … My DAC is a USB DAC, music in D:\Music"
     A->>A: read AGENTS.md (from GitHub or the clone)
     A->>U: "Source build (~10–30 min, one admin prompt) or prebuilt?"
     U->>A: source
@@ -455,9 +455,9 @@ sequenceDiagram
     U->>W: click Yes (only you can)
     W-->>A: exit code 0 + doctor report
     A->>W: audiophile-player devices --json
-    A->>U: "I found 'Schiit Gungnir 2' (352.8/384 kHz). Use it?"
+    A->>U: "I found 'My USB DAC' (352.8/384 kHz). Use it?"
     U->>A: yes
-    A->>W: config set device "Gungnir" · config set music_dir "D:\Music"
+    A->>W: config set device "USB DAC" · config set music_dir "D:\Music"
     A->>W: doctor --json → all ok
     A->>W: start the player (launcher or MCP player_start)
     A-->>U: "Playing. Web page: http://127.0.0.1:8085"
@@ -625,7 +625,7 @@ The server also offers read-only **resources** (`ap://cli/spec`, `ap://status`, 
 > **You:** What's playing?
 >
 > **Agent:** *(`player_status`)*
-> "03 – Track Name" from Some Album, 44.1 kHz / 24-bit, upsampled with `gauss-apod-4m` (your folder choice; the machine suggested `sinc-steep-4m`). Output: Schiit Gungnir 2 at 352.8 kHz.
+> "03 – Track Name" from Some Album, 44.1 kHz / 24-bit, upsampled with `gauss-apod-4m` (your folder choice; the machine suggested `sinc-steep-4m`). Output: My USB DAC at 352.8 kHz.
 
 > **You:** Stop.
 >

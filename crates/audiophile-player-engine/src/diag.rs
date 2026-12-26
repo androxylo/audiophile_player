@@ -1238,7 +1238,7 @@ pub fn run_doctor_cli(config_path: Option<&Path>, as_json: bool) -> Result<(), C
 }
 
 /// Resolve the target config file path for `config set` / `config unset`:
-/// explicit `--config` > `./audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
+/// explicit `--config` > `<exe dir>\audiophile-player.toml` (if exists) > `%APPDATA%\audiophile-player\config.toml`.
 pub fn resolve_writable_config_path(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
     audiophile_player_core::config::resolve_writable_config_path(explicit).map_err(CliError::config)
 }
