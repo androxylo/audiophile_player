@@ -4,6 +4,14 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## v0.7.1 — Cross-Platform Crate Publish Fix
+
+**For listeners:** Identical playback, Web UI, and Windows installer features to v0.7.0, with a small packaging fix so all 11 crates publish cleanly to crates.io (`cargo install audiophile-player --locked`).
+
+| | |
+|---|---|
+| 📦 **Crates.io packaging fix** | Fixed `#[cfg(not(windows))]` visibility of `open_url_in_browser` and gated Windows-only imports/variables in `audiophile-player-engine` so `cargo publish` verification succeeds cleanly on Linux runners. |
+
 ## v0.7.0 — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
 
 **For listeners:** You can now change your music folder, DAC, sound settings, UPnP name, and startup options right in your browser without touching a terminal. If your DAC is turned off or a drive is unplugged, the player waits patiently in the tray and starts automatically when it reconnects, and updates are now one-click and cryptographically verified.

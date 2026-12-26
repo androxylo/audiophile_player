@@ -1061,13 +1061,13 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
 
     // 8. Windows network profile, Private-only firewall rule, and tray autostart (read-only).
     let install_kind = detect_install_kind();
-    let upnp_enabled = loaded_cfg
-        .as_ref()
-        .ok()
-        .is_none_or(|c| c.config.upnp.enabled);
     let cur_exe = std::env::current_exe().ok();
     #[cfg(windows)]
     {
+        let upnp_enabled = loaded_cfg
+            .as_ref()
+            .ok()
+            .is_none_or(|c| c.config.upnp.enabled);
         match query_windows_network_and_firewall() {
             WindowsNetQuery::Ok { profiles, rules } => {
                 checks.push(evaluate_network_profiles(&profiles));

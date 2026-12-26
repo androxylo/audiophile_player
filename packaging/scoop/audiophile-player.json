@@ -1,13 +1,13 @@
 {
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Bit-perfect Windows FLAC music player with pure 64-bit float 8fS upsampling, REW room correction, Web UI, and UPnP renderer.",
   "homepage": "https://github.com/androxylo/audiophile_player",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/androxylo/audiophile_player/releases/download/v0.7.0/audiophile-player-v0.7.0-win-x64.zip",
+      "url": "https://github.com/androxylo/audiophile_player/releases/download/v0.7.1/audiophile-player-v0.7.1-win-x64.zip",
       "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS",
-      "extract_dir": "audiophile-player-v0.7.0-win-x64"
+      "extract_dir": "audiophile-player-v0.7.1-win-x64"
     }
   },
   "bin": "audiophile-player.exe",

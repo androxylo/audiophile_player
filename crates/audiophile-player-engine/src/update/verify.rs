@@ -3,7 +3,9 @@
 
 //! Minisign signature verification and SHA-256 asset authentication for updates.
 
+#[cfg(windows)]
 use std::fs::File;
+#[cfg(windows)]
 use std::io::Read;
 use std::path::Path;
 

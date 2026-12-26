@@ -642,7 +642,7 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<(), CliError> {
 }
 
 #[cfg(not(windows))]
-fn open_url_in_browser(url: &str) -> Result<(), CliError> {
+pub(crate) fn open_url_in_browser(url: &str) -> Result<(), CliError> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
