@@ -773,6 +773,10 @@ fn handle_connection(
                     _ => "bad_request",
                 };
                 json_err(stream, status, code, msg, conn_deadline, stop);
+                // Signal EOF on our write half before closing so Windows loopback clients
+                // can finish reading the error envelope even when unread request body bytes
+                // remain in the kernel receive buffer (e.g. 413 Payload Too Large).
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             return;
         }
@@ -2581,7 +2585,22 @@ fn write_response_ext(
         head.push_str(&format!("Location: {loc}\r\n"));
     }
     head.push_str("Connection: close\r\n\r\n");
-    if write_all_bounded(
+    if body.len() <= RESPONSE_WRITE_CHUNK_BYTES {
+        let mut combined = Vec::with_capacity(head.len() + body.len());
+        combined.extend_from_slice(head.as_bytes());
+        combined.extend_from_slice(body);
+        if write_all_bounded(
+            stream,
+            &combined,
+            deadline,
+            Some(stop),
+            combined.len().max(1),
+        )
+        .is_ok()
+        {
+            let _ = stream.flush();
+        }
+    } else if write_all_bounded(
         stream,
         head.as_bytes(),
         deadline,
