@@ -1,10 +1,11 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: androxylo.AudiophilePlayer
-PackageVersion: 0.7.1
+PackageVersion: 0.7.2
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19045.0
 InstallerLocale: en-US
+ReleaseDate: 2026-12-26
 Installers:
   - Architecture: x64
     InstallerType: inno
@@ -25,7 +26,7 @@ Installers:
       - DisplayName: Audiophile Player
         Publisher: androxylo
         ProductCode: '{D2873042-3D63-4A0B-B004-76820367986C}_is1'
-    InstallerUrl: https://github.com/androxylo/audiophile_player/releases/download/v0.7.1/audiophile-player-setup-v0.7.1-win-x64.exe
-    InstallerSha256: DF3D6DF493A6E9785576FF359032520AE3D264EDDCFF70982AA9832E6EC92B76
+    InstallerUrl: https://github.com/androxylo/audiophile_player/releases/download/v0.7.2/audiophile-player-setup-v0.7.2-win-x64.exe
+    InstallerSha256: EC0F93B4F88273AC0F6A35F8CFD231B181BEEFBC08D1A323C54231CF99662FFC
 ManifestType: installer
 ManifestVersion: 1.28.0

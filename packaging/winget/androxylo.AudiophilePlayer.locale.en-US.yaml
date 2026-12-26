@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: androxylo.AudiophilePlayer
-PackageVersion: 0.7.1
+PackageVersion: 0.7.2
 PackageLocale: en-US
 Publisher: androxylo
 PublisherUrl: https://github.com/androxylo/audiophile_player
@@ -22,6 +22,6 @@ Tags:
   - upsampling
   - wasapi
   - upnp
-ReleaseNotesUrl: https://github.com/androxylo/audiophile_player/releases/tag/v0.7.1
+ReleaseNotesUrl: https://github.com/androxylo/audiophile_player/releases/tag/v0.7.2
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
