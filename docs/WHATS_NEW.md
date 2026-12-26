@@ -4,7 +4,7 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
-## Unreleased (v0.7.0) — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
+## v0.7.0 — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
 
 **For listeners:** You can now change your music folder, DAC, sound settings, UPnP name, and startup options right in your browser without touching a terminal. If your DAC is turned off or a drive is unplugged, the player waits patiently in the tray and starts automatically when it reconnects, and updates are now one-click and cryptographically verified.
 
