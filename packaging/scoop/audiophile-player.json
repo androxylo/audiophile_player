@@ -1,0 +1,37 @@
+{
+  "version": "0.7.0",
+  "description": "Bit-perfect Windows FLAC music player with pure 64-bit float 8fS upsampling, REW room correction, Web UI, and UPnP renderer.",
+  "homepage": "https://github.com/androxylo/audiophile_player",
+  "license": "GPL-3.0-or-later",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/androxylo/audiophile_player/releases/download/v0.7.0/audiophile-player-v0.7.0-win-x64.zip",
+      "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS",
+      "extract_dir": "audiophile-player-v0.7.0-win-x64"
+    }
+  },
+  "bin": "audiophile-player.exe",
+  "shortcuts": [
+    [
+      "audiophile-player.exe",
+      "Audiophile Player",
+      "--tray"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/androxylo/audiophile_player/releases/download/v$version/audiophile-player-v$version-win-x64.zip",
+        "extract_dir": "audiophile-player-v$version-win-x64"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS"
+    }
+  },
+  "notes": [
+    "Scoop does not create a Windows Firewall rule automatically. If phone UPnP apps cannot discover the player, run:",
+    "  netsh advfirewall firewall add rule name=\"Audiophile Player\" dir=in action=allow program=\"$dir\\audiophile-player.exe\" profile=private enable=yes"
+  ]
+}

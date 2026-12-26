@@ -13,17 +13,19 @@ flowchart LR
 <sub>Green steps are required. Blue steps are optional.</sub>
 
 > [!NOTE]
-> Commands below are written as `audiophile-player …`. If that isn't recognized, see [Quick Start → make the command easy to type](QUICK_START.md#1-make-the-command-easy-to-type-once), or use the full path `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe`.
+> Everyday settings (music folder, DAC, filter, UPnP name, autostart, updates) can be changed directly in the browser Web UI under **Settings** — no terminal needed. Commands below are written as `audiophile-player …`. If that isn't recognized, use the full path:
+> - **Windows Setup:** `C:\Program Files\Audiophile Player\audiophile-player.exe`
+> - **Bootstrap / portable:** `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe` (or see [Quick Start → make the command easy to type](QUICK_START.md#1-make-the-command-easy-to-type-once)).
 
 ---
 
 ## First play
 
-Double-click **Audiophile Player** (Desktop or Start Menu), or run `audiophile-player` with no options. It then:
+Click **Audiophile Player** in the Start Menu (or run `audiophile-player` with no options). It runs quietly in the Windows **system tray** (no console window) and:
 
 ```mermaid
 flowchart LR
-    S["Start"] --> D["Finds your DAC<br/>(your config.toml choice,<br/>else the best USB DAC)"] --> R["Probes its rates<br/>native 8fS, or the highest<br/>it accepts"] --> M["Shuffles FLACs<br/>from your music folder"] --> P["Plays via<br/>WASAPI Exclusive<br/>(or --output wdm-ks)"]
+    S["Start"] --> D["Finds your DAC<br/>(or waits in the tray<br/>until you switch it on)"] --> R["Probes its rates<br/>native 8fS, or the highest<br/>it accepts"] --> M["Shuffles FLACs<br/>from your music folder"] --> P["Plays via<br/>WASAPI Exclusive<br/>(or --output wdm-ks)"]
     S --> W["Opens the web page<br/>http://127.0.0.1:8085…8199"]
     S --> U["Announces a UPnP renderer<br/>'Audiophile Player'"]
     style P fill:#d3f9d8,stroke:#2f9e44,color:#000
@@ -31,18 +33,18 @@ flowchart LR
     style U fill:#ffe8cc,stroke:#e8590c,color:#000
 ```
 
-The console window shows the DAC it picked, the output rate and format, and one decision line per track. Close the window or press **Ctrl+C** to stop. The DAC is released cleanly.
+Right-click the tray icon to **Open player**, **Pause/Resume**, **Next**, toggle **Start with Windows**, open **Settings…**, **Show log folder**, or **Quit** (which cleanly releases your DAC). If your DAC is turned off or your music folder drive is unplugged, the player stays open in the tray with a waiting icon and starts automatically as soon as it appears.
 
 ### The web page
 
-A small offline single-page UI backed by the authenticated `/api/v1` API, reachable **only from the same PC**:
-- **Folder browser.** Breadcrumbs, subfolders, and FLAC files; click a file to play it or **Play this folder**.
-- **Play Random**, **Play in Order**, **Next**.
-- **Pause**, which also *releases the DAC* so other apps can use it.
-- The current track, its format, DAC, peak, and the [Ultimate decision report](ULTIMATE_MODE.md#reading-the-decision-report).
-- A log of the last 50 actions.
+A modern offline single-page UI backed by the authenticated `/api/v1` API, reachable **only from the same PC** (`127.0.0.1`):
+- **Now Playing:** album art, title/artist/album/year, upcoming queue, peak meter, seek bar, pause/resume (retaining position), and previous/next.
+- **Library:** folder browser with breadcrumbs, subfolders, FLAC files, **Play in order**, **Shuffle**, and click-to-play.
+- **Settings:** edit music folder (with native folder picker), DAC (with live presence status), output mode, Ultimate Mode, filter, noise shaper, sample-rate cap, UPnP name/toggle, **Start with Windows**, and **automatic updates** — with dry-run validation and in-process apply ("Now" or "After this track").
+- **Updates:** daily Minisign 2.x (SLH-DSA) signed update check against GitHub Releases with one-click upgrade for Setup and writable portable installs (or exact commands for Scoop, winget, and Cargo).
+- **Theme & Activity:** Light/Dark/Auto theme, accent colours, optional technical numbers toggle, and a log of the last 50 actions.
 
-The page uses the first free port from 8085 to 8199. Run `audiophile-player open` (or double-click the desktop icon) to open it with a fresh single-use launch nonce that sets an ephemeral `HttpOnly; SameSite=Strict` session cookie (invalidated whenever the player restarts). The legacy unauthenticated `/action/*` and `/api/status` endpoints have been removed. `audiophile-player status` shows the base address.
+The page uses the first free port from 8085 to 8199. Click the **Audiophile Player** tray icon or Start Menu entry (or run `audiophile-player open`) to open it with a fresh single-use launch nonce that sets an ephemeral `HttpOnly; SameSite=Strict` session cookie (kept seamlessly across in-app updates via an owner-only session handoff file). The legacy unauthenticated `/action/*` and `/api/status` endpoints have been removed. `audiophile-player status` shows the base address.
 
 ---
 
@@ -204,8 +206,9 @@ sequenceDiagram
 - Gapless works with controllers that send "next track" ahead of time.
 - Streams always use −3 dB headroom and the long Gaussian filters in place of the 4M class (see [why](ULTIMATE_MODE.md#how-the-filter-is-chosen)).
 - Rename it with `config set upnp.friendly_name "Living Room"`; pin it to one network card with `upnp.bind_ip`; turn it off with `config set upnp.enabled false` (or `--no-upnp`).
-- **Windows Firewall & Public Wi-Fi:** Setup creates an inbound firewall rule strictly for **Private** networks (Public and remote access are never enabled). If a phone or tablet on the same Wi-Fi cannot discover the renderer, check `audiophile-player doctor` — if Windows marked your home network as **Public**, switch that trusted network to **Private** in Windows **Settings → Network & internet**.
-- **Tray mode logs & uninstall:** When running from the system tray, logs are written to `%LOCALAPPDATA%\audiophile-player\logs\player.log` (1 MiB × 3 rotation; accessible from the tray menu's **Show log folder** item). Uninstalling via Settings → Apps removes the program, shortcuts, and firewall rule while keeping your music folder and `%APPDATA%\audiophile-player`.
+- **Remote sources only (SSRF safety):** The built-in UPnP renderer intentionally refuses URLs pointing back at this PC's own IP addresses or loopback (`127.0.0.1`). Use UPnP from a remote device (e.g., BubbleUPnP on your phone playing Tidal, or foobar2000 on another PC on your LAN). For local FLAC files on this PC, use the **Library** tab in the Web UI directly.
+- **Windows Firewall & Public Wi-Fi:** Setup creates an inbound firewall rule strictly for **Private** networks (Public and remote access are never enabled). Portable, Scoop, winget, and Cargo copies do not create a firewall rule automatically — `audiophile-player doctor` prints the exact `netsh advfirewall ... profile=private` command if needed. If Windows marked your home network as **Public**, the player displays a warning banner — switch that trusted network to **Private** in Windows **Settings → Network & internet**.
+- **Tray mode logs & uninstall:** When running from the system tray, logs are written to `%LOCALAPPDATA%\audiophile-player\logs\player.log` (1 MiB × 3 rotation; accessible from the tray menu's **Show log folder** item). Uninstalling via Settings → Apps removes the program, shortcuts, and firewall rule while keeping your music folder, `%APPDATA%\audiophile-player`, and `%LOCALAPPDATA%\audiophile-player`.
 
 ---
 
@@ -239,9 +242,9 @@ flowchart LR
 
 ### Install the virtual driver (no WDK needed for release archives)
 
-1. **Get and verify the separate opt-in driver archive** from the [Releases page](https://github.com/androxylo/audiophile_player/releases): download **`audiophile-player-driver-vX.Y.Z-win-x64.zip`** and **`SHA256SUMS`** (the main app zip intentionally contains no kernel `.sys` files). Check its SHA-256 against `SHA256SUMS` and optionally run `gh attestation verify .\audiophile-player-driver-vX.Y.Z-win-x64.zip -R androxylo/audiophile_player`, just like in [Quick Start → A3](QUICK_START.md#a3-prebuilt-binary-no-compiler-no-admin-prompt).
+1. **Get and verify the separate opt-in driver archive** from the [Releases page](https://github.com/androxylo/audiophile_player/releases): download **`ADVANCED-tidal-kernel-driver-vX.Y.Z-win-x64.zip`** and **`SHA256SUMS`** (the main app zip intentionally contains no kernel `.sys` files). Check its SHA-256 against `SHA256SUMS` and optionally run `gh attestation verify .\ADVANCED-tidal-kernel-driver-vX.Y.Z-win-x64.zip -R androxylo/audiophile_player`, just like in [Quick Start → A3](QUICK_START.md#a3-prebuilt-binary-no-compiler-no-admin-prompt).
 2. **Extract it to an admin-protected folder** (for example `C:\Program Files\AudiophilePlayer-Driver`) so non-admin processes can't tamper with the extracted files, and unblock them (`Get-ChildItem -Recurse | Unblock-File`).
-3. Open an **Administrator PowerShell** in the extracted driver folder (`audiophile-player-driver-vX.Y.Z-win-x64\`), or build it from source first with `drivers\ap-exclusive-acx\scripts\build-and-sign.ps1 -FetchWdk` and run from `drivers\ap-exclusive-acx\scripts\`:
+3. Open an **Administrator PowerShell** in the extracted driver folder (`ADVANCED-tidal-kernel-driver-vX.Y.Z-win-x64\`), or build it from source first with `drivers\ap-exclusive-acx\scripts\build-and-sign.ps1 -FetchWdk` and run from `drivers\ap-exclusive-acx\scripts\`:
 
 ```powershell
 powershell -ExecutionPolicy RemoteSigned -File .\install-driver.ps1

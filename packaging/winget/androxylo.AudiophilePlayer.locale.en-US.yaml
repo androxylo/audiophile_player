@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: androxylo.AudiophilePlayer
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: androxylo
+PublisherUrl: https://github.com/androxylo/audiophile_player
+PublisherSupportUrl: https://github.com/androxylo/audiophile_player/issues
+PackageName: Audiophile Player
+PackageUrl: https://github.com/androxylo/audiophile_player
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/androxylo/audiophile_player/blob/main/LICENSE
+ShortDescription: Bit-perfect Windows FLAC player with pure 64-bit float 8fS upsampling, REW room correction, Web UI, and UPnP renderer.
+Description: Audiophile Player plays your FLAC library bit-perfectly through your USB DAC via WASAPI Exclusive or WDM-KS WaveRT, with pure f64 8fS upsampling, optional REW convolution, Ultimate Mode exact-peak headroom, a strictly local browser Web UI, a Private-network UPnP AV renderer, and stdio MCP control.
+Tags:
+  - audio
+  - audiophile
+  - flac
+  - music-player
+  - upsampling
+  - wasapi
+  - upnp
+ReleaseNotesUrl: https://github.com/androxylo/audiophile_player/releases/tag/v0.7.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

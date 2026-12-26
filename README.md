@@ -4,11 +4,11 @@
 
 [![crates.io](https://img.shields.io/crates/v/audiophile-player.svg)](https://crates.io/crates/audiophile-player) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-555) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1f6feb)
 
-**A free, headless upsampling player for Windows.** Every track is processed in 64-bit float at 8fS (352.8 / 384 kHz) with long filters, your REW room correction and a single noise-shaped quantizer, then sent to your DAC in WASAPI Exclusive mode (or opt-in WDM-KS Kernel Streaming).
+**Plays your FLAC library through your USB DAC, bit-perfect.** Control it from your browser on the same PC (system tray + local Web UI with full Settings) or from your phone's UPnP app. Every track is processed in 64-bit float at 8fS (352.8 / 384 kHz) with long filters, optional REW room correction, and a single noise-shaped quantizer, then sent to your DAC in WASAPI Exclusive mode (or opt-in WDM-KS Kernel Streaming).
 
-It has no GUI and no volume knob, no EQ beyond your REW filter, and the Windows mixer is never in the path.
+There is no volume knob (use your DAC or amplifier), no EQ beyond your REW filter, and the Windows mixer is never in the path.
 
-**Who it's for:** people who think in terms of poly-sinc, apodizing and noise shapers (HQPlayer users will feel at home) and want a free, set-and-forget player for a dedicated Windows PC with a good DAC. You don't need to be a programmer.
+**Who it's for:** music lovers who want a free, set-and-forget bit-perfect player on Windows, and enthusiasts who think in terms of poly-sinc, apodizing, and noise shapers (HQPlayer users will feel at home). You don't need to be a programmer.
 
 > [!TIP]
 > Audiophile Player is free and open source. If you like it, you can support development at [github.com/sponsors/androxylo](https://github.com/sponsors/androxylo).
@@ -28,21 +28,39 @@ It has no GUI and no volume knob, no EQ beyond your REW filter, and the Windows 
 
 ## Get started
 
-Windows 10/11 x64 and a USB DAC. Pick **one** way in:
+Windows 10/11 x64 and a USB DAC.
 
-| | Way in | You do | Good for |
-|---|---|---|---|
-| 1 | **Windows Setup (coming in v0.6.0)** | Download `audiophile-player-setup-vX.Y.Z-win-x64.exe` from [Releases](https://github.com/androxylo/audiophile_player/releases) (unsigned for now: click **More info → Run anyway**), pick your music folder and DAC | Most people. Installs to `Program Files`, adds tray icon + Start Menu shortcut + **Private-only** firewall rule. Never includes the kernel driver |
-| 2 | **Paste one line (no Setup exe)** | Open PowerShell, paste the line below, approve the Windows admin prompt(s), wait 10-30 min while it builds | Transparent source build (supported permanently). Builds the newest code on your PC from source you can read |
-| 3 | **Ask a free AI** | Install a free AI agent (Antigravity CLI or VS Code + Copilot Free), then type *"Install and set up https://github.com/androxylo/audiophile_player on this PC"* | People who'd rather ask than type. The AI can also control the player afterwards |
-| 4 | **Portable / prebuilt zip (no Setup exe)** | Run the installer with `-Binary`, or download the zip from [Releases](https://github.com/androxylo/audiophile_player/releases) and check its SHA-256 | No Setup exe, no compiler, no admin prompt (supported permanently) |
-| 5 | **crates.io** | `cargo install audiophile-player --locked` | People with Rust 1.88+ and the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++") |
+### Download for Windows
+
+**[Download Audiophile Player Setup (Windows 10/11 x64)](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe)** — installs to `Program Files`, adds a tray icon, Start Menu shortcut, and **Private-only** firewall rule, with automatic daily Minisign-verified updates. Never includes the opt-in kernel driver.
+
+> Unsigned for now: if Windows SmartScreen says *"Windows protected your PC"*, verify the release checksum ([SECURITY.md](SECURITY.md)) and click **More info → Run anyway**. On clean Windows 11 22H2+ PCs with **Smart App Control** enabled, unsigned installers may be blocked without a Run-anyway button — use the source build below instead.
+
+Companion tools (same author):
+
+| Tool | Direct download (Windows x64) | Package / Cargo |
+|---|---|---|
+| **Audiophile Player** | [audiophile-player-setup-win-x64.exe](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe) | `winget install androxylo.AudiophilePlayer` · `scoop install audiophile-player` · `cargo binstall audiophile-player` *(once submitted)* |
+| **RoomFIR** *(room correction & crossover CLI)* | [roomfir-win-x64.zip](https://github.com/androxylo/roomfir/releases/latest/download/roomfir-win-x64.zip) | `cargo binstall roomfir` · `cargo install roomfir --locked` |
+| **MQA Detector** *(read-only FLAC quality scanner)* | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | `cargo binstall mqa-detector` · `cargo install mqa-detector --locked` |
+
+<details>
+<summary><b>Advanced / no-Setup / source build (supported permanently)</b></summary>
+
+| Way in | You do | Good for |
+|---|---|---|
+| **Build from source** | Paste the PowerShell line below, approve the admin prompt(s), wait 10–30 min | Transparent build on your PC from readable source (also works with Smart App Control ON) |
+| **Portable / prebuilt zip** | Run the script with `-Binary`, or download [audiophile-player-win-x64.zip](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-win-x64.zip) | No Setup exe, no compiler, no admin prompt |
+| **Ask a free AI** | Install a free AI agent (Antigravity CLI or VS Code + Copilot Free), then type *"Install and set up https://github.com/androxylo/audiophile_player on this PC"* | People who'd rather ask than type; the AI can also control the player via MCP |
+| **crates.io** | `cargo install audiophile-player --locked` | Rust 1.88+ with MSVC Build Tools ("Desktop development with C++") |
 
 ```powershell
 $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s
 ```
 
-Then click **Audiophile Player** in the Start Menu (tray icon + Web UI; Setup / ways 2-4), or run `audiophile-player` (way 5). Details for every path: **[Quick Start](docs/QUICK_START.md)**. For AI agents (Claude Code, VS Code, any MCP client), see [Control it from an AI agent](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
+</details>
+
+Then click **Audiophile Player** in the Start Menu (tray icon + browser Web UI with built-in Settings), or run `audiophile-player` if installed via Cargo. Details for every path: **[Quick Start](docs/QUICK_START.md)**. For AI agents (Claude Code, VS Code, any MCP client), see [Control it from an AI agent](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
 
 ---
 
@@ -100,7 +118,7 @@ flowchart LR
 
 ## Documentation
 
-[Quick Start](docs/QUICK_START.md) (install, first run, AI/MCP, troubleshooting) · [Getting Started](docs/GETTING_STARTED.md) (config, REW, library scan, UPnP, Tidal) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) (generated from the code) · [What's new](docs/WHATS_NEW.md) · [AGENTS.md](AGENTS.md) (runbook for AI assistants) · [Productization](docs/PRODUCTIZATION.md) (HTTP API review, web UI roadmap, open questions)
+[Quick Start](docs/QUICK_START.md) (install, first run, AI/MCP, troubleshooting) · [Getting Started](docs/GETTING_STARTED.md) (config, REW, library scan, UPnP, Tidal) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) (generated from the code) · [What's new](docs/WHATS_NEW.md) · [Security & Signing](SECURITY.md) · [Releasing](docs/RELEASING.md) · [AGENTS.md](AGENTS.md) (runbook for AI assistants) · [Productization](docs/PRODUCTIZATION.md) (HTTP API review, web UI roadmap, open questions)
 
 ## Community
 

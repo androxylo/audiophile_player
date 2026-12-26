@@ -4,6 +4,19 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## Unreleased (v0.7.0) — Web UI Settings, Wait-and-Retry, Minisign Updates & Hardening
+
+**For listeners:** You can now change your music folder, DAC, sound settings, UPnP name, and startup options right in your browser without touching a terminal. If your DAC is turned off or a drive is unplugged, the player waits patiently in the tray and starts automatically when it reconnects, and updates are now one-click and cryptographically verified.
+
+| | |
+|---|---|
+| 🎛️ **Redesigned Web UI & live Settings (`ap.settings/2`)** | Full Light/Dark/Auto theme, responsive narrow layout, interactive folder & DAC pickers (`/api/v1/devices`, `/api/v1/folders`), dry-run validation, CLI-lock indicators, in-process engine restart (*Now* or *After this track*), and enabled tray **Settings…** menu item. |
+| 🔌 **Wait-and-retry startup & health banners** | Missing DACs, unplugged DACs mid-track, and missing music folders no longer exit fatally — the player waits in the tray (gray icon, balloon notifications, `WM_DEVICECHANGE` & `IMMNotificationClient` wakeups), resumes seamlessly within 5 minutes of a DAC replug, and warns when Windows marks your network **Public**. |
+| 🖼️ **Rich Now Playing** | Displays embedded FLAC album art (`/api/v1/art/current`, `/api/v1/art`, JPEG/PNG ≤ 2 MiB), structured track metadata, upcoming queue (`/api/v1/queue`), click-to-play from track (`start_file_token`), numeric format fields, signed dBFS peak reporting, and mid-track pause/resume position retention. |
+| 🔐 **Minisign 2.x (SLH-DSA) one-click updates** | Daily privacy-friendly GitHub release check (WinHTTP, `If-None-Match`, no telemetry), dual compiled-in SLH-DSA public keys (`minisign-verify 0.3.2`), strict trusted-comment and anti-rollback checks, BCrypt SHA-256 verification, owner-only session handoff across restarts, UAC-safe Inno Setup helper (`/NORELAUNCH`), writable portable swap + `.old` rollback watchdog, and `audiophile-player update [--install] [--json]`. |
+| 🪟 **Installer & release pipeline polish** | Wizard defaults to **Automatic** DAC (no longer silently pins one device), resolves `FOLDERID_Music` (OneDrive-safe), checks mapped drives & bounded FLAC presence as the original user, offers damaged `config.toml` backup/reset, adds a **Refresh list** button, relaunches tray on silent upgrades (unless `/NORELAUNCH`), adds portable UPnP firewall check in `doctor`, pins CI/release runners (`windows-2025`), adds prerelease/immutable/draft-then-publish guards, stable version-less latest assets, `SECURITY.md`, `docs/RELEASING.md`, `cargo-binstall` metadata, and Scoop/winget templates. |
+| 🏷️ **Notable renames / breaking notes** | Standalone opt-in kernel driver zip renamed from `audiophile-player-driver-v*-win-x64.zip` to `ADVANCED-tidal-kernel-driver-v*-win-x64.zip`; per-file `.sha256` assets dropped in favor of signed `SHA256SUMS` + `SHA256SUMS.minisig`. |
+
 ## v0.6.1 — Deep-Review Hardening, Compact Web UI & Round-Trip Test Harness
 
 | | |
