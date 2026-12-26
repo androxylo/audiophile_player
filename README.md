@@ -8,7 +8,7 @@
 
 There is no digital volume control (use your DAC or amplifier), no EQ beyond your supplied convolution IR, and the Windows mixer is never in the path.
 
-![Audiophile Player Web UI — Now Playing with exact upsampler, noise shaper, and headroom math](docs/img/web-ui-now-playing.png)
+![Audiophile Player Web UI — Now Playing with exact upsampler, noise shaper, and headroom math](docs/img/web-ui-now-playing.jpg)
 
 ## Install
 
