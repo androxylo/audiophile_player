@@ -9,7 +9,7 @@
 //! 32/384 masters) and future Milestone 2 live streams share one bounded-RAM pipeline.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use audiophile_player_core::buffer::{InterleavedInt32Buffer, StereoF64Buffer};
@@ -953,4 +953,418 @@ pub fn decode_flac_full_memory(path: &Path) -> Result<DecodedFlacTrack, String> 
             right,
         },
     })
+}
+
+/// Hard ceiling for embedded FLAC cover art returned over HTTP (`2 MiB`).
+pub const MAX_EMBEDDED_ART_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FLAC_METADATA_BLOCKS: usize = 128;
+const MAX_ID3V2_SKIP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_VORBIS_COMMENT_BLOCK_BYTES: usize = 256 * 1024;
+const MAX_VORBIS_COMMENT_FIELDS: usize = 512;
+
+/// Validated embedded album artwork extracted from a FLAC `PICTURE` metadata block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedPicture {
+    /// Magic-byte-sniffed MIME type (`"image/jpeg"` or `"image/png"` only).
+    pub mime: &'static str,
+    pub data: Vec<u8>,
+}
+
+/// Sniff image format strictly from leading magic bytes (`JPEG` or `PNG` only).
+/// Never trusts the FLAC `PICTURE` MIME string.
+pub fn sniff_picture_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
+fn seek_to_flac_marker(reader: &mut BufReader<File>) -> Result<bool, String> {
+    let mut magic = [0u8; 4];
+    match reader.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(format!("failed reading FLAC header: {e}")),
+    }
+    if &magic == b"fLaC" {
+        return Ok(true);
+    }
+    if &magic[..3] != b"ID3" {
+        return Ok(false);
+    }
+    let mut rest = [0u8; 6];
+    match reader.read_exact(&mut rest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(format!("failed reading ID3v2 header: {e}")),
+    }
+    let flags = rest[1];
+    let size_bytes = &rest[2..6];
+    if size_bytes.iter().any(|&b| (b & 0x80) != 0) {
+        return Ok(false);
+    }
+    let mut tag_size = (u64::from(size_bytes[0]) << 21)
+        | (u64::from(size_bytes[1]) << 14)
+        | (u64::from(size_bytes[2]) << 7)
+        | u64::from(size_bytes[3]);
+    if (flags & 0x10) != 0 {
+        tag_size = tag_size.saturating_add(10);
+    }
+    if tag_size > MAX_ID3V2_SKIP_BYTES {
+        return Ok(false);
+    }
+    reader
+        .seek(SeekFrom::Current(tag_size as i64))
+        .map_err(|e| format!("failed skipping ID3v2 tag: {e}"))?;
+    match reader.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == b"fLaC"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(format!("failed reading FLAC header after ID3v2: {e}")),
+    }
+}
+
+fn read_be_u32(reader: &mut BufReader<File>) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    reader
+        .read_exact(&mut b)
+        .map_err(|e| format!("truncated FLAC metadata block: {e}"))?;
+    Ok(u32::from_be_bytes(b))
+}
+
+fn parse_picture_block(
+    reader: &mut BufReader<File>,
+    block_len: usize,
+) -> Result<Option<(u32, EmbeddedPicture)>, String> {
+    let mut consumed = 0usize;
+    let skip_rest = |r: &mut BufReader<File>, used: usize| -> Result<(), String> {
+        let rem = block_len.saturating_sub(used);
+        if rem > 0 {
+            r.seek(SeekFrom::Current(rem as i64))
+                .map_err(|e| format!("failed skipping PICTURE remainder: {e}"))?;
+        }
+        Ok(())
+    };
+
+    if block_len < 32 {
+        skip_rest(reader, consumed)?;
+        return Ok(None);
+    }
+
+    let picture_type = read_be_u32(reader)?;
+    let mime_len = read_be_u32(reader)? as usize;
+    consumed = consumed.saturating_add(8);
+    if consumed.saturating_add(mime_len).saturating_add(4) > block_len {
+        skip_rest(reader, consumed)?;
+        return Ok(None);
+    }
+    if mime_len > 0 {
+        reader
+            .seek(SeekFrom::Current(mime_len as i64))
+            .map_err(|e| format!("failed skipping PICTURE MIME: {e}"))?;
+        consumed = consumed.saturating_add(mime_len);
+    }
+
+    let desc_len = read_be_u32(reader)? as usize;
+    consumed = consumed.saturating_add(4);
+    if consumed.saturating_add(desc_len).saturating_add(20) > block_len {
+        skip_rest(reader, consumed)?;
+        return Ok(None);
+    }
+    if desc_len > 0 {
+        reader
+            .seek(SeekFrom::Current(desc_len as i64))
+            .map_err(|e| format!("failed skipping PICTURE description: {e}"))?;
+        consumed = consumed.saturating_add(desc_len);
+    }
+
+    // width (4) + height (4) + depth (4) + colors (4)
+    reader
+        .seek(SeekFrom::Current(16))
+        .map_err(|e| format!("failed skipping PICTURE dimensions: {e}"))?;
+    consumed = consumed.saturating_add(16);
+
+    let data_len = read_be_u32(reader)? as usize;
+    consumed = consumed.saturating_add(4);
+    if data_len == 0
+        || data_len > MAX_EMBEDDED_ART_BYTES
+        || consumed.saturating_add(data_len) > block_len
+    {
+        skip_rest(reader, consumed)?;
+        return Ok(None);
+    }
+
+    let mut data = vec![0u8; data_len];
+    reader
+        .read_exact(&mut data)
+        .map_err(|e| format!("truncated FLAC PICTURE bytes: {e}"))?;
+    consumed = consumed.saturating_add(data_len);
+    skip_rest(reader, consumed)?;
+
+    let Some(mime) = sniff_picture_mime(&data) else {
+        return Ok(None);
+    };
+    Ok(Some((picture_type, EmbeddedPicture { mime, data })))
+}
+
+/// Extract an embedded JPEG/PNG album cover from a FLAC file's metadata headers without decoding
+/// audio frames. Prefers Front Cover (`type == 3`) and enforces [`MAX_EMBEDDED_ART_BYTES`] before
+/// allocating.
+pub fn extract_flac_embedded_picture(path: &Path) -> Result<Option<EmbeddedPicture>, String> {
+    let file =
+        File::open(path).map_err(|e| format!("failed to open FLAC '{}': {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    if !seek_to_flac_marker(&mut reader)? {
+        return Ok(None);
+    }
+
+    let mut fallback: Option<EmbeddedPicture> = None;
+    for _ in 0..MAX_FLAC_METADATA_BLOCKS {
+        let mut hdr = [0u8; 4];
+        match reader.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("failed reading FLAC metadata header: {e}")),
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize;
+
+        if block_type == 6 {
+            match parse_picture_block(&mut reader, block_len) {
+                Ok(Some((pic_type, pic))) => {
+                    if pic_type == 3 {
+                        return Ok(Some(pic));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(pic);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        } else if block_len > 0 && reader.seek(SeekFrom::Current(block_len as i64)).is_err() {
+            break;
+        }
+        if is_last {
+            break;
+        }
+    }
+
+    Ok(fallback)
+}
+
+fn parse_vorbis_comment_bytes(bytes: &[u8]) -> Option<TrackMetadata> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let vendor_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let mut off = 4usize.checked_add(vendor_len)?;
+    if off.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    let capped = count.min(MAX_VORBIS_COMMENT_FIELDS);
+    let mut fields = Vec::with_capacity(capped.min(64));
+    for _ in 0..capped {
+        let len_end = off.checked_add(4)?;
+        if len_end > bytes.len() {
+            break;
+        }
+        let flen = u32::from_le_bytes(bytes[off..len_end].try_into().ok()?) as usize;
+        off = len_end;
+        let end = off.checked_add(flen)?;
+        if end > bytes.len() {
+            break;
+        }
+        if let Ok(s) = std::str::from_utf8(&bytes[off..end]) {
+            fields.push(s.to_string());
+        }
+        off = end;
+    }
+    Some(parse_track_metadata_fields(&fields))
+}
+
+/// Lightweight header-only Vorbis comment reader for upcoming queue labels.
+/// Never decodes audio frames and bounds block size (`256 KiB`) and field count (`512`).
+pub fn read_flac_vorbis_metadata(path: &Path) -> Option<TrackMetadata> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    if !seek_to_flac_marker(&mut reader).ok()? {
+        return None;
+    }
+
+    for _ in 0..MAX_FLAC_METADATA_BLOCKS {
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).ok()?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize;
+
+        if block_type == 4 {
+            if block_len > MAX_VORBIS_COMMENT_BLOCK_BYTES {
+                return None;
+            }
+            let mut buf = vec![0u8; block_len];
+            reader.read_exact(&mut buf).ok()?;
+            return parse_vorbis_comment_bytes(&buf);
+        }
+        if block_len > 0 {
+            reader.seek(SeekFrom::Current(block_len as i64)).ok()?;
+        }
+        if is_last {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod metadata_block_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_flac(tag: &str, blocks: &[(u8, Vec<u8>)]) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ap_flac_meta_{tag}_{}_{}.flac",
+            std::process::id(),
+            stamp
+        ));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"fLaC").unwrap();
+        for (i, (btype, payload)) in blocks.iter().enumerate() {
+            let last = if i + 1 == blocks.len() { 0x80 } else { 0x00 };
+            let len = payload.len() as u32;
+            let len_bytes = len.to_be_bytes();
+            f.write_all(&[
+                last | (btype & 0x7F),
+                len_bytes[1],
+                len_bytes[2],
+                len_bytes[3],
+            ])
+            .unwrap();
+            f.write_all(payload).unwrap();
+        }
+        path
+    }
+
+    fn build_picture_payload(
+        pic_type: u32,
+        claimed_mime: &str,
+        desc: &str,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&pic_type.to_be_bytes());
+        v.extend_from_slice(&(claimed_mime.len() as u32).to_be_bytes());
+        v.extend_from_slice(claimed_mime.as_bytes());
+        v.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        v.extend_from_slice(desc.as_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes()); // width
+        v.extend_from_slice(&0u32.to_be_bytes()); // height
+        v.extend_from_slice(&0u32.to_be_bytes()); // depth
+        v.extend_from_slice(&0u32.to_be_bytes()); // colors
+        v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        v.extend_from_slice(data);
+        v
+    }
+
+    fn build_vorbis_payload(fields: &[&str]) -> Vec<u8> {
+        let vendor = b"ap-test";
+        let mut v = Vec::new();
+        v.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        v.extend_from_slice(vendor);
+        v.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        for f in fields {
+            v.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            v.extend_from_slice(f.as_bytes());
+        }
+        v
+    }
+
+    const FAKE_JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d";
+
+    #[test]
+    fn picture_prefers_front_cover_and_sniffs_magic_bytes() {
+        let back_png = build_picture_payload(4, "image/jpeg", "back", FAKE_PNG);
+        let front_jpg = build_picture_payload(3, "image/svg+xml", "front", FAKE_JPEG);
+        let path = make_temp_flac(
+            "prefer_front",
+            &[(0, vec![0; 34]), (6, back_png), (6, front_jpg)],
+        );
+        let pic = extract_flac_embedded_picture(&path)
+            .unwrap()
+            .expect("front cover must be extracted");
+        assert_eq!(pic.mime, "image/jpeg");
+        assert_eq!(pic.data, FAKE_JPEG);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn picture_falls_back_to_png_rejects_svg_oversized_and_missing() {
+        // Fallback non-front PNG (type 0)
+        let p_png = make_temp_flac(
+            "png_fb",
+            &[(6, build_picture_payload(0, "image/png", "", FAKE_PNG))],
+        );
+        let got = extract_flac_embedded_picture(&p_png).unwrap().unwrap();
+        assert_eq!(got.mime, "image/png");
+        let _ = std::fs::remove_file(&p_png);
+
+        // SVG disguised as image/jpeg is rejected
+        let p_svg = make_temp_flac(
+            "svg_bad",
+            &[(
+                6,
+                build_picture_payload(3, "image/jpeg", "", b"<svg onload=alert(1)>"),
+            )],
+        );
+        assert_eq!(extract_flac_embedded_picture(&p_svg).unwrap(), None);
+        let _ = std::fs::remove_file(&p_svg);
+
+        // Oversized (> 2 MiB) declared data_len is rejected cleanly without allocating
+        let mut oversized_hdr = Vec::new();
+        oversized_hdr.extend_from_slice(&3u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(&10u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(b"image/jpeg");
+        oversized_hdr.extend_from_slice(&0u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(&[0u8; 16]);
+        oversized_hdr.extend_from_slice(&((MAX_EMBEDDED_ART_BYTES + 1) as u32).to_be_bytes());
+        let p_big = make_temp_flac("big", &[(6, oversized_hdr)]);
+        assert_eq!(extract_flac_embedded_picture(&p_big).unwrap(), None);
+        let _ = std::fs::remove_file(&p_big);
+
+        // No picture block returns Ok(None)
+        let p_none = make_temp_flac("none", &[(0, vec![0; 34])]);
+        assert_eq!(extract_flac_embedded_picture(&p_none).unwrap(), None);
+        let _ = std::fs::remove_file(&p_none);
+    }
+
+    #[test]
+    fn vorbis_header_reader_extracts_display_fields() {
+        let vc = build_vorbis_payload(&[
+            "TITLE=Blue in Green",
+            "ARTIST=Miles Davis",
+            "ALBUM=Kind of Blue",
+            "TRACKNUMBER=3/5",
+            "DATE=1959",
+        ]);
+        let path = make_temp_flac("vorbis_disp", &[(0, vec![0; 34]), (4, vc)]);
+        let meta = read_flac_vorbis_metadata(&path).expect("metadata expected");
+        assert_eq!(meta.title.as_deref(), Some("Blue in Green"));
+        assert_eq!(meta.artist.as_deref(), Some("Miles Davis"));
+        assert_eq!(meta.album.as_deref(), Some("Kind of Blue"));
+        assert_eq!(meta.track_no, Some(3));
+        assert_eq!(meta.original_year, Some(1959));
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -106,6 +106,10 @@ pub enum StreamEvent {
         /// True when the preceding track's gapless upsampler/REW tail was overlap-added onto this
         /// track's opening; prevents a mid-track skip from leaking the skipped track's ending decay.
         had_gapless_carryover: bool,
+        /// Optional parsed Vorbis/Cuesheet metadata for rich Now Playing display.
+        track_meta: Option<audiophile_player_core::metadata::TrackMetadata>,
+        /// Active track followed by up to 9 upcoming local tracks for `GET /api/v1/queue`.
+        upcoming_tracks: Vec<PathBuf>,
     },
     /// One ready-to-play bounded integer PCM block.
     PcmBlock(InterleavedInt32Buffer),
@@ -1646,6 +1650,8 @@ mod tests {
                     total_duration_s: Some(1.0),
                     position_offset_s: 0.0,
                     had_gapless_carryover: true,
+                    track_meta: None,
+                    upcoming_tracks: Vec::new(),
                 },
                 StreamEvent::PcmBlock(b2),
             ],

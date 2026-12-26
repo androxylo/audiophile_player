@@ -91,6 +91,8 @@ http.createServer((req, res) => {
         if (!fpath) return json(res, 200, { schema: "ap.folders/1", path: null, parent: null, roots: [{ name: "C: " + EVIL, path: "C:\\", kind: "drive" }], entries: [], flac_here: null });
         return json(res, 200, { schema: "ap.folders/1", path: fpath, parent: null, roots: [{ name: "C: " + EVIL, path: "C:\\", kind: "drive" }], entries: [{ name: EVIL, path: "C:\\" + EVIL }], flac_here: 3 });
       }
+      if (r === "GET /api/v1/queue") return json(res, 200, { schema: "ap.queue/1", order: "sequential", folder: "C:\\Music", current_index: 0, items: [{ token: tok("C:\\Music\\" + evil), name: evil, title: "Title " + EVIL, artist: "Artist " + EVIL }] });
+      if (r === "GET /api/v1/art/current" || r === "GET /api/v1/art") { res.writeHead(204, { "Content-Security-Policy": CSP, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }); res.end(); return; }
       if (r === "GET /api/v1/update") return json(res, 200, Object.assign({ schema: "ap.update/1" }, st.update, { latest: { version: "0.7.0", notes: ["<script>alert(1)</script> fixed", "- second " + EVIL] } }));
       if (r === "POST /api/v1/engine/retry") return json(res, 200, { ok: true, found: false });
       if (r === "POST /api/v1/update/dismiss") { st.update = Object.assign({}, st.update, { state: "dismissed" }); push(); return json(res, 200, { ok: true }); }

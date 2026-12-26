@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use audiophile_player_control::security::validate_playable_flac_path;
 use audiophile_player_control::server::ControlServer;
 use audiophile_player_control::state::{
-    ControlCommand, EngineStatusInfo, PlayModeLabel, RestartWhen, SharedControl,
-    StreamCaptureRequest, UpnpPlayRequest,
+    ControlCommand, CurrentFormatInfo, CurrentTrackMeta, EngineStatusInfo, PlayModeLabel,
+    QueueSnapshot, RestartWhen, SharedControl, StreamCaptureRequest, UpnpPlayRequest,
 };
 use audiophile_player_core::buffer::DEFAULT_SOURCE_BLOCK_FRAMES;
 use std::str::FromStr;
@@ -277,6 +277,10 @@ struct EngineState<'a> {
     /// `Resume` replays that track and seamlessly continues the active mode. `None` after
     /// `EndOfQueue` / `FatalError` / `ErrorThresholdPause`.
     resume_track: Option<PathBuf>,
+    /// Playback position in seconds captured at Pause time (`ap-4 §2 #11`).
+    resume_position_s: Option<f64>,
+    /// Display metadata captured at Pause time so browser reloads show track details while paused.
+    resume_meta: Option<CurrentTrackMeta>,
     /// True when paused because the queue naturally reached `EndOfQueue` (so `Resume` in
     /// `Sequential` mode restarts from track 1 instead of immediately hitting `EndOfQueue` again).
     paused_at_end_of_queue: bool,
@@ -397,6 +401,8 @@ impl<'a> EngineState<'a> {
             history: VecDeque::new(),
             suppress_next_history_push: false,
             resume_track: None,
+            resume_position_s: None,
+            resume_meta: None,
             paused_at_end_of_queue: false,
             paused_upnp_gen: None,
             just_skipped_track: awaiting_first,
@@ -522,6 +528,8 @@ impl<'a> EngineState<'a> {
             self.suppress_next_history_push = false;
         }
         self.resume_track = None;
+        self.resume_position_s = None;
+        self.resume_meta = None;
         self.paused_at_end_of_queue = false;
         self.paused_upnp_gen = None;
         // Review #3 Finding #20: for PlaySequential / PlayRandom, we have not started playing the
@@ -662,6 +670,63 @@ impl<'a> EngineState<'a> {
                         let msg = format!(
                             "Rejected invalid PlayFile path '{}': {reason}",
                             file.display()
+                        );
+                        eprintln!("  [reject] {msg}");
+                        self.shared.record_action(msg);
+                        DispatchOutcome::Rejected
+                    }
+                }
+            }
+            ControlCommand::PlayRandomFrom { dir, start_file } => {
+                let root = self.shared.allowed_root();
+                match validate_playable_flac_path(&start_file, Some(&root)) {
+                    Ok(valid) => {
+                        self.notify_upnp_preempted();
+                        self.history.clear();
+                        self.suppress_next_history_push = false;
+                        self.last_started_track = Some(valid.clone());
+                        self.start_directive(
+                            PlayDirective::ResumeThen {
+                                track: valid,
+                                then: Box::new(PlayDirective::Random { root: dir }),
+                            },
+                            false,
+                        );
+                        DispatchOutcome::Applied
+                    }
+                    Err(reason) => {
+                        let msg = format!(
+                            "Rejected invalid start_file path '{}': {reason}",
+                            start_file.display()
+                        );
+                        eprintln!("  [reject] {msg}");
+                        self.shared.record_action(msg);
+                        DispatchOutcome::Rejected
+                    }
+                }
+            }
+            ControlCommand::PlaySequentialFrom { dir, start_file } => {
+                let root = self.shared.allowed_root();
+                match validate_playable_flac_path(&start_file, Some(&root)) {
+                    Ok(valid) => {
+                        self.notify_upnp_preempted();
+                        self.history.clear();
+                        self.suppress_next_history_push = false;
+                        self.last_started_track = Some(valid.clone());
+                        let after = self.sequential_after_last_started(dir, false, 0);
+                        self.start_directive(
+                            PlayDirective::ResumeThen {
+                                track: valid,
+                                then: Box::new(after),
+                            },
+                            false,
+                        );
+                        DispatchOutcome::Applied
+                    }
+                    Err(reason) => {
+                        let msg = format!(
+                            "Rejected invalid start_file path '{}': {reason}",
+                            start_file.display()
                         );
                         eprintln!("  [reject] {msg}");
                         self.shared.record_action(msg);
@@ -917,10 +982,25 @@ impl<'a> EngineState<'a> {
             ControlCommand::Pause | ControlCommand::PauseUpnp => {
                 let from_upnp = matches!(cmd, ControlCommand::PauseUpnp);
                 let was_playing = !self.is_paused;
+                let snap_before_pause = if was_playing {
+                    Some(self.shared.snapshot())
+                } else {
+                    None
+                };
                 let saved_resume_track = if was_playing {
                     self.last_started_track.clone()
                 } else {
                     self.resume_track.clone()
+                };
+                let saved_resume_pos = if was_playing {
+                    snap_before_pause.as_ref().and_then(|s| s.position_s)
+                } else {
+                    self.resume_position_s
+                };
+                let saved_resume_meta = if was_playing {
+                    self.shared.current_meta()
+                } else {
+                    self.resume_meta.clone()
                 };
                 // Record user-paused capture generation so monitor does not auto-resume over
                 // an explicit AP Pause (Review #8 B5).
@@ -943,13 +1023,31 @@ impl<'a> EngineState<'a> {
                 };
                 if was_playing {
                     let backend = self.shared.output_backend();
-                    self.pause_with_message(format!(
-                        "Paused — {backend} stream closed (DAC available to Audirvana)"
-                    ));
+                    let msg =
+                        format!("Paused — {backend} stream closed (DAC available to Audirvana)");
+                    let paused_track_str = snap_before_pause
+                        .and_then(|s| s.current_track)
+                        .or_else(|| saved_resume_track.as_ref().map(|p| p.display().to_string()));
+                    let ep = self.buf.reset_and_flush();
+                    self.active_epoch = ep;
+                    self.is_paused = true;
+                    self.just_skipped_track = false;
+                    self.pending_flush_skips = 0;
+                    self.awaiting_post_skip_start = false;
+                    self.prod_ctrl.set(ep, ProducerDirective::Paused);
+                    self.shared.set_paused_with_resume(
+                        msg,
+                        paused_track_str,
+                        saved_resume_track.clone(),
+                        saved_resume_meta.clone(),
+                        saved_resume_pos,
+                    );
                     println!("  [paused] {backend} stream closed (DAC released).");
                     let _ = io::stdout().flush();
                 }
                 self.resume_track = saved_resume_track;
+                self.resume_position_s = saved_resume_pos;
+                self.resume_meta = saved_resume_meta;
                 self.paused_at_end_of_queue = false;
                 if matches!(self.last_play, PlayDirective::UpnpStream { .. }) {
                     self.paused_upnp_gen = paused_upnp_gen;
@@ -961,6 +1059,13 @@ impl<'a> EngineState<'a> {
                     return DispatchOutcome::Rejected;
                 }
                 let base_play = self.last_play.clone().unwrap_then();
+                let saved_pos_ms = self
+                    .resume_position_s
+                    .take()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| (s * 1000.0).round() as u64)
+                    .filter(|&ms| ms >= 500);
+                self.resume_meta = None;
                 match base_play {
                     PlayDirective::StreamCapture { request } => {
                         if self.try_resume_running_capture(&request) {
@@ -992,18 +1097,35 @@ impl<'a> EngineState<'a> {
                         }
                     }
                     PlayDirective::SingleFile { file } => {
-                        self.start_directive(PlayDirective::SingleFile { file }, true);
+                        if let Some(ms) = saved_pos_ms {
+                            self.start_directive(
+                                PlayDirective::SeekThen {
+                                    track: file.clone(),
+                                    seek_offset_ms: ms,
+                                    then: Box::new(PlayDirective::SingleFile { file }),
+                                },
+                                true,
+                            );
+                        } else {
+                            self.start_directive(PlayDirective::SingleFile { file }, true);
+                        }
                         DispatchOutcome::Applied
                     }
                     PlayDirective::Random { root } => {
                         if let Some(track) = self.resume_track.take() {
-                            self.start_directive(
+                            let dir = if let Some(ms) = saved_pos_ms {
+                                PlayDirective::SeekThen {
+                                    track,
+                                    seek_offset_ms: ms,
+                                    then: Box::new(PlayDirective::Random { root }),
+                                }
+                            } else {
                                 PlayDirective::ResumeThen {
                                     track,
                                     then: Box::new(PlayDirective::Random { root }),
-                                },
-                                false,
-                            );
+                                }
+                            };
+                            self.start_directive(dir, false);
                         } else {
                             self.start_directive(PlayDirective::Random { root }, true);
                         }
@@ -1015,13 +1137,19 @@ impl<'a> EngineState<'a> {
                         if let Some(track) = self.resume_track.take() {
                             self.last_started_track = Some(track.clone());
                             let after = self.sequential_after_last_started(root, folder_only, 0);
-                            self.start_directive(
+                            let dir = if let Some(ms) = saved_pos_ms {
+                                PlayDirective::SeekThen {
+                                    track,
+                                    seek_offset_ms: ms,
+                                    then: Box::new(after),
+                                }
+                            } else {
                                 PlayDirective::ResumeThen {
                                     track,
                                     then: Box::new(after),
-                                },
-                                false,
-                            );
+                                }
+                            };
+                            self.start_directive(dir, false);
                         } else if self.paused_at_end_of_queue {
                             let seq_gen = self.alloc_seq_gen();
                             self.start_directive(
@@ -2555,6 +2683,11 @@ where
         } else {
             None
         };
+        let preserved_paused_pos = if dac_lost_timed_out {
+            taken_resume.as_ref().map(|p| p.position_s)
+        } else {
+            None
+        };
         let (initial_dir, start_paused) = build_resumed_directive(taken_resume, &cur_gen.music_dir);
         let prod_ctrl = ProducerControl::new(
             initial_epoch,
@@ -2601,12 +2734,20 @@ where
         if start_paused {
             state.is_paused = true;
             if dac_lost_timed_out {
-                state.resume_track = preserved_paused_track;
+                state.resume_track = preserved_paused_track.clone();
+                state.resume_position_s = preserved_paused_pos;
                 if let Some(lp) = preserved_paused_play {
                     state.last_play = lp;
                 }
-                shared.set_paused(
+                let paused_track_str = preserved_paused_track
+                    .as_ref()
+                    .map(|p| p.display().to_string());
+                shared.set_paused_with_resume(
                     "DAC reconnected — paused because it was disconnected for more than 5 minutes",
+                    paused_track_str,
+                    preserved_paused_track,
+                    None,
+                    preserved_paused_pos,
                 );
             } else {
                 shared.set_paused("Paused — settings applied (DAC released)");
@@ -3320,6 +3461,8 @@ fn publish_track_start_ui(
     report: &audiophile_player_dsp::pipeline::PipelineReport,
     total_duration_s: Option<f64>,
     stream_position_offset_s: f64,
+    track_meta: Option<&audiophile_player_core::metadata::TrackMetadata>,
+    upcoming_tracks: &[PathBuf],
 ) {
     let backend_label = shared.output_backend();
     let fmt_str = report.format_summary_with_backend(total_duration_s, &backend_label);
@@ -3329,6 +3472,12 @@ fn publish_track_start_ui(
         .ultimate_report
         .as_ref()
         .and_then(|u| u.peak_source.clone());
+    let known_peak_dbfs = report
+        .ultimate_report
+        .as_ref()
+        .and_then(|u| u.cached_m_dbfs)
+        .or(report.headroom.peak_dbfs)
+        .or_else(|| report.ultimate_report.as_ref().and_then(|u| u.m30_dbfs));
     let known_peak = report
         .ultimate_report
         .as_ref()
@@ -3399,16 +3548,58 @@ fn publish_track_start_ui(
             }
         }
     }
-    shared.set_playing_with_timing(
+    let current_meta = track_meta
+        .map(|m| CurrentTrackMeta {
+            title: m.title.clone(),
+            artist: m.artist.clone(),
+            album: m.album.clone(),
+            track_no: m.track_no,
+            year: m.original_year,
+        })
+        .filter(|m| !m.is_empty());
+    let format_info = CurrentFormatInfo {
+        src_bits: report.source_spec.bits_per_sample,
+        src_rate: report.source_spec.sample_rate_hz,
+        internal_rate: report.internal_rate_hz,
+        out_rate: report.output_rate_hz,
+        out_bits: report.output_bits,
+        output: backend_label,
+        exclusive: true,
+        filter: Some(report.dsp_plan.filter.to_string()),
+        wire: Some(report.wire_format.label().to_string()),
+    };
+    let is_local = matches!(
+        mode_label,
+        PlayModeLabel::Random | PlayModeLabel::Sequential | PlayModeLabel::SingleFile
+    );
+    let local_path = is_local.then(|| path.to_path_buf());
+    shared.set_playing_rich(
         mode_label,
         track_str,
+        local_path,
+        current_meta.clone(),
         fmt_str,
+        Some(format_info),
         decision_str,
         known_peak,
+        known_peak_dbfs,
         peak_source,
         position_offset_s,
         total_duration_s,
     );
+    let order = match mode_label {
+        PlayModeLabel::Random => "random",
+        PlayModeLabel::Sequential => "sequential",
+        PlayModeLabel::SingleFile => "single",
+        _ => "stream",
+    };
+    shared.set_queue(QueueSnapshot {
+        order: order.to_string(),
+        folder: shared.snapshot().active_folder,
+        current_index: if upcoming_tracks.is_empty() { -1 } else { 0 },
+        paths: upcoming_tracks.to_vec(),
+        current_meta,
+    });
 }
 
 /// Execute one iteration of the playback consumer loop (command handling, TrackStart prebuffer
@@ -3618,6 +3809,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 total_duration_s,
                 position_offset_s,
                 had_gapless_carryover: _,
+                track_meta,
+                upcoming_tracks,
             } = start_ev
             else {
                 unreachable!()
@@ -3669,6 +3862,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                 &report,
                 total_duration_s,
                 position_offset_s,
+                track_meta.as_ref(),
+                &upcoming_tracks,
             );
             if mode_label == PlayModeLabel::UpnpRenderer
                 && upnp_next_gen.is_some()
@@ -3722,6 +3917,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                 total_duration_s: next_dur,
                                 position_offset_s: next_offset_s,
                                 had_gapless_carryover: _,
+                                track_meta: next_meta,
+                                upcoming_tracks: next_upcoming,
                             } = ev
                             {
                                 publish_track_start_ui(
@@ -3735,6 +3932,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                                     &next_rep,
                                     next_dur,
                                     next_offset_s,
+                                    next_meta.as_ref(),
+                                    &next_upcoming,
                                 );
                                 let upnp_tx = if next_mode == PlayModeLabel::UpnpRenderer
                                     && next_gen.is_some()
@@ -3798,6 +3997,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                         total_duration_s: next_dur,
                         position_offset_s: next_offset_s,
                         had_gapless_carryover: _,
+                        track_meta: next_meta,
+                        upcoming_tracks: next_upcoming,
                     } = ev
                     {
                         let cur_upnp_drain = state.current_upnp_state();
@@ -3812,6 +4013,8 @@ fn step_consumer_once<S: BlockStreamAudioSink>(
                             &next_rep,
                             next_dur,
                             next_offset_s,
+                            next_meta.as_ref(),
+                            &next_upcoming,
                         );
                         let upnp_tx =
                             if next_mode == PlayModeLabel::UpnpRenderer && next_gen.is_some() {
@@ -4345,6 +4548,7 @@ fn run_capture_directive(
                             PlayModeLabel::StreamCapture,
                             None,
                             0.0,
+                            Vec::new(),
                             g,
                             backup,
                             true,
@@ -4556,8 +4760,9 @@ fn producer_loop_inner(ctx: ProducerCtx) {
     let mut upnp_consumed_epoch: Option<u64> = None;
     let mut capture_consumed_epoch: Option<u64> = None;
     let mut resume_once_consumed_epoch: Option<u64> = None;
+    const MAX_UPCOMING_QUEUE: usize = 10;
     let mut last_random: Option<PathBuf> = None;
-    let mut pending_random_next: Option<(PathBuf, PathBuf)> = None;
+    let mut upcoming_random: VecDeque<(PathBuf, PathBuf)> = VecDeque::new();
     let mut last_seen_epoch: Option<u64> = None;
     let mut consecutive_errors: u32 = 0;
     let mut consecutive_unsupported: u32 = 0;
@@ -4617,7 +4822,7 @@ fn producer_loop_inner(ctx: ProducerCtx) {
         }
         if last_seen_epoch != Some(epoch) {
             prescanner.cancel();
-            pending_random_next = None;
+            upcoming_random.clear();
             consecutive_errors = 0;
             consecutive_unsupported = 0;
             gapless.clear();
@@ -4725,9 +4930,13 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                 | PlayDirective::ResumeThen { .. }
                 | PlayDirective::SeekThen { .. } => unreachable!(),
                 PlayDirective::Random { ref root } => {
-                    let pre_picked = pending_random_next
-                        .take()
-                        .and_then(|(r, p)| (r == *root && p.is_file()).then_some(p));
+                    let mut pre_picked: Option<PathBuf> = None;
+                    while let Some((r, p)) = upcoming_random.pop_front() {
+                        if r == *root && p.is_file() {
+                            pre_picked = Some(p);
+                            break;
+                        }
+                    }
                     let picked = match pre_picked {
                         Some(p) => p,
                         None => match pick_random_avoiding(root, last_random.as_deref()) {
@@ -4799,6 +5008,47 @@ fn producer_loop_inner(ctx: ProducerCtx) {
         // this track's real-time W2 render.
         prescanner.cancel();
 
+        // Top up look-ahead queue (`upcoming_tracks` for `GET /api/v1/queue` + E2 pre-scan).
+        let upcoming_tracks: Vec<PathBuf> = match directive {
+            PlayDirective::Sequential { .. } => {
+                let mut v = Vec::with_capacity(MAX_UPCOMING_QUEUE);
+                v.push(chosen.clone());
+                if let Some((_, ref c)) = seq_cursor {
+                    v.extend(c.peek_upcoming(MAX_UPCOMING_QUEUE - 1));
+                }
+                v
+            }
+            PlayDirective::Random { ref root } => {
+                upcoming_random.retain(|(r, p)| r == root && p.is_file());
+                let mut avoid = upcoming_random
+                    .back()
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_else(|| chosen.clone());
+                while upcoming_random.len() < MAX_UPCOMING_QUEUE - 1 {
+                    match pick_random_avoiding(root, Some(&avoid)) {
+                        Ok(next_p) => {
+                            if next_p == avoid && upcoming_random.is_empty() {
+                                // Single-track folder — don't loop infinitely repeating it.
+                                break;
+                            }
+                            avoid = next_p.clone();
+                            upcoming_random.push_back((root.clone(), next_p));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let mut v = Vec::with_capacity(1 + upcoming_random.len());
+                v.push(chosen.clone());
+                v.extend(upcoming_random.iter().map(|(_, p)| p.clone()));
+                v
+            }
+            PlayDirective::SingleFile { .. } => vec![chosen.clone()],
+            PlayDirective::UpnpStream { .. }
+            | PlayDirective::StreamCapture { .. }
+            | PlayDirective::ResumeThen { .. }
+            | PlayDirective::SeekThen { .. } => Vec::new(),
+        };
+
         // Peek the queued next local track N+1 for Ultimate Mode E2 post-chain pre-scan
         // (local files only; NEVER streams).
         let next_local_track: Option<PathBuf> = if ctx.ultimate_ctx.is_some() {
@@ -4806,18 +5056,10 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                 PlayDirective::Sequential { .. } => seq_cursor
                     .as_mut()
                     .and_then(|(_, c)| c.peek_next_track().map(Path::to_path_buf)),
-                PlayDirective::Random { ref root } => {
-                    if let Ok(next_p) = pick_random_avoiding(root, Some(&chosen)) {
-                        if next_p != chosen {
-                            pending_random_next = Some((root.clone(), next_p.clone()));
-                            Some(next_p)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
+                PlayDirective::Random { .. } => upcoming_random
+                    .front()
+                    .map(|(_, p)| p.clone())
+                    .filter(|p| p != &chosen),
                 PlayDirective::SingleFile { .. }
                 | PlayDirective::UpnpStream { .. }
                 | PlayDirective::StreamCapture { .. }
@@ -4843,6 +5085,7 @@ fn producer_loop_inner(ctx: ProducerCtx) {
                     &mut prescanner,
                     mode_label,
                     (seek_offset_ms as f64) / 1000.0,
+                    upcoming_tracks.clone(),
                     g,
                     backup,
                     !is_single_file,
@@ -4935,6 +5178,7 @@ fn dispatch_ultimate_source<S, F>(
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
     position_offset_s: f64,
+    upcoming_tracks: Vec<PathBuf>,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -4973,6 +5217,7 @@ where
         &mut gapless.pending_track_end,
         gapless_carryover,
         src_block_frames,
+        upcoming_tracks,
         |speed_x_rt| {
             if let Some((next_p, epoch_cancel, prescanner)) = e2_slot.take()
                 && validate_playable_flac_path(next_p, Some(&allowed_root)).is_ok()
@@ -5026,6 +5271,7 @@ fn stream_single_track(
     prescanner: &mut NextTrackPreScanner,
     mode_label: PlayModeLabel,
     seek_offset_s: f64,
+    upcoming_tracks: Vec<PathBuf>,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -5135,6 +5381,7 @@ fn stream_single_track(
             mode_label,
             total_duration_s,
             actual_offset_s,
+            upcoming_tracks,
             gapless,
             panic_backup_carry,
             gapless_carryover,
@@ -5152,6 +5399,7 @@ fn stream_single_track(
         mode_label,
         total_duration_s,
         actual_offset_s,
+        upcoming_tracks,
         gapless,
         panic_backup_carry,
         gapless_carryover,
@@ -5257,6 +5505,7 @@ fn stream_upnp_request(
                 } else {
                     0.0
                 },
+                Vec::new(),
                 gapless,
                 panic_backup_carry,
                 true,
@@ -5277,6 +5526,7 @@ fn stream_upnp_request(
                 } else {
                     0.0
                 },
+                Vec::new(),
                 gapless,
                 panic_backup_carry,
                 true,
@@ -5322,6 +5572,7 @@ fn stream_open_audio_source<S: AudioBlockSource>(
     mode_label: PlayModeLabel,
     total_duration_s: Option<f64>,
     position_offset_s: f64,
+    upcoming_tracks: Vec<PathBuf>,
     gapless: &mut GaplessState,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     gapless_carryover: bool,
@@ -5488,6 +5739,8 @@ fn stream_open_audio_source<S: AudioBlockSource>(
         total_duration_s,
         position_offset_s,
         had_gapless_carryover,
+        track_meta: Some(source.track_meta()),
+        upcoming_tracks,
     });
     let mut pushed_any_pcm = false;
     let mut source_frames_read: usize = 0;
@@ -6170,6 +6423,7 @@ mod tests {
                 &mut prescanner,
                 PlayModeLabel::SingleFile,
                 0.0,
+                Vec::new(),
                 &mut gapless,
                 &mut no_backup,
                 false,
@@ -6237,6 +6491,7 @@ mod tests {
             &mut prescanner,
             PlayModeLabel::SingleFile,
             1.0,
+            Vec::new(),
             &mut gapless,
             &mut no_backup,
             false,
@@ -6639,6 +6894,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: false,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         assert!(buf.push_for_epoch(ep, StreamEvent::TrackEnd));
@@ -6654,6 +6911,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: false,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
 
@@ -6722,6 +6981,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: true,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         state.dispatch(ControlCommand::Next);
@@ -6761,6 +7022,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: true,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         state.dispatch(ControlCommand::Next);
@@ -7276,6 +7539,8 @@ mod tests {
                 total_duration_s: Some(5.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: true,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         assert!(buf.push_for_epoch(
@@ -7356,6 +7621,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: false,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         assert!(buf2.push_for_epoch(
@@ -7385,6 +7652,8 @@ mod tests {
                 total_duration_s: Some(1.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: false,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
 
@@ -7933,6 +8202,8 @@ mod tests {
                 total_duration_s: Some(10.0),
                 position_offset_s: 0.0,
                 had_gapless_carryover: false,
+                track_meta: None,
+                upcoming_tracks: Vec::new(),
             }
         ));
         for _ in 0..4 {
@@ -10525,6 +10796,275 @@ mod tests {
             "notify_wake must interrupt the 30s music_folder_missing poll immediately"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_mid_track_preserves_resume_position_and_emits_seek_then() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_pause_resume_pos_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let t1 = root.join("01.flac");
+        std::fs::write(&t1, b"").unwrap();
+
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep0 = buf.current_epoch();
+        let init = PlayDirective::Sequential {
+            root: root.clone(),
+            seq_gen: 1,
+            start_after: None,
+            folder_only: false,
+            skip_count: 0,
+        };
+        let prod_ctrl = ProducerControl::new(ep0, ProducerDirective::Active(init.clone()));
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let mut state = EngineState::new(ep0, init, &buf, &prod_ctrl, &shared);
+
+        // Case 1: Pause mid-track (>= 0.5 s) saves paused_track + resume_position_s -> SeekThen.
+        state.record_anchor(t1.clone());
+        shared.set_playing_rich(
+            PlayModeLabel::Sequential,
+            t1.display().to_string(),
+            Some(t1.clone()),
+            Some(CurrentTrackMeta {
+                title: Some("Track One".to_string()),
+                ..CurrentTrackMeta::default()
+            }),
+            "16/44100 Hz".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            12.5,
+            Some(120.0),
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::Pause),
+            DispatchOutcome::Applied
+        );
+        let st = shared.api_v1_status_json();
+        assert_eq!(
+            st.get("paused_track").and_then(JsonValue::as_str),
+            Some(t1.to_string_lossy().as_ref())
+        );
+        let saved_pos = st
+            .get("resume_position_s")
+            .and_then(JsonValue::as_f64)
+            .expect("resume_position_s must be saved on pause");
+        assert!(saved_pos >= 12.5, "got {saved_pos}");
+
+        assert_eq!(
+            state.dispatch(ControlCommand::Resume),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::SeekThen {
+                track,
+                seek_offset_ms,
+                then,
+            } => {
+                assert_eq!(track, &t1);
+                assert!(*seek_offset_ms >= 12_500, "got {seek_offset_ms}");
+                assert!(matches!(then.as_ref(), PlayDirective::Sequential { .. }));
+            }
+            other => panic!("expected SeekThen on mid-track resume, got {other:?}"),
+        }
+
+        // Case 2: Pause at 0.0 s (< 0.5 s threshold) emits ResumeThen.
+        shared.set_playing_rich(
+            PlayModeLabel::Sequential,
+            t1.display().to_string(),
+            Some(t1.clone()),
+            None,
+            "16/44100 Hz".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0.0,
+            Some(120.0),
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::Pause),
+            DispatchOutcome::Applied
+        );
+        assert_eq!(
+            state.dispatch(ControlCommand::Resume),
+            DispatchOutcome::Applied
+        );
+        assert!(
+            matches!(
+                &state.last_play,
+                PlayDirective::ResumeThen { track, then }
+                if track == &t1 && matches!(then.as_ref(), PlayDirective::Sequential { .. })
+            ),
+            "expected ResumeThen at < 0.5s, got {:?}",
+            state.last_play
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_from_starts_at_requested_track_for_sequential_and_random() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_play_from_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let t2 = root.join("02.flac");
+        std::fs::write(&t2, b"flac").unwrap();
+
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep0 = buf.current_epoch();
+        let init = PlayDirective::Random { root: root.clone() };
+        let prod_ctrl = ProducerControl::new(ep0, ProducerDirective::Active(init.clone()));
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let mut state = EngineState::new(ep0, init, &buf, &prod_ctrl, &shared);
+
+        assert_eq!(
+            state.dispatch(ControlCommand::PlaySequentialFrom {
+                dir: root.clone(),
+                start_file: t2.clone(),
+            }),
+            DispatchOutcome::Applied
+        );
+        match &state.last_play {
+            PlayDirective::ResumeThen { track, then } => {
+                assert_eq!(track, &t2);
+                match then.as_ref() {
+                    PlayDirective::Sequential { start_after, .. } => {
+                        assert_eq!(start_after.as_ref(), Some(&t2));
+                    }
+                    other => panic!("expected Sequential continuation, got {other:?}"),
+                }
+            }
+            other => panic!("expected ResumeThen for PlaySequentialFrom, got {other:?}"),
+        }
+
+        assert_eq!(
+            state.dispatch(ControlCommand::PlayRandomFrom {
+                dir: root.clone(),
+                start_file: t2.clone(),
+            }),
+            DispatchOutcome::Applied
+        );
+        assert!(matches!(
+            &state.last_play,
+            PlayDirective::ResumeThen { track, then }
+            if track == &t2 && matches!(then.as_ref(), PlayDirective::Random { .. })
+        ));
+
+        // Non-existent start_file must be rejected cleanly.
+        assert_eq!(
+            state.dispatch(ControlCommand::PlaySequentialFrom {
+                dir: root.clone(),
+                start_file: root.join("missing.flac"),
+            }),
+            DispatchOutcome::Rejected
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn producer_populates_upcoming_queue_for_sequential_and_random() {
+        let root = std::env::temp_dir().join(format!(
+            "ap_producer_queue_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<PathBuf> = (1..=4)
+            .map(|i| {
+                let p = root.join(format!("0{i}.flac"));
+                write_sine_flac(&p, 44_100, 1, 440.0 + (i as f64) * 50.0, 0.1);
+                p
+            })
+            .collect();
+
+        let pipeline = AudioPipeline::new(UpsamplerPolicy {
+            filter_override: Some(FilterArchetype::Null),
+            ..UpsamplerPolicy::default()
+        })
+        .unwrap();
+        let buf = BoundedBlockStreamBuffer::new(DEFAULT_MAX_BUFFERED_FRAMES);
+        let ep_seq = buf.current_epoch();
+        let prod_ctrl = ProducerControl::new(
+            ep_seq,
+            ProducerDirective::Active(PlayDirective::Sequential {
+                root: root.clone(),
+                seq_gen: 1,
+                start_after: None,
+                folder_only: false,
+                skip_count: 0,
+            }),
+        );
+        let shared = SharedControl::new(root.clone(), "Mock DAC");
+        let buf_bg = Arc::clone(&buf);
+        let ctrl_bg = Arc::clone(&prod_ctrl);
+        let shared_bg = Arc::clone(&shared);
+        let producer = thread::spawn(move || {
+            producer_loop(pipeline, ctrl_bg, buf_bg, shared_bg);
+        });
+
+        let mut seq_upcoming = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(StreamEvent::TrackStart {
+                path,
+                upcoming_tracks,
+                ..
+            }) = buf.pop_for_epoch_timeout(ep_seq, Duration::from_millis(100))
+            {
+                assert_eq!(path, files[0]);
+                seq_upcoming = upcoming_tracks;
+                break;
+            }
+        }
+        assert_eq!(seq_upcoming, files);
+
+        // Switch to Random and confirm upcoming queue contains chosen + distinct next tracks.
+        let ep_rnd = buf.reset_and_flush();
+        prod_ctrl.set(
+            ep_rnd,
+            ProducerDirective::Active(PlayDirective::Random { root: root.clone() }),
+        );
+        let mut rnd_upcoming = Vec::new();
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline2 {
+            if let Some(StreamEvent::TrackStart {
+                path,
+                upcoming_tracks,
+                ..
+            }) = buf.pop_for_epoch_timeout(ep_rnd, Duration::from_millis(100))
+            {
+                assert_eq!(upcoming_tracks.first(), Some(&path));
+                rnd_upcoming = upcoming_tracks;
+                break;
+            }
+        }
+        assert_eq!(rnd_upcoming.len(), 10);
+        assert!(rnd_upcoming.iter().all(|p| files.contains(p)));
+
+        prod_ctrl.set(ep_rnd.wrapping_add(1), ProducerDirective::Shutdown);
+        buf.close();
+        producer.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

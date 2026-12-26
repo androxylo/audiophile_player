@@ -2890,3 +2890,359 @@ fn engine_retry_route_and_wait_status_with_network_warning() {
     server.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+fn write_test_flac_with_blocks(path: &std::path::Path, blocks: &[(u8, Vec<u8>)]) {
+    let mut bytes = Vec::from(&b"fLaC"[..]);
+    for (i, (btype, payload)) in blocks.iter().enumerate() {
+        let last = if i + 1 == blocks.len() { 0x80 } else { 0x00 };
+        let len_b = (payload.len() as u32).to_be_bytes();
+        bytes.extend_from_slice(&[last | (btype & 0x7F), len_b[1], len_b[2], len_b[3]]);
+        bytes.extend_from_slice(payload);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn build_test_picture_block(pic_type: u32, mime: &str, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&pic_type.to_be_bytes());
+    v.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    v.extend_from_slice(mime.as_bytes());
+    v.extend_from_slice(&0u32.to_be_bytes()); // description len
+    v.extend_from_slice(&[0u8; 16]); // dimensions
+    v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+fn build_test_vorbis_block(fields: &[&str]) -> Vec<u8> {
+    let vendor = b"ap-test";
+    let mut v = Vec::new();
+    v.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    v.extend_from_slice(vendor);
+    v.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    for f in fields {
+        v.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        v.extend_from_slice(f.as_bytes());
+    }
+    v
+}
+
+#[test]
+fn rich_status_queue_art_and_play_start_file_token() {
+    let root = make_temp_music_dir("rich_now_playing");
+    let album = root.join("Album");
+    let other_dir = root.join("Other");
+    fs::create_dir_all(&album).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+    let outside_root = make_temp_music_dir("rich_now_playing_outside");
+
+    let jpeg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d";
+
+    let t1 = album.join("01 - First.flac");
+    let t2 = album.join("02 - Second.flac");
+    let t_svg = album.join("03 - BadArt.flac");
+    let t_no_art = album.join("04 - NoArt.flac");
+    let t_other = other_dir.join("99 - Other.flac");
+    let t_outside = outside_root.join("outside.flac");
+
+    write_test_flac_with_blocks(
+        &t1,
+        &[
+            (0, vec![0; 34]),
+            (
+                4,
+                build_test_vorbis_block(&["TITLE=First Tag", "ARTIST=Artist One"]),
+            ),
+            (
+                6,
+                build_test_picture_block(3, "application/octet-stream", jpeg_bytes),
+            ),
+        ],
+    );
+    write_test_flac_with_blocks(
+        &t2,
+        &[
+            (0, vec![0; 34]),
+            (
+                4,
+                build_test_vorbis_block(&["TITLE=Second Tag", "ARTIST=Artist Two"]),
+            ),
+            (6, build_test_picture_block(3, "image/png", png_bytes)),
+        ],
+    );
+    write_test_flac_with_blocks(
+        &t_svg,
+        &[
+            (0, vec![0; 34]),
+            (
+                6,
+                build_test_picture_block(3, "image/jpeg", b"<svg onload=x()>"),
+            ),
+        ],
+    );
+    write_test_flac_with_blocks(&t_no_art, &[(0, vec![0; 34])]);
+    write_test_flac_with_blocks(&t_other, &[(0, vec![0; 34])]);
+    write_test_flac_with_blocks(&t_outside, &[(0, vec![0; 34])]);
+
+    let shared = SharedControl::new(root.clone(), "Test DAC");
+    shared.set_api_token(TEST_TOKEN.to_string());
+    let mut server = ControlServer::start(Arc::clone(&shared), None).unwrap();
+    let addr = server.addr();
+
+    // No active track -> /api/v1/art/current returns 204.
+    let no_track_art = bearer_req(addr, "GET", "/api/v1/art/current", TEST_TOKEN, "");
+    assert!(
+        no_track_art.starts_with("HTTP/1.1 204 No Content"),
+        "{no_track_art}"
+    );
+
+    // Rich status fields including negative peak dBFS + queue.
+    let meta = audiophile_player_control::state::CurrentTrackMeta {
+        title: Some("First Tag".to_string()),
+        artist: Some("Artist One".to_string()),
+        album: Some("Test Album".to_string()),
+        track_no: Some(1),
+        year: Some(2001),
+    };
+    let fmt = audiophile_player_control::state::CurrentFormatInfo {
+        src_bits: 24,
+        src_rate: 96_000,
+        internal_rate: 384_000,
+        out_rate: 384_000,
+        out_bits: 24,
+        output: "WASAPI Exclusive".to_string(),
+        exclusive: true,
+        filter: Some("sinc-mp-long".to_string()),
+        wire: Some("Int32".to_string()),
+    };
+    shared.set_playing_rich(
+        PlayModeLabel::Sequential,
+        t1.display().to_string(),
+        Some(t1.clone()),
+        Some(meta.clone()),
+        "24/96000 Hz -> 384000 Hz f64".to_string(),
+        Some(fmt),
+        None,
+        Some("-0.75 dBFS (exact-M)".to_string()),
+        Some(-0.75),
+        Some("exact-M".to_string()),
+        15.0,
+        Some(200.0),
+    );
+    shared.set_queue(audiophile_player_control::state::QueueSnapshot {
+        order: "sequential".to_string(),
+        folder: album.clone(),
+        current_index: 0,
+        paths: vec![t1.clone(), t2.clone(), t_no_art.clone()],
+        current_meta: Some(meta),
+    });
+
+    let st_json = parse_json_body(&bearer_req(addr, "GET", "/api/v1/status", TEST_TOKEN, ""));
+    assert_eq!(
+        st_json
+            .get("peak")
+            .and_then(|p| p.get("dbfs"))
+            .and_then(JsonValue::as_f64),
+        Some(-0.75)
+    );
+    assert_eq!(
+        st_json
+            .get("format")
+            .and_then(|f| f.get("out_rate"))
+            .and_then(JsonValue::as_u64),
+        Some(384_000)
+    );
+    assert_eq!(
+        st_json
+            .get("current_meta")
+            .and_then(|m| m.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("First Tag")
+    );
+
+    // Queue: default returns 3 items with Vorbis tags on track 2; ?n=2 caps; ?n=0 -> 400.
+    let q_json = parse_json_body(&bearer_req(addr, "GET", "/api/v1/queue", TEST_TOKEN, ""));
+    assert_eq!(
+        q_json.get("schema").and_then(JsonValue::as_str),
+        Some("ap.queue/1")
+    );
+    let q_items = q_json.get("items").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(q_items.len(), 3);
+    assert_eq!(
+        q_items[0].get("title").and_then(JsonValue::as_str),
+        Some("First Tag")
+    );
+    assert_eq!(
+        q_items[1].get("title").and_then(JsonValue::as_str),
+        Some("Second Tag")
+    );
+    assert_eq!(
+        q_items[1].get("artist").and_then(JsonValue::as_str),
+        Some("Artist Two")
+    );
+    let q2_json = parse_json_body(&bearer_req(
+        addr,
+        "GET",
+        "/api/v1/queue?n=2",
+        TEST_TOKEN,
+        "",
+    ));
+    assert_eq!(
+        q2_json
+            .get("items")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        2
+    );
+    let q_bad = bearer_req(addr, "GET", "/api/v1/queue?n=0", TEST_TOKEN, "");
+    assert_error_envelope(&q_bad, "HTTP/1.1 400 Bad Request", "bad_request");
+
+    // Art: current track returns sniffed image/jpeg + private cache header.
+    let mut s_art = TcpStream::connect(addr).unwrap();
+    let req_art = format!(
+        "GET /api/v1/art/current HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n",
+        addr.port()
+    );
+    s_art.write_all(req_art.as_bytes()).unwrap();
+    s_art.flush().unwrap();
+    let mut raw_art = Vec::new();
+    s_art.read_to_end(&mut raw_art).unwrap();
+    let split_pos = raw_art.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let art_head = String::from_utf8_lossy(&raw_art[..split_pos]);
+    let art_body = &raw_art[split_pos + 4..];
+    assert!(art_head.starts_with("HTTP/1.1 200 OK"), "{art_head}");
+    assert!(
+        art_head.contains("Content-Type: image/jpeg\r\n"),
+        "{art_head}"
+    );
+    assert!(
+        art_head.contains("Cache-Control: private, max-age=3600\r\n"),
+        "{art_head}"
+    );
+    assert_eq!(art_body, jpeg_bytes);
+
+    // Art by token: PNG returns image/png, SVG/no-art return 204, outside-root returns 403.
+    let mut s_png = TcpStream::connect(addr).unwrap();
+    let req_png = format!(
+        "GET /api/v1/art?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n",
+        url_encode(&encode_path_token(&t2)),
+        addr.port()
+    );
+    s_png.write_all(req_png.as_bytes()).unwrap();
+    s_png.flush().unwrap();
+    let mut raw_png = Vec::new();
+    s_png.read_to_end(&mut raw_png).unwrap();
+    let png_split = raw_png.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let png_head = String::from_utf8_lossy(&raw_png[..png_split]);
+    assert!(png_head.starts_with("HTTP/1.1 200 OK"), "{png_head}");
+    assert!(
+        png_head.contains("Content-Type: image/png\r\n"),
+        "{png_head}"
+    );
+    assert_eq!(&raw_png[png_split + 4..], png_bytes);
+
+    let svg_art = bearer_req(
+        addr,
+        "GET",
+        &format!(
+            "/api/v1/art?token={}",
+            url_encode(&encode_path_token(&t_svg))
+        ),
+        TEST_TOKEN,
+        "",
+    );
+    assert!(svg_art.starts_with("HTTP/1.1 204 No Content"), "{svg_art}");
+    let no_art = bearer_req(
+        addr,
+        "GET",
+        &format!(
+            "/api/v1/art?token={}",
+            url_encode(&encode_path_token(&t_no_art))
+        ),
+        TEST_TOKEN,
+        "",
+    );
+    assert!(no_art.starts_with("HTTP/1.1 204 No Content"), "{no_art}");
+    let outside_art = bearer_req(
+        addr,
+        "GET",
+        &format!(
+            "/api/v1/art?token={}",
+            url_encode(&encode_path_token(&t_outside))
+        ),
+        TEST_TOKEN,
+        "",
+    );
+    assert_error_envelope(&outside_art, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+    // POST /api/v1/play with start_file_token (sequential, random, wrong folder -> 400, outside -> 403).
+    let play_seq = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/play",
+        TEST_TOKEN,
+        &format!(
+            r#"{{"order":"sequential","dir_token":{},"start_file_token":{}}}"#,
+            JsonValue::from(encode_path_token(&album)).to_compact_string(),
+            JsonValue::from(encode_path_token(&t2)).to_compact_string()
+        ),
+    );
+    assert!(play_seq.starts_with("HTTP/1.1 200 OK"), "{play_seq}");
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::PlaySequentialFrom {
+            dir: album.clone(),
+            start_file: t2.clone(),
+        })
+    );
+
+    let play_rnd = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/play",
+        TEST_TOKEN,
+        &format!(
+            r#"{{"order":"random","start_file_token":{}}}"#,
+            JsonValue::from(encode_path_token(&t2)).to_compact_string()
+        ),
+    );
+    assert!(play_rnd.starts_with("HTTP/1.1 200 OK"), "{play_rnd}");
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::PlayRandomFrom {
+            dir: album.clone(),
+            start_file: t2,
+        })
+    );
+
+    let play_mismatch = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/play",
+        TEST_TOKEN,
+        &format!(
+            r#"{{"order":"sequential","dir_token":{},"start_file_token":{}}}"#,
+            JsonValue::from(encode_path_token(&album)).to_compact_string(),
+            JsonValue::from(encode_path_token(&t_other)).to_compact_string()
+        ),
+    );
+    assert_error_envelope(&play_mismatch, "HTTP/1.1 400 Bad Request", "bad_request");
+
+    let play_outside = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/play",
+        TEST_TOKEN,
+        &format!(
+            r#"{{"order":"sequential","start_file_token":{}}}"#,
+            JsonValue::from(encode_path_token(&t_outside)).to_compact_string()
+        ),
+    );
+    assert_error_envelope(&play_outside, "HTTP/1.1 403 Forbidden", "path_rejected");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside_root);
+}

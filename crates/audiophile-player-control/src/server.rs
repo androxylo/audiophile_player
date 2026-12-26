@@ -1237,6 +1237,220 @@ fn handle_api_v1(
                 stop,
             );
         }
+        ("GET", "/api/v1/queue") => {
+            let n = match parse_form_param(query, "n") {
+                Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                    Ok(v) if (1..=100).contains(&v) => v,
+                    _ => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            "invalid 'n' parameter; expected integer in 1..=100",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                },
+                _ => 10,
+            };
+            let q = shared.queue_state();
+            let capped: Vec<PathBuf> = q.paths.iter().take(n).cloned().collect();
+            let meta_for_first = q.current_meta.clone();
+            let need_tags: Vec<(usize, PathBuf)> = capped
+                .iter()
+                .enumerate()
+                .filter(|(idx, p)| {
+                    !(*idx == 0 && q.current_index == 0 && meta_for_first.is_some())
+                        && audiophile_player_source::library::is_flac_path(p)
+                })
+                .map(|(idx, p)| (idx, p.clone()))
+                .collect();
+            let mut tags_by_idx: HashMap<usize, (Option<String>, Option<String>)> = HashMap::new();
+            if !need_tags.is_empty() {
+                let key = need_tags
+                    .first()
+                    .map(|(_, p)| fs_volume_key(p))
+                    .unwrap_or_else(|| "local".to_string());
+                if let Ok(read_tags) =
+                    run_fs_op_bounded_for_key(&key, Duration::from_secs(1), move || {
+                        let mut out = Vec::with_capacity(need_tags.len());
+                        for (idx, p) in need_tags {
+                            if let Some(m) =
+                                audiophile_player_source::flac::read_flac_vorbis_metadata(&p)
+                            {
+                                out.push((idx, (m.title, m.artist)));
+                            }
+                        }
+                        out
+                    })
+                {
+                    for (idx, pair) in read_tags {
+                        tags_by_idx.insert(idx, pair);
+                    }
+                }
+            }
+            let items: Vec<JsonValue> = capped
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let (title, artist) = if idx == 0
+                        && q.current_index == 0
+                        && let Some(ref m) = meta_for_first
+                    {
+                        (m.title.clone(), m.artist.clone())
+                    } else {
+                        tags_by_idx.get(&idx).cloned().unwrap_or((None, None))
+                    };
+                    JsonValue::obj(vec![
+                        ("token", JsonValue::from(encode_path_token(p))),
+                        ("name", JsonValue::from(path_display_name(p))),
+                        ("title", JsonValue::opt_str(title.as_deref())),
+                        ("artist", JsonValue::opt_str(artist.as_deref())),
+                    ])
+                })
+                .collect();
+            let payload = JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.queue/1")),
+                ("order", JsonValue::from(q.order.as_str())),
+                (
+                    "folder",
+                    if q.folder.as_os_str().is_empty() {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::from(q.folder.to_string_lossy().into_owned())
+                    },
+                ),
+                ("current_index", JsonValue::from(q.current_index)),
+                ("items", JsonValue::Array(items)),
+            ]);
+            write_json_response(stream, "200 OK", &payload, deadline, stop);
+        }
+        ("GET", route @ ("/api/v1/art/current" | "/api/v1/art")) => {
+            let token_param = if route == "/api/v1/art" {
+                match parse_query_param_percent(query, "token") {
+                    Ok(v) => v.filter(|s| !s.trim().is_empty()),
+                    Err(msg) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            msg,
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let target_opt = if let Some(tok) = token_param {
+                let decoded = match decode_path_token(&tok) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid art token: {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                };
+                match validate_path_bounded(&decoded, allowed_root, true) {
+                    Ok(valid) => Some(valid),
+                    Err(BoundedValidationError::Rejected(reason)) => {
+                        json_err(
+                            stream,
+                            "403 Forbidden",
+                            "path_rejected",
+                            format!("rejected art path: {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(BoundedValidationError::TimedOut) => {
+                        json_err(
+                            stream,
+                            "504 Gateway Timeout",
+                            "busy",
+                            "storage timed out validating art path",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                shared.current_art_path()
+            };
+            let Some(target) = target_opt else {
+                write_response_ext(
+                    stream,
+                    "204 No Content",
+                    "application/octet-stream",
+                    b"",
+                    None,
+                    "no-store",
+                    "frame-ancestors 'none'",
+                    None,
+                    Some("no-referrer"),
+                    deadline,
+                    stop,
+                );
+                return;
+            };
+            let key = fs_volume_key(&target);
+            match run_fs_op_bounded_for_key(&key, FS_OP_DEADLINE, move || {
+                audiophile_player_source::flac::extract_flac_embedded_picture(&target)
+            }) {
+                Ok(Ok(Some(pic))) => {
+                    write_response_ext(
+                        stream,
+                        "200 OK",
+                        pic.mime,
+                        &pic.data,
+                        None,
+                        "private, max-age=3600",
+                        "frame-ancestors 'none'",
+                        None,
+                        Some("no-referrer"),
+                        deadline,
+                        stop,
+                    );
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    write_response_ext(
+                        stream,
+                        "204 No Content",
+                        "application/octet-stream",
+                        b"",
+                        None,
+                        "no-store",
+                        "frame-ancestors 'none'",
+                        None,
+                        Some("no-referrer"),
+                        deadline,
+                        stop,
+                    );
+                }
+                Err(()) => {
+                    json_err(
+                        stream,
+                        "504 Gateway Timeout",
+                        "busy",
+                        "storage timed out reading album art",
+                        deadline,
+                        stop,
+                    );
+                }
+            }
+        }
         ("GET", "/api/v1/events") => {
             let session_tok = match &auth {
                 ApiAuth::SessionCookie(tok) => Some(tok.as_str()),
@@ -1459,6 +1673,10 @@ fn handle_api_v1(
                 .to_ascii_lowercase();
             let dir_token = body_json.get("dir_token").and_then(JsonValue::as_str);
             let raw_folder = body_json.get("folder").and_then(JsonValue::as_str);
+            let start_file_token = body_json
+                .get("start_file_token")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty());
             if dir_token.is_some() && raw_folder.is_some() {
                 json_err(
                     stream,
@@ -1470,6 +1688,49 @@ fn handle_api_v1(
                 );
                 return;
             }
+            let valid_start = if let Some(stok) = start_file_token {
+                let decoded_start = match decode_path_token(stok) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        json_err(
+                            stream,
+                            "400 Bad Request",
+                            "bad_request",
+                            format!("invalid 'start_file_token': {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                };
+                match validate_path_bounded(&decoded_start, allowed_root, true) {
+                    Ok(p) => Some(p),
+                    Err(BoundedValidationError::Rejected(reason)) => {
+                        json_err(
+                            stream,
+                            "403 Forbidden",
+                            "path_rejected",
+                            format!("rejected start file: {reason}"),
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                    Err(BoundedValidationError::TimedOut) => {
+                        json_err(
+                            stream,
+                            "504 Gateway Timeout",
+                            "busy",
+                            "storage timed out validating start file",
+                            deadline,
+                            stop,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let folder_raw = if let Some(tok) = dir_token {
                 match decode_path_token(tok) {
                     Ok(p) => p,
@@ -1487,6 +1748,10 @@ fn handle_api_v1(
                 }
             } else if let Some(f) = raw_folder {
                 PathBuf::from(f)
+            } else if let Some(ref sf) = valid_start {
+                sf.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| shared.snapshot().active_folder)
             } else {
                 shared.snapshot().active_folder
             };
@@ -1516,12 +1781,37 @@ fn handle_api_v1(
                     return;
                 }
             };
-            match order.as_str() {
-                "sequential" => {
+            if let Some(ref sf) = valid_start
+                && !lexically_within_root(sf, &valid_dir)
+            {
+                json_err(
+                    stream,
+                    "400 Bad Request",
+                    "bad_request",
+                    "start_file_token must be inside the requested folder",
+                    deadline,
+                    stop,
+                );
+                return;
+            }
+            match (order.as_str(), valid_start) {
+                ("sequential", Some(sf)) => {
+                    shared.submit_command(ControlCommand::PlaySequentialFrom {
+                        dir: valid_dir.clone(),
+                        start_file: sf,
+                    })
+                }
+                ("random", Some(sf)) => shared.submit_command(ControlCommand::PlayRandomFrom {
+                    dir: valid_dir.clone(),
+                    start_file: sf,
+                }),
+                ("sequential", None) => {
                     shared.submit_command(ControlCommand::PlaySequential(valid_dir.clone()))
                 }
-                "random" => shared.submit_command(ControlCommand::PlayRandom(valid_dir.clone())),
-                other => {
+                ("random", None) => {
+                    shared.submit_command(ControlCommand::PlayRandom(valid_dir.clone()))
+                }
+                (other, _) => {
                     json_err(
                         stream,
                         "400 Bad Request",

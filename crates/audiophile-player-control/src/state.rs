@@ -78,6 +78,10 @@ pub enum ControlCommand {
     PlaySequential(PathBuf),
     /// Play a specific selected FLAC file.
     PlayFile(PathBuf),
+    /// Play random FLAC files from `dir`, starting with `start_file` as the first track.
+    PlayRandomFrom { dir: PathBuf, start_file: PathBuf },
+    /// Play FLAC files sequentially from `dir`, starting at `start_file`.
+    PlaySequentialFrom { dir: PathBuf, start_file: PathBuf },
     /// Play a network lossless audio stream pushed by a UPnP control point (e.g. foobar2000).
     PlayUpnp(UpnpPlayRequest),
     /// Play a verified zero-mixer exclusive stream captured from the local ACX virtual endpoint
@@ -148,6 +152,83 @@ pub struct ControlSnapshot {
     /// Total track duration in seconds while playing when known (`None` when paused or unknown).
     pub duration_s: Option<f64>,
     pub recent_actions: Vec<String>,
+}
+
+/// Structured display metadata for the current or paused track (`status.current_meta`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CurrentTrackMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub track_no: Option<u32>,
+    pub year: Option<u16>,
+}
+
+impl CurrentTrackMeta {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.artist.is_none()
+            && self.album.is_none()
+            && self.track_no.is_none()
+            && self.year.is_none()
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("title", JsonValue::opt_str(self.title.as_deref())),
+            ("artist", JsonValue::opt_str(self.artist.as_deref())),
+            ("album", JsonValue::opt_str(self.album.as_deref())),
+            (
+                "track_no",
+                self.track_no.map_or(JsonValue::Null, JsonValue::from),
+            ),
+            (
+                "year",
+                self.year
+                    .map_or(JsonValue::Null, |y| JsonValue::from(u32::from(y))),
+            ),
+        ])
+    }
+}
+
+/// Structured numeric audio format info for the active track (`status.format`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentFormatInfo {
+    pub src_bits: u16,
+    pub src_rate: u32,
+    pub internal_rate: u32,
+    pub out_rate: u32,
+    pub out_bits: u8,
+    pub output: String,
+    pub exclusive: bool,
+    pub filter: Option<String>,
+    pub wire: Option<String>,
+}
+
+impl CurrentFormatInfo {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("src_bits", JsonValue::from(u32::from(self.src_bits))),
+            ("src_rate", JsonValue::from(self.src_rate)),
+            ("internal_rate", JsonValue::from(self.internal_rate)),
+            ("out_rate", JsonValue::from(self.out_rate)),
+            ("out_bits", JsonValue::from(u32::from(self.out_bits))),
+            ("output", JsonValue::from(self.output.as_str())),
+            ("exclusive", JsonValue::from(self.exclusive)),
+            ("filter", JsonValue::opt_str(self.filter.as_deref())),
+            ("wire", JsonValue::opt_str(self.wire.as_deref())),
+        ])
+    }
+}
+
+/// Snapshot of the active track and upcoming local queue exposed by `GET /api/v1/queue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueSnapshot {
+    pub order: String,
+    pub folder: PathBuf,
+    pub current_index: i64,
+    pub paths: Vec<PathBuf>,
+    pub current_meta: Option<CurrentTrackMeta>,
 }
 
 /// Requested timing for an in-process engine restart.
@@ -366,10 +447,17 @@ struct InnerState {
     output_backend: String,
     active_folder: PathBuf,
     current_track: Option<String>,
+    current_track_path: Option<PathBuf>,
+    current_meta: Option<CurrentTrackMeta>,
     current_format: Option<String>,
+    current_format_info: Option<CurrentFormatInfo>,
     current_decision: Option<String>,
     known_peak: Option<String>,
+    known_peak_dbfs: Option<f64>,
     peak_source: Option<String>,
+    paused_track: Option<String>,
+    resume_position_s: Option<f64>,
+    queue: QueueSnapshot,
     track_started_at: Option<Instant>,
     track_position_offset_s: f64,
     track_duration_s: Option<f64>,
@@ -422,10 +510,17 @@ impl SharedControl {
                 output_backend: "WASAPI Exclusive".to_string(),
                 active_folder: allowed_root.clone(),
                 current_track: None,
+                current_track_path: None,
+                current_meta: None,
                 current_format: None,
+                current_format_info: None,
                 current_decision: None,
                 known_peak: None,
+                known_peak_dbfs: None,
                 peak_source: None,
+                paused_track: None,
+                resume_position_s: None,
+                queue: QueueSnapshot::default(),
                 track_started_at: None,
                 track_position_offset_s: 0.0,
                 track_duration_s: None,
@@ -656,6 +751,22 @@ impl SharedControl {
                 st.log
                     .push(format!("Command: Play File -> {}", file.display()));
             }
+            ControlCommand::PlayRandomFrom { dir, start_file } => {
+                st.active_folder = dir.clone();
+                st.log.push(format!(
+                    "Command: Play Random -> {} (from {})",
+                    dir.display(),
+                    start_file.display()
+                ));
+            }
+            ControlCommand::PlaySequentialFrom { dir, start_file } => {
+                st.active_folder = dir.clone();
+                st.log.push(format!(
+                    "Command: Play Sequential -> {} (from {})",
+                    dir.display(),
+                    start_file.display()
+                ));
+            }
             ControlCommand::PlayUpnp(req) => {
                 st.log.push(format!(
                     "Command: UPnP Play -> {} ({})",
@@ -717,6 +828,8 @@ impl SharedControl {
                             | ControlCommand::PlayFile(_)
                             | ControlCommand::PlaySequential(_)
                             | ControlCommand::PlayRandom(_)
+                            | ControlCommand::PlayRandomFrom { .. }
+                            | ControlCommand::PlaySequentialFrom { .. }
                             | ControlCommand::PlayUpnp(_)
                             | ControlCommand::PlayStreamCapture(_)
                     )
@@ -958,6 +1071,41 @@ impl SharedControl {
         st.shutdown_after_track
     }
 
+    /// Current local FLAC path for `/api/v1/art/current` (retained while paused for reload UX).
+    pub fn current_art_path(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_track_path
+            .clone()
+    }
+
+    /// Current structured display metadata (retained while paused).
+    pub fn current_meta(&self) -> Option<CurrentTrackMeta> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_meta
+            .clone()
+    }
+
+    /// Publish the active track and upcoming local queue snapshot for `GET /api/v1/queue`.
+    pub fn set_queue(&self, queue: QueueSnapshot) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.queue = queue;
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Read a clone of the latest queue snapshot.
+    pub fn queue_state(&self) -> QueueSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .clone()
+    }
+
     /// Build the structured `/api/v1/status` JSON payload (`schema: "ap.status/1"`).
     pub fn api_v1_status_json(&self) -> JsonValue {
         let snap = self.snapshot();
@@ -969,8 +1117,24 @@ impl SharedControl {
             network_warning,
             started_unix_s,
             version,
+            current_meta,
+            current_format_info,
+            known_peak_dbfs,
+            paused_track,
+            resume_position_s,
+            live_peak_dbfs,
         ) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let live_peak = if st.is_playing {
+                let raw = self.live_output_peak_u32.load(Ordering::Relaxed);
+                if raw > 0 {
+                    Some(20.0 * ((raw as f64) / 2_147_483_648.0).log10())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             (
                 st.effective_options.clone(),
                 st.last_playback_stats.clone(),
@@ -979,7 +1143,22 @@ impl SharedControl {
                 st.network_warning.clone(),
                 st.started_unix_s,
                 st.version.clone(),
+                st.current_meta.clone(),
+                st.current_format_info.clone(),
+                st.known_peak_dbfs,
+                st.paused_track.clone(),
+                st.resume_position_s,
+                live_peak,
             )
+        };
+        let peak_json = if known_peak_dbfs.is_some() || live_peak_dbfs.is_some() {
+            JsonValue::obj(vec![
+                ("dbfs", opt_rounded_db(known_peak_dbfs.or(live_peak_dbfs))),
+                ("live_dbfs", opt_rounded_db(live_peak_dbfs)),
+                ("source", JsonValue::opt_str(snap.peak_source.as_deref())),
+            ])
+        } else {
+            JsonValue::Null
         };
         let mut fields = vec![
             ("schema", JsonValue::from("ap.status/1")),
@@ -1001,8 +1180,20 @@ impl SharedControl {
                 JsonValue::opt_str(snap.current_track.as_deref()),
             ),
             (
+                "current_meta",
+                current_meta
+                    .as_ref()
+                    .map_or(JsonValue::Null, CurrentTrackMeta::to_json),
+            ),
+            (
                 "current_format",
                 JsonValue::opt_str(snap.current_format.as_deref()),
+            ),
+            (
+                "format",
+                current_format_info
+                    .as_ref()
+                    .map_or(JsonValue::Null, CurrentFormatInfo::to_json),
             ),
             (
                 "current_decision",
@@ -1012,10 +1203,13 @@ impl SharedControl {
                 "current_peak",
                 JsonValue::opt_str(snap.current_peak.as_deref()),
             ),
+            ("peak", peak_json),
             (
                 "peak_source",
                 JsonValue::opt_str(snap.peak_source.as_deref()),
             ),
+            ("paused_track", JsonValue::opt_str(paused_track.as_deref())),
+            ("resume_position_s", opt_rounded_secs(resume_position_s)),
             ("position_s", opt_rounded_secs(snap.position_s)),
             ("duration_s", opt_rounded_secs(snap.duration_s)),
             ("restart_pending", JsonValue::from(restart_pending)),
@@ -1103,6 +1297,38 @@ impl SharedControl {
         position_offset_s: f64,
         duration_s: Option<f64>,
     ) {
+        self.set_playing_rich(
+            mode,
+            track,
+            None,
+            None,
+            format,
+            None,
+            decision,
+            known_peak,
+            None,
+            peak_source,
+            position_offset_s,
+            duration_s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_playing_rich(
+        &self,
+        mode: PlayModeLabel,
+        track: String,
+        track_path: Option<PathBuf>,
+        meta: Option<CurrentTrackMeta>,
+        format: String,
+        format_info: Option<CurrentFormatInfo>,
+        decision: Option<String>,
+        known_peak: Option<String>,
+        known_peak_dbfs: Option<f64>,
+        peak_source: Option<String>,
+        position_offset_s: f64,
+        duration_s: Option<f64>,
+    ) {
         let dur = duration_s.filter(|d| d.is_finite() && *d >= 0.0);
         let mut offset = if position_offset_s.is_finite() && position_offset_s > 0.0 {
             position_offset_s
@@ -1115,16 +1341,23 @@ impl SharedControl {
         {
             offset = d;
         }
+        let peak_db = known_peak_dbfs.filter(|v| v.is_finite());
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.live_output_peak_u32.store(0, Ordering::Relaxed);
         st.is_playing = true;
         st.mode = mode;
         st.log.push(format!("Playing: {track} ({format})"));
         st.current_track = Some(track);
+        st.current_track_path = track_path;
+        st.current_meta = meta;
         st.current_format = Some(format);
+        st.current_format_info = format_info;
         st.current_decision = decision;
         st.known_peak = known_peak;
+        st.known_peak_dbfs = peak_db;
         st.peak_source = peak_source;
+        st.paused_track = None;
+        st.resume_position_s = None;
         st.track_started_at = Some(Instant::now());
         st.track_position_offset_s = offset;
         st.track_duration_s = dur;
@@ -1147,10 +1380,51 @@ impl SharedControl {
         st.is_playing = false;
         st.mode = PlayModeLabel::Paused;
         st.current_track = None;
+        st.current_track_path = None;
+        st.current_meta = None;
         st.current_format = None;
+        st.current_format_info = None;
         st.current_decision = None;
         st.known_peak = None;
+        st.known_peak_dbfs = None;
         st.peak_source = None;
+        st.paused_track = None;
+        st.resume_position_s = None;
+        st.queue = QueueSnapshot::default();
+        st.track_started_at = None;
+        st.track_position_offset_s = 0.0;
+        st.track_duration_s = None;
+        st.log.push(reason.as_ref());
+        st.state_seq = st.state_seq.wrapping_add(1);
+        self.state_cv.notify_all();
+    }
+
+    /// Pause playback and release the DAC while retaining display metadata, art path, queue, and
+    /// resume position so a browser reload still shows the paused track and resume timestamp.
+    pub fn set_paused_with_resume(
+        &self,
+        reason: impl AsRef<str>,
+        paused_track: Option<String>,
+        paused_path: Option<PathBuf>,
+        paused_meta: Option<CurrentTrackMeta>,
+        resume_position_s: Option<f64>,
+    ) {
+        let clean_pos = resume_position_s.filter(|s| s.is_finite() && *s >= 0.0);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.live_output_peak_u32.store(0, Ordering::Relaxed);
+        st.is_playing = false;
+        st.mode = PlayModeLabel::Paused;
+        st.current_track = None;
+        st.current_track_path = paused_path;
+        st.current_meta = paused_meta;
+        st.current_format = None;
+        st.current_format_info = None;
+        st.current_decision = None;
+        st.known_peak = None;
+        st.known_peak_dbfs = None;
+        st.peak_source = None;
+        st.paused_track = paused_track;
+        st.resume_position_s = clean_pos;
         st.track_started_at = None;
         st.track_position_offset_s = 0.0;
         st.track_duration_s = None;
@@ -1243,6 +1517,13 @@ fn opt_rounded_secs(v: Option<f64>) -> JsonValue {
         Some(secs) if secs.is_finite() && secs >= 0.0 => {
             JsonValue::Float((secs * 1000.0).round() / 1000.0)
         }
+        _ => JsonValue::Null,
+    }
+}
+
+fn opt_rounded_db(v: Option<f64>) -> JsonValue {
+    match v {
+        Some(db) if db.is_finite() => JsonValue::Float((db * 100.0).round() / 100.0),
         _ => JsonValue::Null,
     }
 }
@@ -1539,5 +1820,122 @@ mod tests {
         let paused = ctrl.snapshot();
         assert_eq!(paused.position_s, None);
         assert_eq!(paused.duration_s, None);
+    }
+
+    #[test]
+    fn rich_status_fields_pause_resume_and_signed_peak_dbfs() {
+        let ctrl = SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC");
+        let meta = CurrentTrackMeta {
+            title: Some("So What".to_string()),
+            artist: Some("Miles Davis".to_string()),
+            album: Some("Kind of Blue".to_string()),
+            track_no: Some(1),
+            year: Some(1959),
+        };
+        let fmt = CurrentFormatInfo {
+            src_bits: 24,
+            src_rate: 192_000,
+            internal_rate: 384_000,
+            out_rate: 384_000,
+            out_bits: 24,
+            output: "WASAPI Exclusive".to_string(),
+            exclusive: true,
+            filter: Some("sinc-mp-long".to_string()),
+            wire: Some("Int32".to_string()),
+        };
+        let track_path = PathBuf::from(r"C:\Music\01.flac");
+        ctrl.set_playing_rich(
+            PlayModeLabel::Sequential,
+            track_path.display().to_string(),
+            Some(track_path.clone()),
+            Some(meta.clone()),
+            "24/192000 Hz -> 384000 Hz f64".to_string(),
+            Some(fmt),
+            None,
+            Some("-1.25 dBFS (exact-M)".to_string()),
+            Some(-1.254),
+            Some("exact-M".to_string()),
+            12.345,
+            Some(300.0),
+        );
+        ctrl.set_queue(QueueSnapshot {
+            order: "sequential".to_string(),
+            folder: PathBuf::from(r"C:\Music"),
+            current_index: 0,
+            paths: vec![track_path.clone()],
+            current_meta: Some(meta.clone()),
+        });
+
+        let st = ctrl.api_v1_status_json();
+        assert_eq!(
+            st.get("current_meta")
+                .and_then(|m| m.get("title"))
+                .and_then(JsonValue::as_str),
+            Some("So What")
+        );
+        assert_eq!(
+            st.get("current_meta")
+                .and_then(|m| m.get("year"))
+                .and_then(JsonValue::as_u64),
+            Some(1959)
+        );
+        assert_eq!(
+            st.get("format")
+                .and_then(|f| f.get("src_rate"))
+                .and_then(JsonValue::as_u64),
+            Some(192_000)
+        );
+        assert_eq!(
+            st.get("format")
+                .and_then(|f| f.get("exclusive"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            st.get("peak")
+                .and_then(|p| p.get("dbfs"))
+                .and_then(JsonValue::as_f64),
+            Some(-1.25)
+        );
+        assert_eq!(
+            st.get("peak")
+                .and_then(|p| p.get("source"))
+                .and_then(JsonValue::as_str),
+            Some("exact-M")
+        );
+        assert_eq!(st.get("paused_track"), Some(&JsonValue::Null));
+        assert_eq!(st.get("resume_position_s"), Some(&JsonValue::Null));
+
+        // Pause with resume preserves paused_track, resume_position_s, meta, art path, and queue.
+        ctrl.set_paused_with_resume(
+            "Paused",
+            Some(track_path.display().to_string()),
+            Some(track_path.clone()),
+            Some(meta),
+            Some(42.5),
+        );
+        let pst = ctrl.api_v1_status_json();
+        assert_eq!(pst.get("current_track"), Some(&JsonValue::Null));
+        assert_eq!(pst.get("format"), Some(&JsonValue::Null));
+        assert_eq!(pst.get("peak"), Some(&JsonValue::Null));
+        assert_eq!(
+            pst.get("paused_track").and_then(JsonValue::as_str),
+            Some(r"C:\Music\01.flac")
+        );
+        assert_eq!(
+            pst.get("resume_position_s").and_then(JsonValue::as_f64),
+            Some(42.5)
+        );
+        assert_eq!(ctrl.current_art_path(), Some(track_path));
+        assert_eq!(ctrl.queue_state().paths.len(), 1);
+
+        // Plain set_paused clears all retained fields and queue.
+        ctrl.set_paused("Stopped");
+        let cst = ctrl.api_v1_status_json();
+        assert_eq!(cst.get("paused_track"), Some(&JsonValue::Null));
+        assert_eq!(cst.get("resume_position_s"), Some(&JsonValue::Null));
+        assert_eq!(cst.get("current_meta"), Some(&JsonValue::Null));
+        assert_eq!(ctrl.current_art_path(), None);
+        assert!(ctrl.queue_state().paths.is_empty());
     }
 }

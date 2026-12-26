@@ -1044,7 +1044,7 @@ pub fn pick_random_flac(files: &[PathBuf]) -> Option<&PathBuf> {
 /// ancestor stack in memory (never scanning the entire tree upfront). Yields `.flac` files in the
 /// current directory first, then descends into immediate subdirectories while skipping previously
 /// visited canonical directories so symlink/junction cycles never repeat tracks.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SequentialFlacCursor {
     root: PathBuf,
     stack: Vec<DirFrame>,
@@ -1053,7 +1053,7 @@ pub struct SequentialFlacCursor {
     peeked: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct DirFrame {
     flacs: Vec<PathBuf>,
     flac_idx: usize,
@@ -1199,6 +1199,23 @@ impl SequentialFlacCursor {
         self.peeked.as_deref()
     }
 
+    /// Return up to `count` upcoming `.flac` tracks in natural sequential order without mutating
+    /// this cursor's position (clones only the small `O(depth)` stack and visited set).
+    pub fn peek_upcoming(&self, count: usize) -> Vec<PathBuf> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut clone = self.clone();
+        let mut out = Vec::with_capacity(count.min(32));
+        for _ in 0..count {
+            match clone.next_track() {
+                Some(p) => out.push(p),
+                None => break,
+            }
+        }
+        out
+    }
+
     /// Return the next `.flac` file in naturally sorted sequential order, or `None` when the
     /// folder tree has been completely played through.
     pub fn next_track(&mut self) -> Option<PathBuf> {
@@ -1261,5 +1278,40 @@ mod known_folder_tests {
         );
         assert!(is_excluded_folder_name("$RECYCLE.BIN"));
         assert!(!is_excluded_folder_name("...And Justice for All"));
+    }
+
+    #[test]
+    fn sequential_cursor_peek_upcoming_does_not_mutate_cursor() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ap_peek_upcoming_{}_{}", std::process::id(), stamp));
+        fs::create_dir_all(root.join("Disc 1")).unwrap();
+        for name in ["1.flac", "2.flac", "3.flac", "4.flac", "5.flac", "10.flac"] {
+            fs::write(root.join("Disc 1").join(name), b"").unwrap();
+        }
+
+        let mut cursor = SequentialFlacCursor::new(root.clone()).unwrap();
+        let first = cursor.next_track().unwrap();
+        assert_eq!(first.file_name().unwrap(), "1.flac");
+
+        let peeked = cursor.peek_upcoming(5);
+        let peeked_names: Vec<_> = peeked
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            peeked_names,
+            vec!["2.flac", "3.flac", "4.flac", "5.flac", "10.flac"]
+        );
+
+        let second = cursor.next_track().unwrap();
+        assert_eq!(second.file_name().unwrap(), "2.flac");
+        let peeked_again = cursor.peek_upcoming(0);
+        assert!(peeked_again.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

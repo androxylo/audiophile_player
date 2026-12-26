@@ -1435,6 +1435,7 @@ where
         had_pending_prev_end,
         gapless_carryover,
         src_block_frames,
+        Vec::new(),
         None,
     )
 }
@@ -1463,6 +1464,7 @@ pub(crate) fn stream_track_ultimate_with_w2_hook<S, F, H>(
     had_pending_prev_end: &mut bool,
     gapless_carryover: bool,
     src_block_frames: usize,
+    upcoming_tracks: Vec<PathBuf>,
     mut on_w2_ready: H,
 ) -> UltimateStreamResult
 where
@@ -1490,6 +1492,7 @@ where
         had_pending_prev_end,
         gapless_carryover,
         src_block_frames,
+        upcoming_tracks,
         Some(&mut on_w2_ready),
     )
 }
@@ -1515,6 +1518,7 @@ fn stream_track_ultimate_inner<S, F>(
     had_pending_prev_end: &mut bool,
     gapless_carryover: bool,
     src_block_frames: usize,
+    upcoming_tracks: Vec<PathBuf>,
     on_w2_ready: Option<&mut dyn FnMut(f64)>,
 ) -> UltimateStreamResult
 where
@@ -1598,6 +1602,7 @@ where
             resolved_user_overrides.as_ref(),
             &user_warnings,
             ult.e3_scan_deadline,
+            upcoming_tracks,
         );
     }
 
@@ -1748,6 +1753,7 @@ where
             resolved_user_overrides.as_ref(),
             &user_warnings,
             ult.e3_scan_deadline,
+            upcoming_tracks,
         );
     }
 
@@ -2192,6 +2198,8 @@ where
         total_duration_s,
         position_offset_s: safe_offset_s,
         had_gapless_carryover,
+        track_meta: Some(track_meta.clone()),
+        upcoming_tracks,
     });
     if let Some(pcm) = first_pcm {
         initial_events.push(StreamEvent::PcmBlock(pcm));
@@ -3119,6 +3127,7 @@ fn stream_short_track_normal<S, F>(
     user_overrides: Option<&ResolvedUserOverrides>,
     user_warnings: &[String],
     e3_scan_deadline: Duration,
+    upcoming_tracks: Vec<PathBuf>,
 ) -> UltimateStreamResult
 where
     S: AudioBlockSource,
@@ -3620,6 +3629,8 @@ where
             total_duration_s,
             position_offset_s,
             had_gapless_carryover,
+            track_meta: Some(track_meta.clone()),
+            upcoming_tracks,
         });
         if let Some(pcm) = first_pcm {
             initial_events.push(StreamEvent::PcmBlock(pcm));
@@ -3800,6 +3811,8 @@ where
         total_duration_s,
         position_offset_s,
         had_gapless_carryover,
+        track_meta: Some(track_meta.clone()),
+        upcoming_tracks,
     });
     if let Some(pcm) = first_pcm {
         initial_events.push(StreamEvent::PcmBlock(pcm));
@@ -7921,6 +7934,7 @@ mod tests {
                 &mut pend,
                 false,
                 16_384,
+                Vec::new(),
                 |_| {},
             );
             let wrote_yaml = match res {
@@ -8292,6 +8306,7 @@ mod tests {
             &mut pend,
             true,
             16_384,
+            Vec::new(),
             None,
         );
         buf.close();
@@ -8413,6 +8428,7 @@ mod tests {
             &mut pend,
             false,
             16_384,
+            Vec::new(),
             None,
         );
         TEST_W2_BLOCK_DELAY_MS.with(|c| c.set(0));
@@ -8514,6 +8530,7 @@ mod tests {
             &mut pend,
             false,
             16_384,
+            Vec::new(),
             None,
         );
         assert!(

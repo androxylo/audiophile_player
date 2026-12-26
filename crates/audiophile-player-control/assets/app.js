@@ -82,6 +82,7 @@
     return (Number.isInteger(k) ? String(k) : k.toFixed(1).replace(/\.0$/, "")) + " kHz";
   }
   function numOrNull(v) { return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null; }
+  function finiteNum(v) { return typeof v === "number" && Number.isFinite(v) ? v : null; }
   function baseName(p) { const parts = String(p || "").split(/[\\/]+/).filter(Boolean); return parts.length ? parts[parts.length - 1] : String(p || ""); }
   function stripExt(name) { return name.replace(/\.(flac|wav|aiff?|dsf|dff|mp3|m4a|alac|ogg|opus)$/i, ""); }
   function normPath(p) { return String(p || "").replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase(); }
@@ -529,7 +530,7 @@
   }
 
   // ---------------------------------------------------------------- render: status
-  function trackKey(s) { return (s && s.current_track) || ""; }
+  function trackKey(s) { return (s && (s.current_track || (!s.is_playing && s.paused_track))) || ""; }
   function paintArt(node, seed, label) {
     const hue = hashHue(seed || "audiophile");
     node.style.setProperty("--h1", String(hue));
@@ -541,12 +542,37 @@
     st.status = s;
     const playing = Boolean(s.is_playing);
     const live = parseTrack(s.current_track);
+    const pausedRaw = !playing && typeof s.paused_track === "string" && s.paused_track ? parseTrack(s.paused_track) : null;
     if (live && playing) st.lastPlayed = live;
-    // The server clears current_track on pause; keep showing what was playing (client-side memory).
-    const track = live || (!playing ? st.lastPlayed : null);
-    const fmt = parseFormat(s.current_format);
+    else if (pausedRaw) st.lastPlayed = pausedRaw;
+    // Prefer server paused_track when paused so reloads keep showing the paused track & metadata.
+    const baseTrack = live || pausedRaw || (!playing ? st.lastPlayed : null);
+    const meta = s.current_meta && typeof s.current_meta === "object" ? s.current_meta : null;
+    const track = baseTrack
+      ? {
+          title: (meta && typeof meta.title === "string" && meta.title.trim()) ? meta.title.trim() : baseTrack.title,
+          number: (meta && Number.isInteger(meta.track_no) && meta.track_no > 0) ? String(meta.track_no) : baseTrack.number,
+          album: (meta && typeof meta.album === "string" && meta.album.trim()) ? meta.album.trim() : baseTrack.album,
+          artist: (meta && typeof meta.artist === "string" && meta.artist.trim()) ? meta.artist.trim() : baseTrack.artist,
+          year: (meta && Number.isInteger(meta.year) && meta.year > 0) ? meta.year : null,
+        }
+      : null;
+    const parsedFmt = parseFormat(s.current_format);
+    const sf = s.format && typeof s.format === "object" ? s.format : null;
+    const fmt = (sf && numOrNull(sf.src_bits) && numOrNull(sf.src_rate) && numOrNull(sf.out_rate))
+      ? {
+          bits: Number(sf.src_bits),
+          srcRate: Number(sf.src_rate),
+          internalRate: Number(sf.internal_rate || sf.out_rate),
+          outRate: Number(sf.out_rate),
+          filter: (typeof sf.filter === "string" && sf.filter.trim()) ? sf.filter.trim() : (parsedFmt ? parsedFmt.filter : ""),
+          wire: (typeof sf.wire === "string" && sf.wire.trim()) ? sf.wire.trim() : (parsedFmt ? parsedFmt.wire : null),
+          mode: parsedFmt ? parsedFmt.mode : null,
+        }
+      : parsedFmt;
     const opts = s.effective_options && typeof s.effective_options === "object" ? s.effective_options : {};
     const state = playing ? "playing" : track ? "paused" : "idle";
+    const resumePos = numOrNull(s.resume_position_s);
 
     // Header / title area
     el.npArt.parentElement.dataset.playing = String(playing);
@@ -554,8 +580,12 @@
     setText(el.npState, state === "playing" ? (MODE_PLAIN[s.mode] || "Playing") : state === "paused" ? "Paused — DAC free for other apps" : "Ready");
     if (track) {
       setText(el.npTitle, track.title);
-      const sub = [track.artist, track.album].filter(Boolean).join(" · ");
-      setText(el.npSub, playing ? sub : (sub ? sub + " · " : "") + "Press play to hear it again from the start.");
+      const albumPart = track.album ? (track.year ? `${track.album} (${track.year})` : track.album) : null;
+      const sub = [track.artist, albumPart].filter(Boolean).join(" · ");
+      const resumeHint = (resumePos !== null && resumePos >= 0.5)
+        ? `Press play to continue from ${fmtTime(resumePos)}.`
+        : "Press play to hear it again from the start.";
+      setText(el.npSub, playing ? sub : (sub ? sub + " · " : "") + resumeHint);
     } else {
       setText(el.npTitle, "Nothing playing");
       setText(el.npSub, "Pick something in your Library, or press Shuffle below.");
@@ -615,13 +645,19 @@
     setText(el.spProc, fmt ? (fmt.outRate !== fmt.srcRate ? `Upsampled to ${fmtRate(fmt.outRate)} with 64-bit precision` : "64-bit precision, no rate change") + (st.prefs.tech && fmt.filter ? ` · ${fmt.filter}` : "") : "—");
     setText(el.spOut, s.dac ? `${s.dac}${fmt && fmt.wire && st.prefs.tech ? " · " + fmt.wire : ""}` : "—");
 
-    // Meter
-    const peak = parsePeak(s.current_peak);
+    // Meter (prefer numeric status.peak with signed dBFS values; fall back to parsing current_peak)
+    const sp = s.peak && typeof s.peak === "object" ? s.peak : null;
+    const spTrack = sp ? finiteNum(sp.dbfs) : null;
+    const spLive = sp ? finiteNum(sp.live_dbfs) : null;
+    const peak = (spTrack !== null || spLive !== null)
+      ? { track: spTrack !== null ? spTrack : spLive, live: spLive }
+      : parsePeak(s.current_peak);
+    const peakSrcLabel = (sp && typeof sp.source === "string" && sp.source) ? sp.source : s.peak_source;
     const level = peak ? (peak.live !== null && playing ? peak.live : peak.track) : null;
     el.meterFill.style.width = level === null ? "0%" : Math.max(0, Math.min(100, ((level + 30) / 30) * 100)).toFixed(1) + "%";
     if (!peak) setText(el.levelText, playing ? "Measuring…" : "Shown while music is playing.");
     else if (peak.track > 0) setText(el.levelText, `This track's loudest moment would go ${peak.track.toFixed(1)} dB over the maximum, so the player turns it down just enough to keep it clean.`);
-    else setText(el.levelText, `Loudest moment: ${Math.abs(peak.track).toFixed(1)} dB below maximum — no distortion.` + (st.prefs.tech && s.peak_source ? ` (${s.peak_source})` : ""));
+    else setText(el.levelText, `Loudest moment: ${Math.abs(peak.track).toFixed(1)} dB below maximum — no distortion.` + (st.prefs.tech && peakSrcLabel ? ` (${peakSrcLabel})` : ""));
 
     // Engine state (waiting for DAC, restarting, …) and updates
     const eng = renderEngine(s);
@@ -835,7 +871,14 @@
       const t = parseFileName(f.name);
       const isNow = nowNorm && dirNorm && nowNorm === dirNorm + "/" + f.name.toLowerCase();
       rows.push(h("li", { class: "lib-row file" + (isNow ? " playing" : ""), "data-name": f.name.toLowerCase() },
-        h("button", { type: "button", class: "lib-main", "aria-label": `Play ${t.title}`, onclick: (e) => { if (!engineGuard()) act(e.currentTarget, () => post("/api/v1/play-file", { file_token: f.token }), `Playing “${t.title}”`); } },
+        h("button", { type: "button", class: "lib-main", "aria-label": `Play ${t.title}`, onclick: (e) => {
+          if (engineGuard()) return;
+          if (st.features.queue && st.dirToken) {
+            act(e.currentTarget, () => post("/api/v1/play", { order: "sequential", dir_token: st.dirToken, start_file_token: f.token }), `Playing from “${t.title}”`);
+          } else {
+            act(e.currentTarget, () => post("/api/v1/play-file", { file_token: f.token }), `Playing “${t.title}”`);
+          }
+        } },
           h("span", { class: "lib-ico" }, isNow ? icon("note") : (t.number || String(idx + 1))), h("span", { class: "lib-name", text: t.title }), icon("play", "chev"))));
     });
     el.libList.replaceChildren(...rows);
@@ -901,8 +944,10 @@
     const slice = items.slice(start, start + 8);
     setText(el.queueMeta, data.order === "random" ? "Shuffled" : data.order === "sequential" ? "In order" : "");
     el.queueList.replaceChildren(...slice.map((it, i) => {
-      const t = parseFileName(it.name);
-      return h("li", { "aria-current": start + i === cur ? "true" : null }, h("span", { class: "lib-name", text: t.title }));
+      const t = (typeof it.title === "string" && it.title.trim()) ? it.title.trim() : parseFileName(it.name).title;
+      const artist = (typeof it.artist === "string" && it.artist.trim()) ? it.artist.trim() : "";
+      return h("li", { "aria-current": start + i === cur ? "true" : null },
+        h("span", { class: "lib-name" }, t, artist ? h("span", { class: "muted", text: " · " + artist }) : null));
     }));
   }
   // ---------------------------------------------------------------- settings (editable, ap.settings/2)
@@ -1999,8 +2044,27 @@
           const files = filesUnder(dir);
           if (!files.length) throw new ApiError(403, "path_rejected", "forbidden folder: no FLAC files");
           order = body.order === "sequential" ? "sequential" : "random"; mode = order === "random" ? "Play Random" : "Play Sequential";
-          list = order === "random" ? shuffle(files.slice()) : files.slice(); s.active_folder = dir; log(`play ${order} ${dir}`);
-          startTrack(0); return { schema: "ap.action/1", ok: true, action: "play", order, folder: dir };
+          let startIdx = 0;
+          if (body.start_file_token) {
+            const targetPath = untok(body.start_file_token);
+            const matchIdx = files.findIndex((f) => f.path.toLowerCase() === targetPath.toLowerCase());
+            if (matchIdx >= 0) {
+              if (order === "random") {
+                const chosenFile = files[matchIdx];
+                const rest = files.filter((_, i) => i !== matchIdx);
+                list = [chosenFile].concat(shuffle(rest));
+              } else {
+                list = files.slice();
+                startIdx = matchIdx;
+              }
+            } else {
+              list = order === "random" ? shuffle(files.slice()) : files.slice();
+            }
+          } else {
+            list = order === "random" ? shuffle(files.slice()) : files.slice();
+          }
+          s.active_folder = dir; log(`play ${order} ${dir}`);
+          startTrack(startIdx); return { schema: "ap.action/1", ok: true, action: "play", order, folder: dir };
         }
         case "POST /api/v1/play-file": {
           requireRunning();

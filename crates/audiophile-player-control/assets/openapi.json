@@ -47,6 +47,82 @@
         }
       }
     },
+    "/api/v1/queue": {
+      "get": {
+        "operationId": "get_queue",
+        "summary": "Get the active track and upcoming queue items",
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of queue items to return (1..=100, default 10).",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Upcoming queue snapshot (ap.queue/1).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QueueResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/v1/art/current": {
+      "get": {
+        "operationId": "get_current_art",
+        "summary": "Get embedded JPEG/PNG album art for the current or paused local FLAC track",
+        "responses": {
+          "200": {
+            "description": "Embedded album art bytes (magic-byte sniffed, max 2 MiB).",
+            "content": {
+              "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+              "image/png": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "204": { "description": "No embedded JPEG/PNG artwork available." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
+    "/api/v1/art": {
+      "get": {
+        "operationId": "get_art",
+        "summary": "Get embedded JPEG/PNG album art for a file token or the current track",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "required": false,
+            "description": "Opaque file token within the allowed music root. Omit for current track.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Embedded album art bytes (magic-byte sniffed, max 2 MiB).",
+            "content": {
+              "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+              "image/png": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "204": { "description": "No embedded JPEG/PNG artwork available." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/StorageBusy" }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "operationId": "stream_events",
@@ -629,10 +705,30 @@
           "output_backend": { "type": "string" },
           "active_folder": { "type": "string" },
           "current_track": { "type": ["string", "null"] },
+          "current_meta": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/TrackMeta" },
+              { "type": "null" }
+            ]
+          },
           "current_format": { "type": ["string", "null"] },
+          "format": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/FormatInfo" },
+              { "type": "null" }
+            ]
+          },
           "current_decision": { "type": ["string", "null"] },
           "current_peak": { "type": ["string", "null"] },
+          "peak": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/PeakInfo" },
+              { "type": "null" }
+            ]
+          },
           "peak_source": { "type": ["string", "null"] },
+          "paused_track": { "type": ["string", "null"] },
+          "resume_position_s": { "type": ["number", "null"], "minimum": 0 },
           "position_s": { "type": ["number", "null"], "minimum": 0 },
           "duration_s": { "type": ["number", "null"], "minimum": 0 },
           "restart_pending": { "type": "boolean" },
@@ -644,6 +740,65 @@
           },
           "engine": { "$ref": "#/components/schemas/EngineStatusInfo" },
           "network_warning": { "type": ["string", "null"] }
+        }
+      },
+      "TrackMeta": {
+        "type": "object",
+        "required": ["title", "artist", "album", "track_no", "year"],
+        "properties": {
+          "title": { "type": ["string", "null"] },
+          "artist": { "type": ["string", "null"] },
+          "album": { "type": ["string", "null"] },
+          "track_no": { "type": ["integer", "null"], "minimum": 1 },
+          "year": { "type": ["integer", "null"], "minimum": 1900 }
+        }
+      },
+      "FormatInfo": {
+        "type": "object",
+        "required": ["src_bits", "src_rate", "internal_rate", "out_rate", "out_bits", "output", "exclusive", "filter", "wire"],
+        "properties": {
+          "src_bits": { "type": "integer", "minimum": 1 },
+          "src_rate": { "type": "integer", "minimum": 1 },
+          "internal_rate": { "type": "integer", "minimum": 1 },
+          "out_rate": { "type": "integer", "minimum": 1 },
+          "out_bits": { "type": "integer", "minimum": 1 },
+          "output": { "type": "string" },
+          "exclusive": { "type": "boolean" },
+          "filter": { "type": ["string", "null"] },
+          "wire": { "type": ["string", "null"] }
+        }
+      },
+      "PeakInfo": {
+        "type": "object",
+        "required": ["dbfs", "live_dbfs", "source"],
+        "properties": {
+          "dbfs": { "type": ["number", "null"] },
+          "live_dbfs": { "type": ["number", "null"] },
+          "source": { "type": ["string", "null"] }
+        }
+      },
+      "QueueItem": {
+        "type": "object",
+        "required": ["token", "name", "title", "artist"],
+        "properties": {
+          "token": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": ["string", "null"] },
+          "artist": { "type": ["string", "null"] }
+        }
+      },
+      "QueueResponse": {
+        "type": "object",
+        "required": ["schema", "order", "folder", "current_index", "items"],
+        "properties": {
+          "schema": { "type": "string", "const": "ap.queue/1" },
+          "order": { "type": "string" },
+          "folder": { "type": ["string", "null"] },
+          "current_index": { "type": "integer" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/QueueItem" }
+          }
         }
       },
       "EngineStatusInfo": {
@@ -864,7 +1019,7 @@
       },
       "PlayRequest": {
         "type": "object",
-        "description": "Provide either 'dir_token' or 'folder', not both. Omit both to play the active folder.",
+        "description": "Provide either 'dir_token' or 'folder', not both. Omit both to play the active folder. Optionally supply 'start_file_token' to start playing from that track.",
         "properties": {
           "order": {
             "type": "string",
@@ -872,7 +1027,8 @@
             "default": "random"
           },
           "dir_token": { "type": "string" },
-          "folder": { "type": "string" }
+          "folder": { "type": "string" },
+          "start_file_token": { "type": "string" }
         }
       },
       "PlayFileRequest": {

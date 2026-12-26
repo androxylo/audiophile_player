@@ -68,6 +68,14 @@ impl PhaseTagOverride {
 /// Strict per-track metadata extracted from FLAC `VORBIS_COMMENT` and `CUESHEET` blocks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackMetadata {
+    /// Display title from `TITLE` tag.
+    pub title: Option<String>,
+    /// Display artist from `ARTIST` tag (falling back to `ALBUMARTIST` / `ALBUM ARTIST`).
+    pub artist: Option<String>,
+    /// Display album title from `ALBUM` tag.
+    pub album: Option<String>,
+    /// Parsed track number from `TRACKNUMBER` (supports `"03/12"` -> `Some(3)`, range `1..=9999`).
+    pub track_no: Option<u32>,
     /// Cleaned raw genre strings (split on `;`, repeatable `GENRE` tags preserved).
     pub genres: Vec<String>,
     /// Normalized genre bucket for Rule G (`Unknown` / `Ambiguous` when unclear).
@@ -472,6 +480,8 @@ pub fn parse_sample_rate_tag_hz(raw: &str) -> Option<u32> {
 /// Strictly parse extended Vorbis comment fields (`NAME=value`) into [`TrackMetadata`].
 pub fn parse_track_metadata_fields(fields: &[String]) -> TrackMetadata {
     let mut meta = TrackMetadata::default();
+    let mut artist_tag: Option<String> = None;
+    let mut album_artist_tag: Option<String> = None;
     let mut orig_year: Option<u16> = None;
     let mut date_year: Option<u16> = None;
 
@@ -502,6 +512,38 @@ pub fn parse_track_metadata_fields(fields: &[String]) -> TrackMetadata {
             continue;
         }
         match key.as_str() {
+            "TITLE" => {
+                if meta.title.is_none() {
+                    meta.title = Some(val.to_string());
+                }
+            }
+            "ARTIST" => {
+                if artist_tag.is_none() {
+                    artist_tag = Some(val.to_string());
+                }
+            }
+            "ALBUMARTIST" | "ALBUM ARTIST" => {
+                if album_artist_tag.is_none() {
+                    album_artist_tag = Some(val.to_string());
+                }
+            }
+            "ALBUM" => {
+                if meta.album.is_none() {
+                    meta.album = Some(val.to_string());
+                }
+            }
+            "TRACKNUMBER" => {
+                if meta.track_no.is_none() {
+                    let head = val.split('/').next().unwrap_or(val).trim();
+                    let digits: String = head.chars().take_while(char::is_ascii_digit).collect();
+                    if !digits.is_empty()
+                        && let Ok(n) = digits.parse::<u32>()
+                        && (1..=9999).contains(&n)
+                    {
+                        meta.track_no = Some(n);
+                    }
+                }
+            }
             "GENRE" => {
                 for part in val.split(';') {
                     let trimmed = part.trim();
@@ -570,6 +612,7 @@ pub fn parse_track_metadata_fields(fields: &[String]) -> TrackMetadata {
         }
     }
 
+    meta.artist = artist_tag.or(album_artist_tag);
     meta.original_year = orig_year.or(date_year);
     meta.genre_class = resolve_genre_class(&meta.genres, meta.has_classical_credits);
     meta
@@ -697,6 +740,37 @@ mod tests {
                 expected,
                 "genre token {tok:?} misclassified"
             );
+        }
+    }
+
+    #[test]
+    fn parses_display_tags_with_album_artist_fallback_and_track_number() {
+        let fields = vec![
+            "TITLE=So What".to_string(),
+            "ALBUMARTIST=Miles Davis Quintet".to_string(),
+            "ALBUM=Kind of Blue".to_string(),
+            "TRACKNUMBER=03/12".to_string(),
+            "ORIGINALDATE=1959-08-17".to_string(),
+        ];
+        let meta = parse_track_metadata_fields(&fields);
+        assert_eq!(meta.title.as_deref(), Some("So What"));
+        assert_eq!(meta.artist.as_deref(), Some("Miles Davis Quintet"));
+        assert_eq!(meta.album.as_deref(), Some("Kind of Blue"));
+        assert_eq!(meta.track_no, Some(3));
+        assert_eq!(meta.original_year, Some(1959));
+
+        // Explicit ARTIST wins over ALBUMARTIST; single-digit TRACKNUMBER parses; 0/abc rejected.
+        let with_artist = parse_track_metadata_fields(&[
+            "ALBUMARTIST=Various Artists".to_string(),
+            "ARTIST=Bill Evans".to_string(),
+            "TRACKNUMBER=7".to_string(),
+        ]);
+        assert_eq!(with_artist.artist.as_deref(), Some("Bill Evans"));
+        assert_eq!(with_artist.track_no, Some(7));
+
+        for bad_num in ["0", "0/10", "abc", "10000"] {
+            let m = parse_track_metadata_fields(&[format!("TRACKNUMBER={bad_num}")]);
+            assert_eq!(m.track_no, None, "expected None for TRACKNUMBER={bad_num}");
         }
     }
 }
