@@ -116,7 +116,7 @@ dir = 'C:\Program Files\EqualizerAPO\config'   # newest matching stereo .wav is 
 
 3. `audiophile-player restart`. The startup log confirms which file was picked, and why any others were skipped.
 
-To compare with room correction off for one session: `audiophile-player restart --no-conv`. To bypass it without deleting the paths: `config set convolution.enabled false`. How the convolution works: [Sound Engine → REW](SOUND_ENGINE.md#rew-room-correction).
+To compare with room correction off for one session: `audiophile-player restart --no-conv`. To bypass it without deleting the paths: `config set convolution.enabled false`. How the convolution works: [Sound Engine → Room correction](SOUND_ENGINE.md#room-correction).
 
 ---
 
@@ -321,7 +321,7 @@ crates/
   audiophile-player-core/            config, headroom, FLAC metadata, track DB, filter DB
   audiophile-player-stream-protocol/ shared no_std kernel/user IOCTL ABI for exclusive capture
   audiophile-player-source/          FLAC decoding, HTTP streams, exclusive kernel stream capture
-  audiophile-player-dsp/             upsampling, analysis, REW convolution, last-stage downsampler, quantizer
+  audiophile-player-dsp/             upsampling, analysis, convolution, last-stage downsampler, quantizer
   audiophile-player-output-win/      WASAPI Exclusive / push and WDM-KS WaveRT output (Windows)
   audiophile-player-capture/         calibrated WASAPI microphone capture (room measurement)
   audiophile-player-upnp/            UPnP / DLNA renderer

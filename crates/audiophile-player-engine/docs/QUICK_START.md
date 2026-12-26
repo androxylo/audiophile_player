@@ -6,7 +6,8 @@ This page takes you from a bare Windows PC to music playing, and then shows how 
 
 ```mermaid
 flowchart TB
-    START(["🖥️ Windows 10/11 x64<br/>+ USB DAC"]):::s
+    START(["🖥️ Windows 10 (22H2) / 11 x64<br/>+ USB DAC"]):::s
+    START --> SETUP["⭐ Setup exe (recommended)<br/>Start menu · tray · firewall"]:::ok
     START --> A1["1️⃣ Path A · paste one line<br/>(builds from source)"]:::a
     START --> B["2️⃣ Path B · ask a free AI agent"]:::b
     START --> A3["3️⃣ Path A3 · prebuilt binary<br/>(SHA-256 + attestation)"]:::w
@@ -27,17 +28,17 @@ flowchart TB
 ```
 
 > [!TIP]
-> **Already have Rust?** Skip the installer: `cargo install audiophile-player --locked` (details in [A5](#a5-from-cratesio-rust-developers); Windows 10/11 x64, MSVC toolchain, Rust 1.88+).
+> **Already have Rust?** Skip the installer: `cargo install audiophile-player --locked` (details in [A5](#a5-from-cratesio-rust-developers); Windows 10 (22H2) / 11 x64, MSVC toolchain, Rust 1.88+).
 
 **Contents:** [Installed with Setup](#installed-with-setup-windows-1011-x64) · [Before you start](#before-you-start) · [Path A: do it yourself (no Setup exe)](#path-a-do-it-yourself) · [First run](#first-run) · [Path B: let a free AI do it](#path-b-let-a-free-ai-do-it) · [Controlling the player through MCP](#controlling-the-player-through-mcp) · [Everyday commands without AI](#everyday-commands-without-ai) · [Updating](#updating) · [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) · [FAQ](#faq)
 
 ---
 
-## Installed with Setup (Windows 10/11 x64)
+## Installed with Setup (Windows 10 22H2 / 11 x64)
 
 Starting with **v0.6.0**, releases ship `audiophile-player-setup-vX.Y.Z-win-x64.exe` alongside the permanent no-Setup options (portable zip, `bootstrap.ps1`, and `cargo install`).
 
-1. **Download and run** [`audiophile-player-setup-win-x64.exe`](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe) from [Releases](https://github.com/androxylo/audiophile_player/releases). Because the installer is not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway** (check the release checksum in [SECURITY.md](../SECURITY.md) first if you like). On clean Windows 11 22H2+ PCs with **Smart App Control** turned on, unsigned installers may be blocked with no Run-anyway button — use the [source build](#a1-one-line-recommended) below instead.
+1. **Download and run** [`audiophile-player-setup-win-x64.exe`](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe) from [Releases](https://github.com/androxylo/audiophile_player/releases). Because the installer is not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"* — click **More info → Run anyway** (check the release checksum in [SECURITY.md](../SECURITY.md) first if you like). On Windows 11 with **Smart App Control** set to **On**, unsigned executables are blocked with no Run-anyway button (including executables compiled from source) — see [Windows warnings (unsigned app)](../README.md#windows-warnings-unsigned-app).
 2. **Choose your music folder** (defaults to your Windows **Music** folder, including OneDrive-redirected folders; strictly read-only) and **your DAC** (defaults to **Automatic**; click **Refresh list** if you plugged it in after starting Setup).
 3. Optional: tick **Desktop shortcut** or **Start with Windows** (both off by default). The opt-in kernel driver is **never** included in Setup.
 4. On completion, **Audiophile Player** starts in the **Windows system tray** with no console window and opens the Web UI in your browser.
@@ -433,7 +434,7 @@ Then type one of these prompts (edit the parts in *italics* for your setup):
 
 > **Something's wrong:** "Audiophile Player is installed in %LOCALAPPDATA%\AudiophilePlayer. Run `doctor --json` and `devices --json`, explain what's wrong in plain words, and fix only what they report."
 
-> **Room correction:** "Set up REW room correction for Audiophile Player. My exported 352.8 and 384 kHz stereo WAV files are in *D:\REW*."
+> **Room correction:** "Set up convolution room correction for Audiophile Player. My exported 352.8 and 384 kHz stereo WAV files are in *D:\RoomFilters*."
 
 Using Claude Code or another MCP client instead? Register the server as shown in the [MCP fast track](#fast-track-register-the-server-with-your-agent).
 
@@ -690,7 +691,8 @@ These are the files the repository ships:
 | **Windows Setup** | Click **Update now** in the Web UI banner when notified (Minisign 2.x verified; approves UAC once and keeps your settings), run `audiophile-player update --install`, or download and run the new Setup exe directly (no manual `stop` needed) |
 | **Portable zip** (writable folder) | Click **Update now** in the Web UI banner (swaps the binary atomically with automatic rollback), or download and unpack the new zip |
 | **cargo-binstall** | `cargo binstall audiophile-player` |
-| **winget / Scoop** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` or `scoop update audiophile-player` |
+| **Scoop** | `scoop update audiophile-player` (quit the tray or run `audiophile-player stop` first) |
+| **winget** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` |
 | A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
 | A5 (crates.io) | `cargo install audiophile-player --locked --force` |

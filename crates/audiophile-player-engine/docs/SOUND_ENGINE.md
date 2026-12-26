@@ -10,7 +10,7 @@ This page assumes you already know the vocabulary: poly-sinc, apodizing, closed-
 
 | Choice | Why |
 |---|---|
-| **8fS main pipeline** (352.8 kHz for the 44.1 kHz family, 384 kHz for the 48 kHz family) | Upsampling, de-emphasis and REW convolution always run at 8fS, whatever the DAC. On a 352.8 / 384 kHz DAC the output is native 8fS. On a slower DAC, one pure-f64 downsampler runs at the very last stage, right before the single quantizer ([details](#lower-rate-dacs-below-8fs)) |
+| **8fS main pipeline** (352.8 kHz for the 44.1 kHz family, 384 kHz for the 48 kHz family) | Upsampling, de-emphasis and convolution always run at 8fS, whatever the DAC. On a 352.8 / 384 kHz DAC the output is native 8fS. On a slower DAC, one pure-f64 downsampler runs at the very last stage, right before the single quantizer ([details](#lower-rate-dacs-below-8fs)) |
 | **f64 from decoder to quantizer** | Rounding happens once, at the end, with dither |
 | **≤ 4M taps** | No credible evidence of audible benefit beyond that, and it bounds memory |
 | **No volume, no EQ, no effects** | Gain is used only to prevent clipping. Room correction is your REW filter, nothing else |
@@ -184,7 +184,7 @@ flowchart TD
 
 ---
 
-## REW room correction
+## Room correction
 
 ```mermaid
 flowchart LR
