@@ -452,13 +452,13 @@ impl TrackAnalyzer {
                         &mut self.fft_scratch,
                     )
                     .is_ok()
-                {
-                    let inv_norm = 2.0 / self.hann_power_norm;
-                    for (acc, c) in self.psd_sum.iter_mut().zip(self.fft_spec.iter()) {
-                        *acc += (c.re * c.re + c.im * c.im) * inv_norm;
-                    }
-                    self.psd_frames += 1;
+            {
+                let inv_norm = 2.0 / self.hann_power_norm;
+                for (acc, c) in self.psd_sum.iter_mut().zip(self.fft_spec.iter()) {
+                    *acc += (c.re * c.re + c.im * c.im) * inv_norm;
                 }
+                self.psd_frames += 1;
+            }
             off_h += hop_h;
         }
         if off_h > 0 {

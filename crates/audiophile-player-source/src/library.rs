@@ -108,12 +108,16 @@ fn is_excluded_entry_name(name: &str) -> bool {
 /// (`\\server\share\...`) or a Windows mapped network drive (`GetDriveTypeW == DRIVE_REMOTE`,
 /// cached per drive letter so hot directory walks do zero extra syscalls) (Review #5 #23).
 pub fn is_remote_network_dir(dir: &Path) -> bool {
-    if extract_unc_share(dir).is_some() {
-        return true;
+    #[cfg(not(windows))]
+    {
+        extract_unc_share(dir).is_some()
     }
 
     #[cfg(windows)]
     {
+        if extract_unc_share(dir).is_some() {
+            return true;
+        }
         if let Some(Component::Prefix(p)) = dir.components().next() {
             let drive_byte = match p.kind() {
                 Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
@@ -123,9 +127,10 @@ pub fn is_remote_network_dir(dir: &Path) -> bool {
                 static DRIVE_REMOTE_CACHE: OnceLock<Mutex<HashMap<u8, bool>>> = OnceLock::new();
                 let cache = DRIVE_REMOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(guard) = cache.lock()
-                    && let Some(&is_remote) = guard.get(&d) {
-                        return is_remote;
-                    }
+                    && let Some(&is_remote) = guard.get(&d)
+                {
+                    return is_remote;
+                }
                 const DRIVE_REMOTE: u32 = 4;
                 unsafe extern "system" {
                     fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
@@ -138,9 +143,8 @@ pub fn is_remote_network_dir(dir: &Path) -> bool {
                 return is_remote;
             }
         }
+        false
     }
-
-    false
 }
 
 /// Returns `true` if a `DirEntry` should be skipped due to name or Windows `HIDDEN`/`SYSTEM`
@@ -247,14 +251,8 @@ fn consume_ascii_digits(
 /// Compare two paths by `file_name()` in case-insensitive natural order, falling back to full
 /// OS path order as a final deterministic tiebreaker.
 pub fn natural_path_cmp(a: &Path, b: &Path) -> CmpOrdering {
-    let na = a
-        .file_name()
-        .unwrap_or(a.as_os_str())
-        .to_string_lossy();
-    let nb = b
-        .file_name()
-        .unwrap_or(b.as_os_str())
-        .to_string_lossy();
+    let na = a.file_name().unwrap_or(a.as_os_str()).to_string_lossy();
+    let nb = b.file_name().unwrap_or(b.as_os_str()).to_string_lossy();
     natural_str_cmp(&na, &nb).then_with(|| a.as_os_str().cmp(b.as_os_str()))
 }
 

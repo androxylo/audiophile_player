@@ -376,10 +376,9 @@ pub fn fuse_track_evidence(
 ) -> FusedTrackEvidence {
     let mut notices = Vec::new();
     let ignore_user = cached_wt.is_some_and(|c| c.ignore_user_overrides);
-    if !ignore_user
-        && let Some(c) = cached_wt {
-            notices.extend(c.user_warnings.iter().cloned());
-        }
+    if !ignore_user && let Some(c) = cached_wt {
+        notices.extend(c.user_warnings.iter().cloned());
+    }
     // Gate detector-result lookups on `results_current` so stale entries never mask fresh
     // W30 / whole-track analysis, while `peak_current` independently gates audio-identity-only
     // peak measurements (Issue #23 P1 / K5) and `cached_wt` still provides `user:` overrides.
@@ -393,73 +392,76 @@ pub fn fuse_track_evidence(
     let mut w30_peak_lower_bound_dbtp = None;
 
     if let Some(wt) = wt_peak
-        && let Some(wt_tp_db) = wt.true_peak_dbtp {
-            peak_meta = peak_meta.with_full_scan_true_peak_dbtp(wt_tp_db);
-            // Issue #23 §3.3 + Review #10 HP-12: E4 cached whole-track peak unconditionally wins;
-            // compare TruePeak tags against cached true peak, SamplePeak tags against cached
-            // sample peak, and skip album-peak-only tags.
-            if let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits)
-                && cp.source_tag != "REPLAYGAIN_ALBUM_PEAK" {
-                    let measured_opt = match cp.kind {
-                        PeakKind::TruePeak => Some((wt_tp_db, "cached true peak", "dBTP")),
-                        PeakKind::SamplePeak => wt
-                            .sample_peak
-                            .filter(|&s| s.is_finite() && s > 0.0)
-                            .map(|s| (20.0 * s.log10(), "cached sample peak", "dBFS")),
-                    };
-                    if let Some((measured_db, label, unit)) = measured_opt {
-                        let diff = (measured_db - cp.dbfs).abs();
-                        if diff > TAG_DISAGREEMENT_NOTICE_DB {
-                            let msg = format!(
-                                "stale ReplayGain tag ({}={:+.2} dBFS differs from {label} {:+.2} {unit} by {:.2} dB)",
-                                cp.source_tag, cp.dbfs, measured_db, diff
-                            );
-                            notices.push(msg);
-                        }
-                    }
+        && let Some(wt_tp_db) = wt.true_peak_dbtp
+    {
+        peak_meta = peak_meta.with_full_scan_true_peak_dbtp(wt_tp_db);
+        // Issue #23 §3.3 + Review #10 HP-12: E4 cached whole-track peak unconditionally wins;
+        // compare TruePeak tags against cached true peak, SamplePeak tags against cached
+        // sample peak, and skip album-peak-only tags.
+        if let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits)
+            && cp.source_tag != "REPLAYGAIN_ALBUM_PEAK"
+        {
+            let measured_opt = match cp.kind {
+                PeakKind::TruePeak => Some((wt_tp_db, "cached true peak", "dBTP")),
+                PeakKind::SamplePeak => wt
+                    .sample_peak
+                    .filter(|&s| s.is_finite() && s > 0.0)
+                    .map(|s| (20.0 * s.log10(), "cached sample peak", "dBFS")),
+            };
+            if let Some((measured_db, label, unit)) = measured_opt {
+                let diff = (measured_db - cp.dbfs).abs();
+                if diff > TAG_DISAGREEMENT_NOTICE_DB {
+                    let msg = format!(
+                        "stale ReplayGain tag ({}={:+.2} dBFS differs from {label} {:+.2} {unit} by {:.2} dB)",
+                        cp.source_tag, cp.dbfs, measured_db, diff
+                    );
+                    notices.push(msg);
                 }
+            }
         }
+    }
 
     // Disprove stale Vorbis peak tags if the 30 s window provably exceeds them.
     // Review #10 HP-20: condition ONLY on `full_scan_true_peak_linear.is_none()` so a cached
     // entry without an accurate true peak never skips W30 stale-tag validation.
     if peak_meta.full_scan_true_peak_linear.is_none()
         && let Some(w) = window
-            && let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits) {
-                let lb = if w.true_peak_dbtp.is_finite() {
-                    w.true_peak_dbtp.max(cp.dbfs)
-                } else {
-                    cp.dbfs
-                };
-                match cp.kind {
-                    PeakKind::SamplePeak => {
-                        if w.sample_peak_linear > cp.linear * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE) {
-                            stale_peak_tag_disproved = true;
-                            w30_peak_lower_bound_dbtp = Some(lb);
-                            let msg = format!(
-                                "stale peak tag ({}={:.4} linear < W30 sample peak {:.4}; W30 lower bound {:+.2} dBTP, falling back to -3 dB unknown)",
-                                cp.source_tag, cp.linear, w.sample_peak_linear, lb
-                            );
-                            notices.push(msg.clone());
-                            stale_peak_tag_detail = Some(msg);
-                            peak_meta = TrackPeakMetadata::default();
-                        }
-                    }
-                    PeakKind::TruePeak => {
-                        if w.true_peak_dbtp > cp.dbfs + STALE_TRUE_PEAK_TOLERANCE_DB {
-                            stale_peak_tag_disproved = true;
-                            w30_peak_lower_bound_dbtp = Some(lb);
-                            let msg = format!(
-                                "stale peak tag ({}={:+.2} dBTP < W30 true peak {:+.2} dBTP; W30 lower bound {:+.2} dBTP, falling back to -3 dB unknown)",
-                                cp.source_tag, cp.dbfs, w.true_peak_dbtp, lb
-                            );
-                            notices.push(msg.clone());
-                            stale_peak_tag_detail = Some(msg);
-                            peak_meta = TrackPeakMetadata::default();
-                        }
-                    }
+        && let Some(cp) = raw_peak_meta.classified_peak_for_bits(container_bits)
+    {
+        let lb = if w.true_peak_dbtp.is_finite() {
+            w.true_peak_dbtp.max(cp.dbfs)
+        } else {
+            cp.dbfs
+        };
+        match cp.kind {
+            PeakKind::SamplePeak => {
+                if w.sample_peak_linear > cp.linear * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE) {
+                    stale_peak_tag_disproved = true;
+                    w30_peak_lower_bound_dbtp = Some(lb);
+                    let msg = format!(
+                        "stale peak tag ({}={:.4} linear < W30 sample peak {:.4}; W30 lower bound {:+.2} dBTP, falling back to -3 dB unknown)",
+                        cp.source_tag, cp.linear, w.sample_peak_linear, lb
+                    );
+                    notices.push(msg.clone());
+                    stale_peak_tag_detail = Some(msg);
+                    peak_meta = TrackPeakMetadata::default();
                 }
             }
+            PeakKind::TruePeak => {
+                if w.true_peak_dbtp > cp.dbfs + STALE_TRUE_PEAK_TOLERANCE_DB {
+                    stale_peak_tag_disproved = true;
+                    w30_peak_lower_bound_dbtp = Some(lb);
+                    let msg = format!(
+                        "stale peak tag ({}={:+.2} dBTP < W30 true peak {:+.2} dBTP; W30 lower bound {:+.2} dBTP, falling back to -3 dB unknown)",
+                        cp.source_tag, cp.dbfs, w.true_peak_dbtp, lb
+                    );
+                    notices.push(msg.clone());
+                    stale_peak_tag_detail = Some(msg);
+                    peak_meta = TrackPeakMetadata::default();
+                }
+            }
+        }
+    }
 
     // --- User filter & phase overrides (`my-filters.yaml` > `AP_FILTER` / `AP_PHASE`, skipped in `suggested` mode) ---
     let (user_filter, user_filter_provenance) = if ignore_user {
@@ -473,13 +475,13 @@ pub fn fuse_track_evidence(
             .unwrap_or_else(|| format!("YAML user.filter={uf}"));
         if prov != UserFilterProvenance::Tag
             && let Some(ref tag_f) = track_meta.ap_filter
-                && !tag_f.eq_ignore_ascii_case(uf)
-                    && !notices.iter().any(|n| n.contains("wins over AP_FILTER"))
-                {
-                    notices.push(format!(
-                        "filter override conflict: {detail} wins over AP_FILTER='{tag_f}'"
-                    ));
-                }
+            && !tag_f.eq_ignore_ascii_case(uf)
+            && !notices.iter().any(|n| n.contains("wins over AP_FILTER"))
+        {
+            notices.push(format!(
+                "filter override conflict: {detail} wins over AP_FILTER='{tag_f}'"
+            ));
+        }
         (
             Some(Evidence::new(uf.clone(), EvidenceSource::User, detail)),
             Some(prov),
@@ -546,12 +548,14 @@ pub fn fuse_track_evidence(
         )
     } else {
         if let Some(w) = window
-            && w.pre_emphasis_shelf_suspected && track_meta.is_pre_emphasis_era_cd() {
-                notices.push(
+            && w.pre_emphasis_shelf_suspected
+            && track_meta.is_pre_emphasis_era_cd()
+        {
+            notices.push(
                     "bright HF shelf on 1982–1989 CD without CUESHEET flag; consider tagging AP_DEEMPHASIS=1 (not auto-applied)"
                         .to_string(),
                 );
-            }
+        }
         Evidence::new(false, EvidenceSource::Default, "no pre-emphasis flag")
     };
     if track_meta.cuesheet_mixed_emphasis {
@@ -788,11 +792,13 @@ pub fn fuse_track_evidence(
         .and_then(|c| c.effective_bits)
         .or_else(|| window.map(|w| w.effective_bits));
     if let Some(eb) = eff_bits
-        && eb > 0 && eb + 2 <= container_bits {
-            notices.push(format!(
-                "Rule B: {eb}-bit effective content in {container_bits}-bit container"
-            ));
-        }
+        && eb > 0
+        && eb + 2 <= container_bits
+    {
+        notices.push(format!(
+            "Rule B: {eb}-bit effective content in {container_bits}-bit container"
+        ));
+    }
 
     // --- Row 10: Lossy origin (report only) ---
     let w_lossy = window.is_some_and(|w| w.lossy_origin_suspected);

@@ -129,15 +129,19 @@ pub fn splitmix64(state: &mut u64) -> u64 {
 /// Deterministic seeded random chunk-size sequence (mixing tiny, medium, and large blocks)
 /// summing to `total_frames`.
 pub fn random_chunk_sizes(total_frames: usize, seed: u64) -> Vec<usize> {
-    let mut state = if seed == 0 { 0xA5A5_5A5A_1234_5678 } else { seed };
+    let mut state = if seed == 0 {
+        0xA5A5_5A5A_1234_5678
+    } else {
+        seed
+    };
     let mut chunks = Vec::new();
     let mut remaining = total_frames;
     while remaining > 0 {
         let r = splitmix64(&mut state);
         let size = match r % 3 {
-            0 => 1 + (r as usize % 37),           // tiny edge blocks
-            1 => 128 + (r as usize % 3_969),      // medium blocks (128..4096)
-            _ => 4_097 + (r as usize % 20_480),   // large blocks (4097..24576)
+            0 => 1 + (r as usize % 37),         // tiny edge blocks
+            1 => 128 + (r as usize % 3_969),    // medium blocks (128..4096)
+            _ => 4_097 + (r as usize % 20_480), // large blocks (4097..24576)
         };
         let take = size.min(remaining);
         chunks.push(take);
@@ -173,13 +177,7 @@ fn has_allowed_ext(path: &Path, exts: &[String]) -> bool {
     exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
 }
 
-fn walk_sorted(
-    dir: &Path,
-    exts: &[String],
-    max_bytes: u64,
-    out: &mut Vec<PathBuf>,
-    cap: usize,
-) {
+fn walk_sorted(dir: &Path, exts: &[String], max_bytes: u64, out: &mut Vec<PathBuf>, cap: usize) {
     if out.len() >= cap {
         return;
     }
@@ -208,10 +206,7 @@ fn walk_sorted(
         }
         if meta.is_dir() {
             walk_sorted(&path, exts, max_bytes, out, cap);
-        } else if meta.is_file()
-            && meta.len() <= max_bytes
-            && has_allowed_ext(&path, exts)
-        {
+        } else if meta.is_file() && meta.len() <= max_bytes && has_allowed_ext(&path, exts) {
             out.push(path);
         }
     }
@@ -301,7 +296,13 @@ pub fn corpus_with_limit(
         if is_remote_root(&root) && !allow_remote {
             continue;
         }
-        walk_sorted(&root, &allowed_exts, max_bytes, &mut candidates, MAX_WALK_CANDIDATES);
+        walk_sorted(
+            &root,
+            &allowed_exts,
+            max_bytes,
+            &mut candidates,
+            MAX_WALK_CANDIDATES,
+        );
         roots.push(root);
     }
 

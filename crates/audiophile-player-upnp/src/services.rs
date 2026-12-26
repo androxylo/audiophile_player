@@ -161,15 +161,20 @@ pub fn handle_av_transport_with_self_ip(
                     Err(_reason) => {
                         return SoapResponse::fault(
                             714,
-                            "Illegal MIME-type or unsupported URI scheme",
+                            "Unsupported URI scheme (only http:// and https:// audio streams are supported)",
                         );
                     }
                 };
-                if validate_stream_host_lexical_with_policy(&parsed.host, policy).is_err() {
-                    return SoapResponse::fault(
-                        714,
-                        "Illegal MIME-type or disallowed stream destination",
-                    );
+                if let Err(reason) = validate_stream_host_lexical_with_policy(&parsed.host, policy)
+                {
+                    eprintln!("  [upnp] {reason}");
+                    state.record_notice(reason.clone());
+                    let desc = if reason.contains("this PC's own address") {
+                        "Stream destination blocked: UPnP streams from this PC's own address are disallowed for security (play local files directly, or stream from a remote source)"
+                    } else {
+                        "Stream destination blocked: loopback, link-local, or disallowed address"
+                    };
+                    return SoapResponse::fault(714, desc);
                 }
             }
             state.set_av_transport_uri_with_self_ip(uri, meta, blocked_self_ip);
@@ -184,15 +189,20 @@ pub fn handle_av_transport_with_self_ip(
                     Err(_reason) => {
                         return SoapResponse::fault(
                             714,
-                            "Illegal MIME-type or unsupported URI scheme",
+                            "Unsupported URI scheme (only http:// and https:// audio streams are supported)",
                         );
                     }
                 };
-                if validate_stream_host_lexical_with_policy(&parsed.host, policy).is_err() {
-                    return SoapResponse::fault(
-                        714,
-                        "Illegal MIME-type or disallowed stream destination",
-                    );
+                if let Err(reason) = validate_stream_host_lexical_with_policy(&parsed.host, policy)
+                {
+                    eprintln!("  [upnp] {reason}");
+                    state.record_notice(reason.clone());
+                    let desc = if reason.contains("this PC's own address") {
+                        "Stream destination blocked: UPnP streams from this PC's own address are disallowed for security (play local files directly, or stream from a remote source)"
+                    } else {
+                        "Stream destination blocked: loopback, link-local, or disallowed address"
+                    };
+                    return SoapResponse::fault(714, desc);
                 }
             }
             state.set_next_av_transport_uri_with_self_ip(uri, meta, blocked_self_ip);

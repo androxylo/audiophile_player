@@ -2121,9 +2121,10 @@ impl RewConvolverFactory {
         {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&rate_hz)
-                && entry.key == key {
-                    return Ok(Arc::clone(&entry.ir));
-                }
+                && entry.key == key
+            {
+                return Ok(Arc::clone(&entry.ir));
+            }
         }
         {
             let failed = self.failed_cache.lock().unwrap_or_else(|e| e.into_inner());

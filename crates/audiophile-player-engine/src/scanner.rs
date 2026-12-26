@@ -779,15 +779,16 @@ fn scan_album_folder(
         album.recompute_header_detector_version(DETECTOR_VERSION);
         album.scanned_unix_s = now_unix_secs();
         if let Some(ref lk) = lock
-            && let Err(err) = filter_db.save_album_under_lock(&album, lk) {
-                out.report_lines.push((
-                    true,
-                    format!(
-                        "FAIL  {}:{}: failed saving album YAML: {err}",
-                        unit.root, unit.rel_folder
-                    ),
-                ));
-            }
+            && let Err(err) = filter_db.save_album_under_lock(&album, lk)
+        {
+            out.report_lines.push((
+                true,
+                format!(
+                    "FAIL  {}:{}: failed saving album YAML: {err}",
+                    unit.root, unit.rel_folder
+                ),
+            ));
+        }
     }
     drop(lock);
     out
@@ -857,21 +858,38 @@ fn scan_single_track_schema2(
     if !force
         && let Some(prev) = old_track
             .filter(|p| p.detector_version == DETECTOR_VERSION && p.has_accurate_source_peak())
-        {
-            let md5_matches = match (prev.md5.as_deref(), header_md5_hex.as_deref()) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                // Zero-MD5 FLACs store computed MD5 in `prev.md5` while header MD5 is None:
-                // accept on matching `(size, mtime ±2 s)`.
-                (_, None) => true,
-                (None, Some(_)) => false,
-            };
-            if md5_matches && prev.matches_size_mtime(file_size, file_mtime) {
-                let post_chain_ready = if !measure_post_chain {
-                    true
-                } else {
-                    let base_wt =
-                        CachedWholeTrackEvidence::from_album_track_with_peak(prev, true, true);
-                    let sug_opt = resolve_machine_suggestion(
+    {
+        let md5_matches = match (prev.md5.as_deref(), header_md5_hex.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            // Zero-MD5 FLACs store computed MD5 in `prev.md5` while header MD5 is None:
+            // accept on matching `(size, mtime ±2 s)`.
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        if md5_matches && prev.matches_size_mtime(file_size, file_mtime) {
+            let post_chain_ready = if !measure_post_chain {
+                true
+            } else {
+                let base_wt =
+                    CachedWholeTrackEvidence::from_album_track_with_peak(prev, true, true);
+                let sug_opt = resolve_machine_suggestion(
+                    spec,
+                    false,
+                    Some(prev.seconds),
+                    &raw_peak_meta,
+                    &track_meta,
+                    None,
+                    &base_wt,
+                    policy,
+                    genre_rules,
+                    true,
+                )
+                .ok();
+                if let Some(sug_sel) = sug_opt {
+                    let default_uf = UserFiltersFile::default();
+                    let uf_ref = user_filters.unwrap_or(&default_uf);
+                    let ov = uf_ref.resolve_for_track(root, rel_folder, file_name, &track_meta);
+                    let active_sel = resolve_active_selection(
                         spec,
                         false,
                         Some(prev.seconds),
@@ -879,101 +897,84 @@ fn scan_single_track_schema2(
                         &track_meta,
                         None,
                         &base_wt,
+                        Some(&ov),
+                        FilterMode::Mine,
                         policy,
                         genre_rules,
                         true,
                     )
-                    .ok();
-                    if let Some(sug_sel) = sug_opt {
-                        let default_uf = UserFiltersFile::default();
-                        let uf_ref = user_filters.unwrap_or(&default_uf);
-                        let ov = uf_ref.resolve_for_track(root, rel_folder, file_name, &track_meta);
-                        let active_sel = resolve_active_selection(
-                            spec,
-                            false,
-                            Some(prev.seconds),
-                            &raw_peak_meta,
-                            &track_meta,
-                            None,
-                            &base_wt,
-                            Some(&ov),
-                            FilterMode::Mine,
-                            policy,
-                            genre_rules,
-                            true,
-                        )
-                        .unwrap_or_else(|_| sug_sel.clone());
-                        let mut plans: Vec<&SelectedDspPlan> = vec![&active_sel.plan];
-                        if sug_sel.plan.filter != active_sel.plan.filter
-                            || sug_sel.plan.deemphasis != active_sel.plan.deemphasis
-                        {
-                            plans.push(&sug_sel.plan);
-                        }
-                        plans.into_iter().all(|p| {
-                            rew_factory
-                                .create_for_rate(p.target_rate_hz)
-                                .ok()
-                                .map(|c| {
-                                    build_post_chain_key(
-                                        p,
-                                        spec.sample_rate_hz,
-                                        p.target_rate_hz,
-                                        c.content_hash(),
-                                    )
-                                })
-                                .is_some_and(|k| prev.find_post_chain_peak(&k).is_some())
-                        })
-                    } else {
-                        false
+                    .unwrap_or_else(|_| sug_sel.clone());
+                    let mut plans: Vec<&SelectedDspPlan> = vec![&active_sel.plan];
+                    if sug_sel.plan.filter != active_sel.plan.filter
+                        || sug_sel.plan.deemphasis != active_sel.plan.deemphasis
+                    {
+                        plans.push(&sug_sel.plan);
                     }
-                };
-                if post_chain_ready {
-                    return SingleTrackResult::Skipped(format!(
-                        "SKIP  {file_name} (current v{DETECTOR_VERSION})"
-                    ));
+                    plans.into_iter().all(|p| {
+                        rew_factory
+                            .create_for_rate(p.target_rate_hz)
+                            .ok()
+                            .map(|c| {
+                                build_post_chain_key(
+                                    p,
+                                    spec.sample_rate_hz,
+                                    p.target_rate_hz,
+                                    c.content_hash(),
+                                )
+                            })
+                            .is_some_and(|k| prev.find_post_chain_peak(&k).is_some())
+                    })
+                } else {
+                    false
                 }
+            };
+            if post_chain_ready {
+                return SingleTrackResult::Skipped(format!(
+                    "SKIP  {file_name} (current v{DETECTOR_VERSION})"
+                ));
             }
-
-            // --- Fast Path 2: Metadata-only edit (MD5 unchanged, size/mtime changed) ---
-            if !measure_post_chain
-                && let (Some(a), Some(b)) = (prev.md5.as_deref(), header_md5_hex.as_deref())
-                    && a.eq_ignore_ascii_case(b) {
-                        let mut updated = prev.clone();
-                        updated.size = file_size;
-                        updated.mtime_unix_s = file_mtime;
-                        updated.head_hash = file_head_4k_hash(path);
-                        let base_wt = CachedWholeTrackEvidence::from_album_track(&updated, true);
-                        if let Ok(sel) = resolve_machine_suggestion(
-                            spec,
-                            false,
-                            Some(updated.seconds),
-                            &raw_peak_meta,
-                            &track_meta,
-                            None,
-                            &base_wt,
-                            policy,
-                            genre_rules,
-                            true,
-                        ) {
-                            let new_sug = sel.plan.filter.to_string();
-                            let changed = new_sug != prev.suggested;
-                            updated.suggested = new_sug;
-                            updated.rule = sel.winning_rule;
-                            updated.why =
-                                audiophile_player_core::filter_db::why_for_rule(&updated.rule)
-                                    .to_string();
-                            updated.deemphasis = sel.plan.deemphasis;
-                            return SingleTrackResult::Retagged {
-                                line: format!(
-                                    "TAG   {file_name} (metadata updated, audio MD5 unchanged -> {} [{}])",
-                                    updated.suggested, updated.rule
-                                ),
-                                suggested_changed: changed,
-                                track: updated,
-                            };
-                        }
-                    }
         }
+
+        // --- Fast Path 2: Metadata-only edit (MD5 unchanged, size/mtime changed) ---
+        if !measure_post_chain
+            && let (Some(a), Some(b)) = (prev.md5.as_deref(), header_md5_hex.as_deref())
+            && a.eq_ignore_ascii_case(b)
+        {
+            let mut updated = prev.clone();
+            updated.size = file_size;
+            updated.mtime_unix_s = file_mtime;
+            updated.head_hash = file_head_4k_hash(path);
+            let base_wt = CachedWholeTrackEvidence::from_album_track(&updated, true);
+            if let Ok(sel) = resolve_machine_suggestion(
+                spec,
+                false,
+                Some(updated.seconds),
+                &raw_peak_meta,
+                &track_meta,
+                None,
+                &base_wt,
+                policy,
+                genre_rules,
+                true,
+            ) {
+                let new_sug = sel.plan.filter.to_string();
+                let changed = new_sug != prev.suggested;
+                updated.suggested = new_sug;
+                updated.rule = sel.winning_rule;
+                updated.why =
+                    audiophile_player_core::filter_db::why_for_rule(&updated.rule).to_string();
+                updated.deemphasis = sel.plan.deemphasis;
+                return SingleTrackResult::Retagged {
+                    line: format!(
+                        "TAG   {file_name} (metadata updated, audio MD5 unchanged -> {} [{}])",
+                        updated.suggested, updated.rule
+                    ),
+                    suggested_changed: changed,
+                    track: updated,
+                };
+            }
+        }
+    }
 
     // --- Fast Path 3: Moved File Detection (vanished old entry with identical MD5 or fallback) ---
     let mut detected_move_entry: Option<RelinkEntry> = None;
@@ -1059,13 +1060,14 @@ fn scan_single_track_schema2(
     // Verify RFC 9639 STREAMINFO.md5 before persisting whole-track results.
     let computed_md5 = reader.computed_md5();
     if let (Some(expected), Some(actual)) = (header_md5, computed_md5)
-        && expected != actual {
-            return SingleTrackResult::Failed(format!(
-                "FAIL  {file_name}: MD5 mismatch (header={} computed={}); refusing to cache",
-                md5_to_hex(&expected),
-                md5_to_hex(&actual)
-            ));
-        }
+        && expected != actual
+    {
+        return SingleTrackResult::Failed(format!(
+            "FAIL  {file_name}: MD5 mismatch (header={} computed={}); refusing to cache",
+            md5_to_hex(&expected),
+            md5_to_hex(&actual)
+        ));
+    }
     let final_md5_hex = header_md5_hex.or_else(|| computed_md5.as_ref().map(md5_to_hex));
     let peak_scan = peak_scanner.finish(None);
 
@@ -1149,9 +1151,11 @@ fn scan_single_track_schema2(
 
     // Preserve any existing `post_chain_peaks` when audio MD5 is unchanged.
     if let Some(prev) = old_track
-        && prev.md5.is_some() && prev.md5 == s2_track.md5 {
-            s2_track.post_chain_peaks = prev.post_chain_peaks.clone();
-        }
+        && prev.md5.is_some()
+        && prev.md5 == s2_track.md5
+    {
+        s2_track.post_chain_peaks = prev.post_chain_peaks.clone();
+    }
 
     // Pass 2 (`--post-chain`): measure unity-gain whole-track peak M through the exact chain!
     let mut peak_note = String::new();

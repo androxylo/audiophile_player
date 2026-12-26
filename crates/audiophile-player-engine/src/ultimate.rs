@@ -163,9 +163,11 @@ impl UltimateRuntimeContext {
         {
             let guard = self.album_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ref r, ref f, ref album)) = *guard
-                && r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
-                    return Some(album.clone());
-                }
+                && r.eq_ignore_ascii_case(root)
+                && f.eq_ignore_ascii_case(rel_folder)
+            {
+                return Some(album.clone());
+            }
         }
         let loaded = self.filter_db.load_album(root, rel_folder)?;
         let mut guard = self.album_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -320,11 +322,13 @@ fn flush_prev_on_incompatible(
     if let Some(tail) = carry.take() {
         *backup = Some(tail.clone());
         if let Ok(pcm) = pipeline.drain_gapless_carryover(tail)
-            && !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
-                *backup = None;
-                *pending_end = false;
-                return false;
-            }
+            && !pcm.is_empty()
+            && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm))
+        {
+            *backup = None;
+            *pending_end = false;
+            return false;
+        }
         *backup = None;
     }
     if *pending_end {
@@ -368,6 +372,7 @@ struct W0Window {
 #[allow(clippy::large_enum_variant)]
 enum W0Outcome {
     Ready(W0Window),
+    Empty,
     Aborted,
     Failed(String),
 }
@@ -423,10 +428,7 @@ where
     }
 
     if blocks.is_empty() {
-        return W0Outcome::Failed(format!(
-            "Skipped empty (0-frame) track '{}'",
-            display_path.display()
-        ));
+        return W0Outcome::Empty;
     }
 
     W0Outcome::Ready(W0Window {
@@ -473,6 +475,7 @@ fn render_w2_with_throughput_guard<F>(
     policy: &UpsamplerPolicy,
     cached_current: bool,
     incoming_prering: Option<(u32, u32, usize)>,
+    hit_eof_in_w0: bool,
     selection: &mut audiophile_player_dsp::selector::UltimateSelection,
 ) -> W2Outcome
 where
@@ -513,6 +516,9 @@ where
             .map_err(W2RenderError::Dsp)?;
         let prering_frames = if let Some((out_r, int_r, sub_phase)) = incoming_prering {
             if out_r == sess.report().output_rate_hz {
+                // Known CQ1 approximation (`ap-1 N6`): when Track A and Track B share the DAC
+                // output rate across different internal families (352.8 kHz vs 384 kHz), fall back
+                // to phase = 0 (at most 1 output sample boundary offset, inaudible).
                 let phase = if int_r == sess.report().internal_rate_hz {
                     sub_phase
                 } else {
@@ -581,7 +587,7 @@ where
         Ok((sess, rendered, peak, wall_s, prering_frames))
     };
 
-    let (initial_result, early_slow_probe) = match render_w2(&selection.plan, true) {
+    let (initial_result, early_slow_probe) = match render_w2(&selection.plan, !hit_eof_in_w0) {
         Ok(v) => (Some(v), None),
         Err(W2RenderError::Aborted) => return W2Outcome::Aborted,
         Err(W2RenderError::SlowProbe(probe)) => (None, Some(probe)),
@@ -592,6 +598,20 @@ where
             ));
         }
     };
+
+    // When W0 already covers the entire remaining track (e.g. a seek into the final fraction of
+    // a second), startup/latency overhead makes measured xRT meaningless; skip fallback (`ap-1 N2`).
+    if hit_eof_in_w0 {
+        let (session, rendered, m30_linear, w2_wall_s, prering_frames) = initial_result.unwrap();
+        let speed_x_rt = w0_audio_s / w2_wall_s.max(1e-9);
+        return W2Outcome::Ready {
+            session,
+            rendered,
+            m30_linear,
+            speed_x_rt,
+            prering_frames,
+        };
+    }
 
     let tp_check = if let Some(probe) = early_slow_probe {
         probe
@@ -724,8 +744,18 @@ where
     }
 }
 
+struct IncomingCarryoverState {
+    additive_tail: Option<(ConvolutionTail, usize)>,
+    had_gapless_carryover: bool,
+    defer_prev_end: bool,
+}
+
 /// Phase W3 helper: hand off compatible Track A gapless carryover (output-only additive tail +
 /// quantizer state) or drain incompatible carryover cleanly onto Track A before Track B starts.
+///
+/// When `defer_prev_end` is `true`, the caller MUST emit `StreamEvent::TrackEnd` atomically
+/// alongside `TrackStart(B)` and the first `PcmBlock` via `BoundedBlockStreamBuffer::push_many_for_epoch`
+/// (`ap-1 N7`).
 #[allow(clippy::too_many_arguments)]
 fn apply_incoming_carryover(
     pipeline: &AudioPipeline,
@@ -736,9 +766,10 @@ fn apply_incoming_carryover(
     incoming_carryover: &mut Option<GaplessCarryover>,
     panic_backup_carry: &mut Option<GaplessCarryover>,
     had_pending_prev_end: &mut bool,
-) -> Option<(Option<(ConvolutionTail, usize)>, bool)> {
+) -> Option<IncomingCarryoverState> {
     let mut additive_tail: Option<(ConvolutionTail, usize)> = None;
     let mut had_gapless_carryover = false;
+    let mut defer_prev_end = false;
 
     if let Some(carry) = incoming_carryover.take() {
         *panic_backup_carry = Some(carry.clone());
@@ -765,39 +796,68 @@ fn apply_incoming_carryover(
                 );
             }
             if let Some(ct) = carry.additive_output_tail
-                && !ct.left.is_empty() {
-                    additive_tail = Some((ct, 0));
-                    had_gapless_carryover = true;
-                }
+                && !ct.left.is_empty()
+            {
+                additive_tail = Some((ct, 0));
+                had_gapless_carryover = true;
+            }
             if *had_pending_prev_end {
                 *had_pending_prev_end = false;
-                if !buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
-                    *panic_backup_carry = None;
-                    return None;
-                }
+                defer_prev_end = true;
             }
         } else {
             if let Ok(pcm) = pipeline.drain_gapless_carryover(carry)
-                && !pcm.is_empty() && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
-                    *panic_backup_carry = None;
-                    return None;
-                }
+                && !pcm.is_empty()
+                && !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm))
+            {
+                *panic_backup_carry = None;
+                return None;
+            }
             *panic_backup_carry = None;
             if *had_pending_prev_end {
                 *had_pending_prev_end = false;
-                if !buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
-                    return None;
-                }
+                defer_prev_end = true;
             }
         }
     } else if *had_pending_prev_end {
         *had_pending_prev_end = false;
-        if !buf.push_for_epoch(epoch, StreamEvent::TrackEnd) {
-            return None;
-        }
+        defer_prev_end = true;
     }
 
-    Some((additive_tail, had_gapless_carryover))
+    Some(IncomingCarryoverState {
+        additive_tail,
+        had_gapless_carryover,
+        defer_prev_end,
+    })
+}
+
+/// Quantize a single chunk (up to `65_536` frames) of Track A's held-back pre-boundary
+/// `additive_tail` onto silence so the first lead block can be queued atomically with
+/// `[TrackEnd(A), TrackStart(B), PcmBlock(lead)]` (`ap-1 N7`).
+fn quantize_one_additive_lead_chunk(
+    session: &mut audiophile_player_dsp::pipeline::StreamingPipelineSession,
+    max_frames: usize,
+    additive_tail: &mut Option<(ConvolutionTail, usize)>,
+) -> Option<(
+    audiophile_player_core::buffer::InterleavedInt32Buffer,
+    usize,
+)> {
+    let (sr, avail) = additive_tail
+        .as_ref()
+        .map(|(ct, off)| (ct.sample_rate_hz, ct.left.len().saturating_sub(*off)))?;
+    let take = max_frames.min(avail).min(65_536);
+    if take == 0 {
+        return None;
+    }
+    let zeros = StereoF64Buffer {
+        sample_rate_hz: sr,
+        left: vec![0.0; take],
+        right: vec![0.0; take],
+    };
+    match session.quantize_scaled_block(&zeros, 0.0, additive_tail) {
+        Ok(pcm) if !pcm.is_empty() => Some((pcm, take)),
+        _ => None,
+    }
 }
 
 /// Quantize and push `lead` frames of Track A's held-back pre-boundary `additive_tail` onto
@@ -815,34 +875,17 @@ fn push_additive_lead_block(
 ) -> bool {
     let mut remaining = lead;
     while remaining > 0 {
-        let Some((sr, avail)) = additive_tail
-            .as_ref()
-            .map(|(ct, off)| (ct.sample_rate_hz, ct.left.len().saturating_sub(*off)))
+        let Some((pcm, take)) = quantize_one_additive_lead_chunk(session, remaining, additive_tail)
         else {
             break;
         };
-        let take = remaining.min(avail).min(65_536);
-        if take == 0 {
-            break;
+        if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+            *panic_backup_carry = None;
+            return false;
         }
-        let zeros = StereoF64Buffer {
-            sample_rate_hz: sr,
-            left: vec![0.0; take],
-            right: vec![0.0; take],
-        };
-        match session.quantize_scaled_block(&zeros, 0.0, additive_tail) {
-            Ok(pcm) if !pcm.is_empty() => {
-                if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
-                    *panic_backup_carry = None;
-                    return false;
-                }
-                if !*cleared_panic_backup {
-                    *panic_backup_carry = None;
-                    *cleared_panic_backup = true;
-                }
-            }
-            Ok(_) => {}
-            Err(_) => break,
+        if !*cleared_panic_backup {
+            *panic_backup_carry = None;
+            *cleared_panic_backup = true;
         }
         remaining -= take;
     }
@@ -1177,35 +1220,40 @@ fn spawn_e3_peak_scan(
             let seconds = scan.frames_scanned as f64 / f64::from(eff_rate.max(1));
 
             // Persist peak-only upsert ONLY when allowed, uncancelled, and MD5 verified (I3).
-            if allow_persist && md5_verified && !cancel_w.load(Ordering::Acquire)
-                && let Some((ref root, ref rel_folder, ref file_name)) = track_loc {
-                    let head_hash = file_head_4k_hash(&path_buf);
-                    if let Ok(Some(merged)) = filter_db.upsert_track_peak_only_nonblocking(
-                        root,
-                        rel_folder,
-                        file_name,
-                        final_md5_hex,
-                        file_size,
-                        file_mtime,
-                        seconds,
-                        head_hash,
-                        eff_rate,
-                        eff_bits,
-                        scan.sample_peak_linear,
-                        scan.true_peak_dbtp,
-                        PEAK_SCAN_METER_ID,
-                    ) {
-                        let mut guard = album_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((r, f, album)) = guard.as_mut()
-                            && r.eq_ignore_ascii_case(root) && f.eq_ignore_ascii_case(rel_folder) {
-                                let key = album
-                                    .find_track_key(file_name)
-                                    .unwrap_or_else(|| file_name.to_string());
-                                album.tracks.insert(key, merged);
-                                album.recompute_header_detector_version(0);
-                            }
+            if allow_persist
+                && md5_verified
+                && !cancel_w.load(Ordering::Acquire)
+                && let Some((ref root, ref rel_folder, ref file_name)) = track_loc
+            {
+                let head_hash = file_head_4k_hash(&path_buf);
+                if let Ok(Some(merged)) = filter_db.upsert_track_peak_only_nonblocking(
+                    root,
+                    rel_folder,
+                    file_name,
+                    final_md5_hex,
+                    file_size,
+                    file_mtime,
+                    seconds,
+                    head_hash,
+                    eff_rate,
+                    eff_bits,
+                    scan.sample_peak_linear,
+                    scan.true_peak_dbtp,
+                    PEAK_SCAN_METER_ID,
+                ) {
+                    let mut guard = album_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((r, f, album)) = guard.as_mut()
+                        && r.eq_ignore_ascii_case(root)
+                        && f.eq_ignore_ascii_case(rel_folder)
+                    {
+                        let key = album
+                            .find_track_key(file_name)
+                            .unwrap_or_else(|| file_name.to_string());
+                        album.tracks.insert(key, merged);
+                        album.recompute_header_detector_version(0);
                     }
                 }
+            }
 
             publish(E3ScanOutcome::Completed { scan, elapsed_ms });
         });
@@ -1614,6 +1662,44 @@ where
         src_block_frames,
     ) {
         W0Outcome::Ready(w) => w,
+        W0Outcome::Empty => {
+            if safe_offset_s > 0.0 {
+                // Seeking to EOF on an unknown-length source is a normal end-of-track, not an error (`ap-1 N3`).
+                if buf.current_epoch() != epoch {
+                    *incoming_carryover = None;
+                    *panic_backup_carry = None;
+                    *had_pending_prev_end = false;
+                    return UltimateStreamResult::Aborted;
+                }
+                if !flush_prev_on_incompatible(
+                    pipeline,
+                    buf,
+                    epoch,
+                    incoming_carryover,
+                    panic_backup_carry,
+                    had_pending_prev_end,
+                ) {
+                    return UltimateStreamResult::Aborted;
+                }
+                return UltimateStreamResult::Played {
+                    next_carryover: None,
+                    next_pending_end: false,
+                    wrote_yaml: false,
+                    quantizer_stats: QuantizerStats::default(),
+                    measured_whole_track_m_dbfs: None,
+                    warning: None,
+                };
+            }
+            return fail_flushing_prev(
+                pipeline,
+                buf,
+                epoch,
+                incoming_carryover,
+                panic_backup_carry,
+                had_pending_prev_end,
+                format!("Skipped empty (0-frame) track '{}'", display_path.display()),
+            );
+        }
         W0Outcome::Aborted => return UltimateStreamResult::Aborted,
         W0Outcome::Failed(msg) => {
             return fail_flushing_prev(
@@ -1745,6 +1831,7 @@ where
             &policy,
             cached_current,
             incoming_prering,
+            hit_eof_in_w0,
             &mut selection,
         ) {
             W2Outcome::Ready {
@@ -1983,7 +2070,11 @@ where
         .as_ref()
         .filter(|c| c.output_rate_hz == session.report().output_rate_hz)
         .map_or(0, |c| c.pre_boundary_frames);
-    let Some((mut additive_tail, had_gapless_carryover)) = apply_incoming_carryover(
+    let Some(IncomingCarryoverState {
+        mut additive_tail,
+        had_gapless_carryover,
+        defer_prev_end,
+    }) = apply_incoming_carryover(
         pipeline,
         &mut session,
         buf,
@@ -1992,13 +2083,16 @@ where
         incoming_carryover,
         panic_backup_carry,
         had_pending_prev_end,
-    ) else {
+    )
+    else {
         return UltimateStreamResult::Aborted;
     };
     // Review #10 CQ1: align Track A's held-back `pre_boundary_frames` with Track B's emitted
     // `w2_prering_frames` so both tracks meet at the exact nominal track boundary even if their
     // filter lengths differ. Trimming happens before `TrackStart(B)`; any `lead` block is pushed
-    // AFTER `TrackStart(B)` so the RT pump never drops it as orphaned.
+    // atomically with `TrackStart(B)` so the RT pump never drops it or splits the crossing.
+    // Known CQ1 approximation (`ap-1 N6`): when `pre_a_hint < w2_prering_frames`, Track B's
+    // earliest pre-ring frames are trimmed rather than overlapped (inaudible low-level tail).
     if had_gapless_carryover && pre_a_hint < w2_prering_frames {
         let mut trim = w2_prering_frames - pre_a_hint;
         for blk in &mut w2_rendered {
@@ -2013,44 +2107,117 @@ where
         w2_rendered.retain(|b| !b.is_empty());
     }
 
-    if !buf.push_for_epoch(
-        epoch,
-        StreamEvent::TrackStart {
-            path: display_path.to_path_buf(),
-            upnp_uri,
-            upnp_next_gen,
-            upnp_transport_gen,
-            mode_label,
-            report: session.report().clone(),
-            total_duration_s,
-            position_offset_s: safe_offset_s,
-            had_gapless_carryover,
-        },
-    ) {
-        *panic_backup_carry = None;
-        return UltimateStreamResult::Aborted;
-    }
-
-    // Trigger optional E2 next-track pre-scan hook now that Track N's W2 throughput is known
-    // and TrackStart has been queued (never delaying Track N's startup).
-    if let Some(cb) = on_w2_ready {
-        cb(final_speed_x_rt);
-    }
-
-    // Quantize and push the already-rendered unity-gain W2 blocks (ZERO double-rendering!).
+    // Quantize the first outgoing PCM block (either Track A's lead chunk or Track B's first
+    // non-empty W2 block) BEFORE pushing `[TrackEnd(A)?, TrackStart(B), PcmBlock(first)?]`
+    // atomically via `push_many_for_epoch` (`ap-1 N7`).
     let mut had_error = false;
     let mut skip_session_flush = false;
     let mut error_warning: Option<String> = None;
     let mut whole_track_m_linear = m30_linear;
     let mut cleared_panic_backup = false;
 
-    if had_gapless_carryover
-        && pre_a_hint > w2_prering_frames
+    let mut lead_remaining = if had_gapless_carryover && pre_a_hint > w2_prering_frames {
+        pre_a_hint - w2_prering_frames
+    } else {
+        0
+    };
+    let mut first_pcm = None;
+    if lead_remaining > 0 {
+        if let Some((pcm, used)) =
+            quantize_one_additive_lead_chunk(&mut session, lead_remaining, &mut additive_tail)
+        {
+            lead_remaining -= used;
+            first_pcm = Some(pcm);
+        } else {
+            lead_remaining = 0;
+        }
+    }
+
+    let mut w2_iter = w2_rendered.into_iter().enumerate();
+    if first_pcm.is_none() {
+        for (w3_idx, unity_blk) in &mut w2_iter {
+            let _ = w3_idx;
+            if is_aborted() || buf.current_epoch() != epoch {
+                *panic_backup_carry = None;
+                return UltimateStreamResult::Aborted;
+            }
+            let q_res = {
+                #[cfg(test)]
+                {
+                    if TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.get()) == Some(w3_idx) {
+                        TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.set(None));
+                        Err(format!("injected W3 quantize error at block {w3_idx}"))
+                    } else {
+                        session.quantize_scaled_block(&unity_blk, fixed_gain_db, &mut additive_tail)
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    session.quantize_scaled_block(&unity_blk, fixed_gain_db, &mut additive_tail)
+                }
+            };
+            match q_res {
+                Ok(pcm) if !pcm.is_empty() => {
+                    first_pcm = Some(pcm);
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let msg = format!(
+                        "Ultimate W3 quantize error on '{}': {err}",
+                        display_path.display()
+                    );
+                    eprintln!("  [ultimate err] {msg}");
+                    had_error = true;
+                    skip_session_flush = true;
+                    error_warning = Some(msg);
+                    break;
+                }
+            }
+        }
+    }
+
+    let has_first_pcm = first_pcm.is_some();
+    let mut initial_events = Vec::with_capacity(3);
+    if defer_prev_end {
+        initial_events.push(StreamEvent::TrackEnd);
+    }
+    initial_events.push(StreamEvent::TrackStart {
+        path: display_path.to_path_buf(),
+        upnp_uri,
+        upnp_next_gen,
+        upnp_transport_gen,
+        mode_label,
+        report: session.report().clone(),
+        total_duration_s,
+        position_offset_s: safe_offset_s,
+        had_gapless_carryover,
+    });
+    if let Some(pcm) = first_pcm {
+        initial_events.push(StreamEvent::PcmBlock(pcm));
+    }
+    if !buf.push_many_for_epoch(epoch, initial_events) {
+        *panic_backup_carry = None;
+        return UltimateStreamResult::Aborted;
+    }
+    if has_first_pcm {
+        *panic_backup_carry = None;
+        cleared_panic_backup = true;
+    }
+
+    // Trigger optional E2 next-track pre-scan hook now that Track N's W2 throughput is known
+    // and `[TrackEnd?, TrackStart, PcmBlock?]` has been atomically queued (`ap-1 N7`).
+    if let Some(cb) = on_w2_ready {
+        cb(final_speed_x_rt);
+    }
+
+    if !had_error
+        && lead_remaining > 0
         && !push_additive_lead_block(
             &mut session,
             buf,
             epoch,
-            pre_a_hint - w2_prering_frames,
+            lead_remaining,
             &mut additive_tail,
             panic_backup_carry,
             &mut cleared_panic_backup,
@@ -2059,49 +2226,51 @@ where
         return UltimateStreamResult::Aborted;
     }
 
-    for (w3_idx, unity_blk) in w2_rendered.into_iter().enumerate() {
-        let _ = w3_idx;
-        if is_aborted() || buf.current_epoch() != epoch {
-            *panic_backup_carry = None;
-            return UltimateStreamResult::Aborted;
-        }
-        let q_res = {
-            #[cfg(test)]
-            {
-                if TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.get()) == Some(w3_idx) {
-                    TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.set(None));
-                    Err(format!("injected W3 quantize error at block {w3_idx}"))
-                } else {
+    if !had_error {
+        for (w3_idx, unity_blk) in w2_iter {
+            let _ = w3_idx;
+            if is_aborted() || buf.current_epoch() != epoch {
+                *panic_backup_carry = None;
+                return UltimateStreamResult::Aborted;
+            }
+            let q_res = {
+                #[cfg(test)]
+                {
+                    if TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.get()) == Some(w3_idx) {
+                        TEST_FAIL_W3_QUANTIZE_AT_BLOCK.with(|c| c.set(None));
+                        Err(format!("injected W3 quantize error at block {w3_idx}"))
+                    } else {
+                        session.quantize_scaled_block(&unity_blk, fixed_gain_db, &mut additive_tail)
+                    }
+                }
+                #[cfg(not(test))]
+                {
                     session.quantize_scaled_block(&unity_blk, fixed_gain_db, &mut additive_tail)
                 }
-            }
-            #[cfg(not(test))]
-            {
-                session.quantize_scaled_block(&unity_blk, fixed_gain_db, &mut additive_tail)
-            }
-        };
-        match q_res {
-            Ok(pcm) if !pcm.is_empty() => {
-                if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
-                    *panic_backup_carry = None;
-                    return UltimateStreamResult::Aborted;
+            };
+            match q_res {
+                Ok(pcm) if !pcm.is_empty() => {
+                    if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+                        *panic_backup_carry = None;
+                        return UltimateStreamResult::Aborted;
+                    }
+                    if !cleared_panic_backup {
+                        *panic_backup_carry = None;
+                        cleared_panic_backup = true;
+                    }
                 }
-                if !cleared_panic_backup {
-                    *panic_backup_carry = None;
-                    cleared_panic_backup = true;
+                Ok(_) => {}
+                Err(err) => {
+                    let msg = format!(
+                        "Ultimate W3 quantize error on '{}': {err}",
+                        display_path.display()
+                    );
+                    eprintln!("  [ultimate err] {msg}");
+                    had_error = true;
+                    skip_session_flush = true;
+                    error_warning = Some(msg);
+                    break;
                 }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                let msg = format!(
-                    "Ultimate W3 quantize error on '{}': {err}",
-                    display_path.display()
-                );
-                eprintln!("  [ultimate err] {msg}");
-                had_error = true;
-                skip_session_flush = true;
-                error_warning = Some(msg);
-                break;
             }
         }
     }
@@ -2240,6 +2409,8 @@ where
                     }
                     (None, false)
                 } else {
+                    let mut carry = carry;
+                    session.refresh_carry_quantizer(&mut carry);
                     (carry, true)
                 }
             }
@@ -2339,48 +2510,52 @@ where
     };
 
     // --- U5b Learn-on-Play: Persist Verified Whole-Track Results Atomically ONCE at Clean EOF ---
-    let wrote_yaml =
-        if !had_error && allow_learn && ult.config.learn_on_play && !is_streaming && local_path.is_some() {
-            let accurate_source_peak = e3_scan_result
-                .map(|(s, _)| (s.sample_peak_linear, s.true_peak_dbtp))
-                .or_else(|| {
-                    cached_s2_track
-                        .as_ref()
-                        .filter(|(t, _, pcur)| *pcur && t.has_accurate_source_peak())
-                        .and_then(|(t, _, _)| t.true_peak_dbtp.map(|tp| (t.sample_peak, tp)))
-                })
-                .or_else(|| {
-                    inline_peak_scanner
-                        .take()
-                        .and_then(|ps| ps.finish(None))
-                        .filter(|s| s.frames_scanned > 0 && s.true_peak_dbtp.is_finite())
-                        .map(|s| (s.sample_peak_linear, s.true_peak_dbtp))
-                });
-            persist_learn_on_play(
-                ult,
-                source,
-                spec,
-                display_path,
-                local_path,
-                track_loc.as_ref(),
-                file_size,
-                file_mtime,
-                header_md5,
-                header_md5_hex,
-                &analyzer,
-                early_digital,
-                orig_below,
-                &raw_peak_meta,
-                &track_meta,
-                &policy,
-                &selection,
-                post_key,
-                whole_track_m_linear,
-                accurate_source_peak,
-            )
-        } else {
-            false
-        };
+    let wrote_yaml = if !had_error
+        && allow_learn
+        && ult.config.learn_on_play
+        && !is_streaming
+        && local_path.is_some()
+    {
+        let accurate_source_peak = e3_scan_result
+            .map(|(s, _)| (s.sample_peak_linear, s.true_peak_dbtp))
+            .or_else(|| {
+                cached_s2_track
+                    .as_ref()
+                    .filter(|(t, _, pcur)| *pcur && t.has_accurate_source_peak())
+                    .and_then(|(t, _, _)| t.true_peak_dbtp.map(|tp| (t.sample_peak, tp)))
+            })
+            .or_else(|| {
+                inline_peak_scanner
+                    .take()
+                    .and_then(|ps| ps.finish(None))
+                    .filter(|s| s.frames_scanned > 0 && s.true_peak_dbtp.is_finite())
+                    .map(|s| (s.sample_peak_linear, s.true_peak_dbtp))
+            });
+        persist_learn_on_play(
+            ult,
+            source,
+            spec,
+            display_path,
+            local_path,
+            track_loc.as_ref(),
+            file_size,
+            file_mtime,
+            header_md5,
+            header_md5_hex,
+            &analyzer,
+            early_digital,
+            orig_below,
+            &raw_peak_meta,
+            &track_meta,
+            &policy,
+            &selection,
+            post_key,
+            whole_track_m_linear,
+            accurate_source_peak,
+        )
+    } else {
+        false
+    };
 
     UltimateStreamResult::Played {
         next_carryover,
@@ -2519,61 +2694,57 @@ pub fn prescan_local_track_post_chain(
             &policy,
             ult.config.genre_rules,
             true,
-        )
-            && let Ok(expected_key) =
-                pipeline.post_chain_key_for_plan(spec.sample_rate_hz, &active_sel.plan)
-            {
-                if cached_track.find_post_chain_peak(&expected_key).is_some() {
-                    return PreScanOutcome::AlreadyCached {
-                        post_key: expected_key,
-                    };
-                }
-                // If `tp8x-64` is already cached too (e.g. K6 REW/filter/rate change), jump
-                // directly to Pass 2 without re-running Pass 1!
-                if cached_track.has_accurate_source_peak() {
-                    if is_cancelled() {
-                        return PreScanOutcome::Cancelled;
-                    }
-                    let (post_key, peak_dbfs) =
-                        match crate::scanner::run_post_chain_pass_with_pipeline(
-                            local_path,
-                            spec,
-                            &active_sel.plan,
-                            pipeline,
-                            is_cancelled,
-                        ) {
-                            Ok(Some(v)) => v,
-                            Ok(None) => return PreScanOutcome::Cancelled,
-                            Err(err) => {
-                                return PreScanOutcome::Failed(format!(
-                                    "E2 post-chain failed: {err}"
-                                ));
-                            }
-                        };
-                    if is_cancelled() {
-                        return PreScanOutcome::Cancelled;
-                    }
-                    let mut updated = cached_track.clone();
-                    updated.upsert_post_chain_peak(post_key.clone(), peak_dbfs, false);
-                    return match ult.filter_db.upsert_track_nonblocking(
-                        &root,
-                        &rel_folder,
-                        &file_name,
-                        DETECTOR_VERSION,
-                        updated,
-                    ) {
-                        Ok(Some(merged)) => {
-                            ult.update_album_cache(&root, &rel_folder, &file_name, merged);
-                            PreScanOutcome::Completed {
-                                post_key,
-                                peak_dbfs,
-                            }
-                        }
-                        Ok(None) => PreScanOutcome::Cancelled,
-                        Err(err) => PreScanOutcome::Failed(format!("E2 YAML save failed: {err}")),
-                    };
-                }
+        ) && let Ok(expected_key) =
+            pipeline.post_chain_key_for_plan(spec.sample_rate_hz, &active_sel.plan)
+        {
+            if cached_track.find_post_chain_peak(&expected_key).is_some() {
+                return PreScanOutcome::AlreadyCached {
+                    post_key: expected_key,
+                };
             }
+            // If `tp8x-64` is already cached too (e.g. K6 REW/filter/rate change), jump
+            // directly to Pass 2 without re-running Pass 1!
+            if cached_track.has_accurate_source_peak() {
+                if is_cancelled() {
+                    return PreScanOutcome::Cancelled;
+                }
+                let (post_key, peak_dbfs) = match crate::scanner::run_post_chain_pass_with_pipeline(
+                    local_path,
+                    spec,
+                    &active_sel.plan,
+                    pipeline,
+                    is_cancelled,
+                ) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return PreScanOutcome::Cancelled,
+                    Err(err) => {
+                        return PreScanOutcome::Failed(format!("E2 post-chain failed: {err}"));
+                    }
+                };
+                if is_cancelled() {
+                    return PreScanOutcome::Cancelled;
+                }
+                let mut updated = cached_track.clone();
+                updated.upsert_post_chain_peak(post_key.clone(), peak_dbfs, false);
+                return match ult.filter_db.upsert_track_nonblocking(
+                    &root,
+                    &rel_folder,
+                    &file_name,
+                    DETECTOR_VERSION,
+                    updated,
+                ) {
+                    Ok(Some(merged)) => {
+                        ult.update_album_cache(&root, &rel_folder, &file_name, merged);
+                        PreScanOutcome::Completed {
+                            post_key,
+                            peak_dbfs,
+                        }
+                    }
+                    Ok(None) => PreScanOutcome::Cancelled,
+                    Err(err) => PreScanOutcome::Failed(format!("E2 YAML save failed: {err}")),
+                };
+            }
+        }
     }
 
     // --- Pass 1: Cancellable whole-file TrackAnalyzer + GatedPeakScanner (`tp8x-64`) + MD5 ---
@@ -2680,11 +2851,12 @@ pub fn prescan_local_track_post_chain(
     s2_track.why = audiophile_player_core::filter_db::why_for_rule(&s2_track.rule).to_string();
     s2_track.deemphasis = sug_selection.plan.deemphasis;
     if let Some(ps) = peak_scan
-        && ps.true_peak_dbtp.is_finite() {
-            s2_track.sample_peak = ps.sample_peak_linear;
-            s2_track.true_peak_dbtp = Some(ps.true_peak_dbtp);
-            s2_track.true_peak_meter = Some(PEAK_SCAN_METER_ID.to_string());
-        }
+        && ps.true_peak_dbtp.is_finite()
+    {
+        s2_track.sample_peak = ps.sample_peak_linear;
+        s2_track.true_peak_dbtp = Some(ps.true_peak_dbtp);
+        s2_track.true_peak_meter = Some(PEAK_SCAN_METER_ID.to_string());
+    }
 
     // Preserve any existing peak-current `post_chain_peaks` (e.g. after a DETECTOR_VERSION bump).
     if let Some((ref prev, _, true)) = cached_s2_track {
@@ -2777,9 +2949,11 @@ impl NextTrackPreScanner {
             return false;
         }
         if let Some(ref cur) = self.active
-            && cur.target_path == next_path && !cur.handle.is_finished() {
-                return true;
-            }
+            && cur.target_path == next_path
+            && !cur.handle.is_finished()
+        {
+            return true;
+        }
         self.cancel();
 
         let target_path = next_path.to_path_buf();
@@ -3159,9 +3333,10 @@ where
             .finish(None)
             .filter(|s| s.frames_scanned > 0 && s.true_peak_dbtp.is_finite());
         if let Some(ref sr) = scan_res
-            && let Some(notice) = check_e3_tag_disagreement(&peak_meta, spec.bits_per_sample, sr) {
-                warnings.push(notice);
-            }
+            && let Some(notice) = check_e3_tag_disagreement(&peak_meta, spec.bits_per_sample, sr)
+        {
+            warnings.push(notice);
+        }
         let scan_tp_db = scan_res.map(|s| s.true_peak_dbtp);
 
         let mut u_blocks = Vec::with_capacity(pre_read_blocks.len());
@@ -3341,11 +3516,17 @@ where
 
     // Review #10 UL1 + CQ5: apply incoming gapless carryover via the shared helper so Track A's
     // pre-scaled `additive_output_tail` overlap-adds seamlessly onto this short track's opening!
+    // Known CQ1 approximation (`ap-1 N6`): short-track B never enables pre-ring (`phase = 0`
+    // aligned; Track A's full `pre_a_hint` lead is emitted before B's audio).
     let pre_a_hint = incoming_carryover
         .as_ref()
         .filter(|c| c.output_rate_hz == session.report().output_rate_hz)
         .map_or(0, |c| c.pre_boundary_frames);
-    let Some((mut additive_tail, had_gapless_carryover)) = apply_incoming_carryover(
+    let Some(IncomingCarryoverState {
+        mut additive_tail,
+        had_gapless_carryover,
+        defer_prev_end,
+    }) = apply_incoming_carryover(
         pipeline,
         &mut session,
         buf,
@@ -3354,13 +3535,82 @@ where
         incoming_carryover,
         panic_backup_carry,
         had_pending_prev_end,
-    ) else {
+    )
+    else {
         return UltimateStreamResult::Aborted;
     };
 
-    if !buf.push_for_epoch(
-        epoch,
-        StreamEvent::TrackStart {
+    let mut had_error = false;
+    let mut error_warning: Option<String> = None;
+    let mut cleared_panic_backup = false;
+    let mut lead_remaining = if had_gapless_carryover { pre_a_hint } else { 0 };
+
+    if let Some((u_blocks, ending_unity, mut raw_carry, was_gapless)) = rendered_unity {
+        // Scale any pre-rendered gapless tail by the now-locked `fixed_g` (since unity flush ran
+        // at 0.0 dB before `fixed_g` was chosen).
+        if let Some(ref mut carry) = raw_carry
+            && let Some(ref mut ct) = carry.additive_output_tail
+        {
+            let g_lin = if fixed_g.is_finite() && fixed_g < 0.0 {
+                10.0_f64.powf(fixed_g / 20.0)
+            } else {
+                1.0
+            };
+            if (g_lin - 1.0).abs() > 1e-12 {
+                for s in &mut ct.left {
+                    *s *= g_lin;
+                }
+                for s in &mut ct.right {
+                    *s *= g_lin;
+                }
+            }
+        }
+
+        let mut first_pcm = None;
+        if lead_remaining > 0 {
+            if let Some((pcm, used)) =
+                quantize_one_additive_lead_chunk(&mut session, lead_remaining, &mut additive_tail)
+            {
+                lead_remaining -= used;
+                first_pcm = Some(pcm);
+            } else {
+                lead_remaining = 0;
+            }
+        }
+        let mut u_iter = u_blocks.into_iter();
+        if first_pcm.is_none() {
+            for u_blk in &mut u_iter {
+                if is_aborted() || buf.current_epoch() != epoch {
+                    *panic_backup_carry = None;
+                    return UltimateStreamResult::Aborted;
+                }
+                match session.quantize_scaled_block(&u_blk, fixed_g, &mut additive_tail) {
+                    Ok(pcm) => {
+                        if !pcm.is_empty() {
+                            first_pcm = Some(pcm);
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if is_aborted() || buf.current_epoch() != epoch {
+                            *panic_backup_carry = None;
+                            return UltimateStreamResult::Aborted;
+                        }
+                        eprintln!("  [short track err] {err}");
+                        had_error = true;
+                        error_warning = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let has_first_pcm = first_pcm.is_some();
+        let mut initial_events = Vec::with_capacity(3);
+        if defer_prev_end {
+            initial_events.push(StreamEvent::TrackEnd);
+        }
+        initial_events.push(StreamEvent::TrackStart {
             path: display_path.to_path_buf(),
             upnp_uri,
             upnp_next_gen,
@@ -3370,78 +3620,63 @@ where
             total_duration_s,
             position_offset_s,
             had_gapless_carryover,
-        },
-    ) {
-        *panic_backup_carry = None;
-        return UltimateStreamResult::Aborted;
-    }
+        });
+        if let Some(pcm) = first_pcm {
+            initial_events.push(StreamEvent::PcmBlock(pcm));
+        }
+        if !buf.push_many_for_epoch(epoch, initial_events) {
+            *panic_backup_carry = None;
+            return UltimateStreamResult::Aborted;
+        }
+        if has_first_pcm {
+            *panic_backup_carry = None;
+            cleared_panic_backup = true;
+        }
 
-    let mut had_error = false;
-    let mut error_warning: Option<String> = None;
-    let mut cleared_panic_backup = false;
+        if !had_error
+            && lead_remaining > 0
+            && !push_additive_lead_block(
+                &mut session,
+                buf,
+                epoch,
+                lead_remaining,
+                &mut additive_tail,
+                panic_backup_carry,
+                &mut cleared_panic_backup,
+            )
+        {
+            return UltimateStreamResult::Aborted;
+        }
 
-    if had_gapless_carryover
-        && pre_a_hint > 0
-        && !push_additive_lead_block(
-            &mut session,
-            buf,
-            epoch,
-            pre_a_hint,
-            &mut additive_tail,
-            panic_backup_carry,
-            &mut cleared_panic_backup,
-        )
-    {
-        return UltimateStreamResult::Aborted;
-    }
-
-    if let Some((u_blocks, ending_unity, mut raw_carry, was_gapless)) = rendered_unity {
-        // Scale any pre-rendered gapless tail by the now-locked `fixed_g` (since unity flush ran
-        // at 0.0 dB before `fixed_g` was chosen).
-        if let Some(ref mut carry) = raw_carry
-            && let Some(ref mut ct) = carry.additive_output_tail {
-                let g_lin = if fixed_g.is_finite() && fixed_g < 0.0 {
-                    10.0_f64.powf(fixed_g / 20.0)
-                } else {
-                    1.0
-                };
-                if (g_lin - 1.0).abs() > 1e-12 {
-                    for s in &mut ct.left {
-                        *s *= g_lin;
-                    }
-                    for s in &mut ct.right {
-                        *s *= g_lin;
-                    }
+        if !had_error {
+            for u_blk in u_iter {
+                if is_aborted() || buf.current_epoch() != epoch {
+                    *panic_backup_carry = None;
+                    return UltimateStreamResult::Aborted;
                 }
-            }
-
-        for u_blk in u_blocks {
-            if is_aborted() || buf.current_epoch() != epoch {
-                *panic_backup_carry = None;
-                return UltimateStreamResult::Aborted;
-            }
-            match session.quantize_scaled_block(&u_blk, fixed_g, &mut additive_tail) {
-                Ok(pcm) => {
-                    if !pcm.is_empty() {
-                        if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+                match session.quantize_scaled_block(&u_blk, fixed_g, &mut additive_tail) {
+                    Ok(pcm) => {
+                        if !pcm.is_empty() {
+                            if !buf.push_for_epoch(epoch, StreamEvent::PcmBlock(pcm)) {
+                                *panic_backup_carry = None;
+                                return UltimateStreamResult::Aborted;
+                            }
+                            if !cleared_panic_backup {
+                                *panic_backup_carry = None;
+                                cleared_panic_backup = true;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_aborted() || buf.current_epoch() != epoch {
                             *panic_backup_carry = None;
                             return UltimateStreamResult::Aborted;
                         }
-                        if !cleared_panic_backup {
-                            *panic_backup_carry = None;
-                            cleared_panic_backup = true;
-                        }
+                        eprintln!("  [short track err] {err}");
+                        had_error = true;
+                        error_warning = Some(err);
+                        break;
                     }
-                }
-                Err(err) => {
-                    if is_aborted() || buf.current_epoch() != epoch {
-                        *panic_backup_carry = None;
-                        return UltimateStreamResult::Aborted;
-                    }
-                    eprintln!("  [short track err] {err}");
-                    had_error = true;
-                    error_warning = Some(err);
-                    break;
                 }
             }
         }
@@ -3502,6 +3737,97 @@ where
     // `additive_output_tail` form (UL1 + UL2).
     let mut whole_m_lin = 0.0_f64;
     let mut skip_session_flush = false;
+    let mut first_pcm = None;
+    if lead_remaining > 0 {
+        if let Some((pcm, used)) =
+            quantize_one_additive_lead_chunk(&mut session, lead_remaining, &mut additive_tail)
+        {
+            lead_remaining -= used;
+            first_pcm = Some(pcm);
+        } else {
+            lead_remaining = 0;
+        }
+    }
+    let mut pre_iter = pre_read_blocks.into_iter();
+    if first_pcm.is_none() {
+        for blk in &mut pre_iter {
+            if is_aborted() || buf.current_epoch() != epoch {
+                *panic_backup_carry = None;
+                return UltimateStreamResult::Aborted;
+            }
+            match session.process_block_unity_f64(blk) {
+                Ok(unity) if !unity.is_empty() => {
+                    whole_m_lin = whole_m_lin.max(peak_linear_of_buffer(&unity));
+                    match session.quantize_scaled_block(&unity, fixed_g, &mut additive_tail) {
+                        Ok(pcm) if !pcm.is_empty() => {
+                            first_pcm = Some(pcm);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("  [short track err] {err}");
+                            had_error = true;
+                            skip_session_flush = true;
+                            error_warning = Some(err);
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("  [short track err] {err}");
+                    had_error = true;
+                    skip_session_flush = true;
+                    error_warning = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+
+    let has_first_pcm = first_pcm.is_some();
+    let mut initial_events = Vec::with_capacity(3);
+    if defer_prev_end {
+        initial_events.push(StreamEvent::TrackEnd);
+    }
+    initial_events.push(StreamEvent::TrackStart {
+        path: display_path.to_path_buf(),
+        upnp_uri,
+        upnp_next_gen,
+        upnp_transport_gen,
+        mode_label,
+        report: session.report().clone(),
+        total_duration_s,
+        position_offset_s,
+        had_gapless_carryover,
+    });
+    if let Some(pcm) = first_pcm {
+        initial_events.push(StreamEvent::PcmBlock(pcm));
+    }
+    if !buf.push_many_for_epoch(epoch, initial_events) {
+        *panic_backup_carry = None;
+        return UltimateStreamResult::Aborted;
+    }
+    if has_first_pcm {
+        *panic_backup_carry = None;
+        cleared_panic_backup = true;
+    }
+
+    if !had_error
+        && lead_remaining > 0
+        && !push_additive_lead_block(
+            &mut session,
+            buf,
+            epoch,
+            lead_remaining,
+            &mut additive_tail,
+            panic_backup_carry,
+            &mut cleared_panic_backup,
+        )
+    {
+        return UltimateStreamResult::Aborted;
+    }
+
     let mut push_blk = |blk: StereoF64Buffer,
                         session: &mut audiophile_player_dsp::pipeline::StreamingPipelineSession,
                         additive_tail: &mut Option<(ConvolutionTail, usize)>,
@@ -3524,28 +3850,30 @@ where
         Ok(true)
     };
 
-    for blk in pre_read_blocks {
-        if is_aborted() || buf.current_epoch() != epoch {
-            *panic_backup_carry = None;
-            return UltimateStreamResult::Aborted;
-        }
-        match push_blk(
-            blk,
-            &mut session,
-            &mut additive_tail,
-            &mut cleared_panic_backup,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
+    if !had_error {
+        for blk in pre_iter {
+            if is_aborted() || buf.current_epoch() != epoch {
                 *panic_backup_carry = None;
                 return UltimateStreamResult::Aborted;
             }
-            Err(err) => {
-                eprintln!("  [short track err] {err}");
-                had_error = true;
-                skip_session_flush = true;
-                error_warning = Some(err);
-                break;
+            match push_blk(
+                blk,
+                &mut session,
+                &mut additive_tail,
+                &mut cleared_panic_backup,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    *panic_backup_carry = None;
+                    return UltimateStreamResult::Aborted;
+                }
+                Err(err) => {
+                    eprintln!("  [short track err] {err}");
+                    had_error = true;
+                    skip_session_flush = true;
+                    error_warning = Some(err);
+                    break;
+                }
             }
         }
     }
@@ -3626,6 +3954,8 @@ where
                     }
                     (None, false)
                 } else {
+                    let mut carry = carry;
+                    session.refresh_carry_quantizer(&mut carry);
                     (carry, true)
                 }
             }
@@ -3827,11 +4157,12 @@ mod tests {
             max_frames: usize,
         ) -> Result<Option<StereoF64Buffer>, String> {
             if let Some(fail_at) = self.fail_at_frame
-                && self.cursor >= fail_at {
-                    return Err(format!(
-                        "injected synthetic decode error at frame {fail_at}"
-                    ));
-                }
+                && self.cursor >= fail_at
+            {
+                return Err(format!(
+                    "injected synthetic decode error at frame {fail_at}"
+                ));
+            }
             if self.cursor >= self.total_frames {
                 return Ok(None);
             }
@@ -6560,11 +6891,12 @@ mod tests {
         while wait_start.elapsed() < Duration::from_secs(30) {
             if let Some(album) = ult.filter_db.load_album("main", "")
                 && let Some(t) = album.get_track("slow_nas_quiet.flac")
-                    && t.effective_true_peak_meter() == Some(TRUE_PEAK_METER_8X_64) {
-                        assert_eq!(t.detector_version, 0);
-                        cached_ok = true;
-                        break;
-                    }
+                && t.effective_true_peak_meter() == Some(TRUE_PEAK_METER_8X_64)
+            {
+                assert_eq!(t.detector_version, 0);
+                cached_ok = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
@@ -7393,7 +7725,10 @@ mod tests {
         };
         let pre_a = carry_a.as_ref().expect("carry_a").pre_boundary_frames;
         assert!(pend_a, "Track A must defer TrackEnd for gapless handoff");
-        assert!(pre_a > 0, "short-lp Track A must have pre_boundary_frames > 0");
+        assert!(
+            pre_a > 0,
+            "short-lp Track A must have pre_boundary_frames > 0"
+        );
 
         // Stream Track B (short-mp -> w2_prering_frames == 0 < pre_a) after a sentinel block
         // from Track A, draining via `try_pop_continuous_pcm_block_with_peak` to prove the RT pump
@@ -7469,7 +7804,12 @@ mod tests {
                     crate::prefetch::PopBlockResult::StaleOrClosed => break,
                 }
             }
-            (frames, boundary_crossed_gaplessly, saw_final_end, track_b_filter)
+            (
+                frames,
+                boundary_crossed_gaplessly,
+                saw_final_end,
+                track_b_filter,
+            )
         });
         let mut carry_in = carry_a;
         let mut backup_b = None;
@@ -7593,15 +7933,24 @@ mod tests {
 
         // Run 1 (0 s): warms Schema-3 cache with exact M + tp8x-64.
         let (rep0, wrote0) = run_at(0.0);
-        assert!(wrote0, "full play from 0 s should persist learn-on-play YAML");
-        let ur0 = rep0.ultimate_report.as_ref().expect("ultimate report at 0 s");
+        assert!(
+            wrote0,
+            "full play from 0 s should persist learn-on-play YAML"
+        );
+        let ur0 = rep0
+            .ultimate_report
+            .as_ref()
+            .expect("ultimate report at 0 s");
         assert_eq!(ur0.active_filter.as_deref(), Some("short-lp"));
         assert!(ur0.override_label.is_some());
 
         // Run 2 (5 s mid-track): hits cache + keeps override, does NOT learn.
         let (rep5, wrote5) = run_at(5.0);
         assert!(!wrote5, "mid-track seek must NOT write learn-on-play YAML");
-        let ur5 = rep5.ultimate_report.as_ref().expect("ultimate report at 5 s");
+        let ur5 = rep5
+            .ultimate_report
+            .as_ref()
+            .expect("ultimate report at 5 s");
         assert_eq!(ur5.mode, "ultimate: cached");
         assert_eq!(ur5.active_filter, ur0.active_filter);
         assert_eq!(ur5.override_label, ur0.override_label);
@@ -7616,8 +7965,14 @@ mod tests {
 
         // Run 3 (25 s, remaining 10 s < 30 s): stays on Ultimate path (not downgraded to normal <30 s).
         let (rep25, wrote25) = run_at(25.0);
-        assert!(!wrote25, "seek into last <30 s must NOT write learn-on-play YAML");
-        let ur25 = rep25.ultimate_report.as_ref().expect("ultimate report at 25 s");
+        assert!(
+            !wrote25,
+            "seek into last <30 s must NOT write learn-on-play YAML"
+        );
+        let ur25 = rep25
+            .ultimate_report
+            .as_ref()
+            .expect("ultimate report at 25 s");
         assert_eq!(ur25.mode, "ultimate: cached");
         assert_eq!(ur25.active_filter, ur0.active_filter);
         assert_eq!(ur25.override_label, ur0.override_label);
@@ -7843,6 +8198,341 @@ mod tests {
             next_carry.quantizer_state.is_some(),
             "pre-rendered hot short track must export post-quantization shaper state"
         );
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn n1_main_ultimate_eof_refreshes_carry_quantizer_state() {
+        let db_root = temp_dir("n1_main_carry_q");
+        let ult = UltimateRuntimeContext::for_test(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            db_root.clone(),
+        );
+        let pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy {
+                filter_override: Some(FilterArchetype::ShortMp),
+                ..UpsamplerPolicy::default()
+            },
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+
+        let mut src = SyntheticSource::sine(44_100, 0.2, 0.95, false);
+        src.spec.bits_per_sample = 24;
+        // Inject an incoming tail longer than the 0.2 s remainder so `drain_remaining_additive_tail`
+        // definitely quantizes extra frames AFTER `flush_for_gapless_unity_f64`.
+        let tail_len = 90_000usize;
+        let incoming = GaplessCarryover {
+            internal_rate_hz: 352_800,
+            output_rate_hz: 352_800,
+            output_bits: 24,
+            effective_shaper: NoiseShaperProfile::TpdfDither,
+            upsampler: None,
+            deemphasis: None,
+            convolver: None,
+            additive_output_tail: Some(ConvolutionTail {
+                sample_rate_hz: 352_800,
+                left: vec![0.01; tail_len],
+                right: vec![-0.01; tail_len],
+            }),
+            pre_boundary_frames: 0,
+            prering_sub_phase: 0,
+            downsampler: None,
+            quantizer_state: None,
+        };
+        let buf = BoundedBlockStreamBuffer::with_limits(
+            ULTIMATE_MAX_BUFFERED_FRAMES,
+            Duration::from_secs(ULTIMATE_MAX_BUFFERED_SECONDS),
+        );
+        let ep = buf.current_epoch();
+        let buf_c = Arc::clone(&buf);
+        let drain_h = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while let Some(ev) = buf_c.pop_for_epoch_timeout(ep, Duration::from_secs(30)) {
+                match ev {
+                    StreamEvent::TrackEnd => {
+                        count += 1;
+                        if count >= 2 {
+                            break;
+                        }
+                    }
+                    StreamEvent::TrackStart { .. } | StreamEvent::PcmBlock(_) => {}
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        });
+
+        let mut carry = Some(incoming);
+        let mut backup = None;
+        let mut pend = true;
+        // `duration_hint_s: Some(35.0)` + `position_offset_s: 34.8` routes into the main Ultimate
+        // EOF path (`flush_for_gapless_unity_f64`) without triggering M3 short-track bypass.
+        let res = stream_track_ultimate_inner(
+            &pipeline,
+            &ult,
+            &buf,
+            ep,
+            || false,
+            &mut src,
+            Path::new("n1_main.flac"),
+            None,
+            None,
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(35.0),
+            34.8,
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            true,
+            16_384,
+            None,
+        );
+        buf.close();
+        let _ = drain_h.join();
+
+        let next_carry = match res {
+            UltimateStreamResult::Played {
+                next_carryover,
+                next_pending_end,
+                ..
+            } => {
+                assert!(next_pending_end);
+                next_carryover.expect("expected gapless carryover on N1 main EOF path")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_ne!(
+            next_carry.effective_shaper,
+            NoiseShaperProfile::Bypass,
+            "hot track must carry active noise shaper state"
+        );
+        assert!(
+            next_carry.quantizer_state.is_some(),
+            "N1 main EOF path must export refreshed quantizer_state"
+        );
+        // Run the same pipeline with `flush_for_gapless_unity_f64` alone (no post-flush ending/tail
+        // quantize) to confirm the returned RNG state actually moved past the stale snapshot.
+        let mut ref_sess = pipeline
+            .start_track(
+                src.spec,
+                &audiophile_player_core::headroom::TrackPeakMetadata::default(),
+                false,
+            )
+            .unwrap();
+        let mut ref_src = SyntheticSource::sine(44_100, 0.2, 0.95, false);
+        ref_src.spec.bits_per_sample = 24;
+        let mut ref_tail: Option<(ConvolutionTail, usize)> = Some((
+            ConvolutionTail {
+                sample_rate_hz: 352_800,
+                left: vec![0.01; tail_len],
+                right: vec![-0.01; tail_len],
+            },
+            0,
+        ));
+        while let Ok(Some(blk)) = ref_src.read_next_block(16_384) {
+            let u = ref_sess.process_block_unity_f64(blk).unwrap();
+            if !u.is_empty() {
+                let _ = ref_sess
+                    .quantize_scaled_block(&u, -3.0, &mut ref_tail)
+                    .unwrap();
+            }
+        }
+        let (_, _, stale_carry) = ref_sess.flush_for_gapless_unity_f64(-3.0).unwrap();
+        let stale_rng = stale_carry
+            .and_then(|c| c.quantizer_state)
+            .map(|s| s.rng_state);
+        assert_ne!(
+            next_carry.quantizer_state.map(|s| s.rng_state),
+            stale_rng,
+            "N1: returned carryover quantizer RNG must advance past stale pre-ending snapshot"
+        );
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn n2_seek_into_tail_hit_eof_skips_throughput_fallback() {
+        let db_root = temp_dir("n2_seek_tail");
+        let track_path = db_root.join("tail_seek.flac");
+        fs::write(&track_path, b"tail").unwrap();
+        let ult = UltimateRuntimeContext::for_test(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            db_root.clone(),
+        );
+        let pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy {
+                filter_override: Some(FilterArchetype::GaussLongLp),
+                ..UpsamplerPolicy::default()
+            },
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+        let buf = BoundedBlockStreamBuffer::with_limits(352_800 * 35, Duration::from_secs(35));
+        let ep = buf.current_epoch();
+        // Pre-fill a 1 s cushion so the throughput formula would normally demand high xRT.
+        assert!(buf.push_for_epoch(
+            ep,
+            StreamEvent::PcmBlock(audiophile_player_core::buffer::InterleavedInt32Buffer {
+                sample_rate_hz: 352_800,
+                frames: vec![[0, 0]; 352_800],
+            })
+        ));
+        let mut src = SyntheticSource::sine(44_100, 0.3, 0.5, false);
+        let mut carry = None;
+        let mut backup = None;
+        let mut pend = false;
+        TEST_W2_BLOCK_DELAY_MS.with(|c| c.set(250));
+        let res = stream_track_ultimate_inner(
+            &pipeline,
+            &ult,
+            &buf,
+            ep,
+            || false,
+            &mut src,
+            &track_path,
+            Some(&track_path),
+            None,
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            Some(35.0),
+            34.7,
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            false,
+            16_384,
+            None,
+        );
+        TEST_W2_BLOCK_DELAY_MS.with(|c| c.set(0));
+        assert!(matches!(res, UltimateStreamResult::Played { .. }));
+        let mut seen_filter = None;
+        let mut seen_rule = None;
+        while let Some(ev) = buf.pop_for_epoch_timeout(ep, Duration::from_millis(50)) {
+            if let StreamEvent::TrackStart { report, .. } = ev {
+                let ur = report.ultimate_report.expect("ultimate report");
+                seen_filter = ur.active_filter;
+                seen_rule = Some(ur.winning_rule);
+                assert!(
+                    ur.warnings.iter().all(|w| !w.contains("fallback")),
+                    "N2: unexpected fallback warning: {:?}",
+                    ur.warnings
+                );
+            }
+        }
+        assert_eq!(seen_filter.as_deref(), Some("gauss-long-lp"));
+        assert!(
+            !seen_rule
+                .unwrap_or_default()
+                .starts_with("throughput_fallback"),
+            "N2: hit_eof_in_w0 seek remainder must never downgrade via throughput_fallback"
+        );
+        let _ = fs::remove_dir_all(&db_root);
+    }
+
+    #[test]
+    fn n3_seek_to_eof_on_unknown_length_source_returns_played() {
+        struct EmptyUnknownLenSource {
+            spec: audiophile_player_core::format::StreamSpec,
+        }
+        impl AudioBlockSource for EmptyUnknownLenSource {
+            fn spec(&self) -> audiophile_player_core::format::StreamSpec {
+                self.spec
+            }
+            fn peak_meta(&self) -> audiophile_player_core::headroom::TrackPeakMetadata {
+                audiophile_player_core::headroom::TrackPeakMetadata::default()
+            }
+            fn is_streaming(&self) -> bool {
+                false
+            }
+            fn total_frames(&self) -> Option<u64> {
+                None
+            }
+            fn read_next_block(
+                &mut self,
+                _max_frames: usize,
+            ) -> Result<Option<StereoF64Buffer>, String> {
+                Ok(None)
+            }
+        }
+
+        let db_root = temp_dir("n3_empty_seek");
+        let ult = UltimateRuntimeContext::for_test(
+            UltimateConfig {
+                enabled: true,
+                genre_rules: true,
+                learn_on_play: false,
+            },
+            db_root.clone(),
+        );
+        let pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy::default(),
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+        let buf = BoundedBlockStreamBuffer::new(65_536);
+        let ep = buf.current_epoch();
+        let mut src = EmptyUnknownLenSource {
+            spec: audiophile_player_core::format::StreamSpec {
+                sample_rate_hz: 44_100,
+                bits_per_sample: 16,
+                channels: 2,
+            },
+        };
+        let mut carry = None;
+        let mut backup = None;
+        let mut pend = true;
+        let res = stream_track_ultimate_inner(
+            &pipeline,
+            &ult,
+            &buf,
+            ep,
+            || false,
+            &mut src,
+            Path::new("unknown_eof.flac"),
+            None,
+            None,
+            None,
+            None,
+            PlayModeLabel::SingleFile,
+            None,
+            10.0,
+            &mut carry,
+            &mut backup,
+            &mut pend,
+            false,
+            16_384,
+            None,
+        );
+        assert!(
+            matches!(
+                res,
+                UltimateStreamResult::Played {
+                    next_carryover: None,
+                    next_pending_end: false,
+                    warning: None,
+                    ..
+                }
+            ),
+            "N3: expected clean Played after seeking to EOF on unknown-length source, got: {res:?}"
+        );
+        assert!(!pend, "pending TrackEnd must be flushed");
+        assert!(matches!(
+            buf.pop_for_epoch_timeout(ep, Duration::from_millis(50)),
+            Some(StreamEvent::TrackEnd)
+        ));
         let _ = fs::remove_dir_all(&db_root);
     }
 }

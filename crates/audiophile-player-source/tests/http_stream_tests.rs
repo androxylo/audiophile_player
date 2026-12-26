@@ -217,7 +217,10 @@ fn parses_http_and_https_urls_and_rejects_unsafe_or_unsupported_schemes() {
     assert!(ParsedHttpUrl::parse("ftp://example.com/a.flac").is_err());
     assert!(ParsedHttpUrl::parse("http://127.0.0.1:8080/a\r\nX-Inject: 1").is_err());
     assert!(ParsedHttpUrl::parse("https://user:pass@example.com/a.flac").is_err());
-    assert!(s.resolve_redirect("http://example.com/downgrade.flac").is_err());
+    assert!(
+        s.resolve_redirect("http://example.com/downgrade.flac")
+            .is_err()
+    );
 }
 
 #[test]
@@ -981,7 +984,10 @@ fn sr6_chunked_206_resume_decodes_chunks_cleanly_and_rejects_malformed_chunk_fra
     );
 
     // Also verify leading `+` chunk size and garbage trailing CRLF bytes are rejected.
-    for bad_chunk_body in [b"+4\r\nabcd\r\n0\r\n\r\n".as_slice(), b"4\r\nabcdEXTRA\r\n0\r\n\r\n".as_slice()] {
+    for bad_chunk_body in [
+        b"+4\r\nabcd\r\n0\r\n\r\n".as_slice(),
+        b"4\r\nabcdEXTRA\r\n0\r\n\r\n".as_slice(),
+    ] {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = l.local_addr().unwrap();
         let body_bytes = bad_chunk_body.to_vec();
@@ -1042,4 +1048,68 @@ fn sr15_self_lan_ip_policy_blocks_host_ip_in_canonical_and_encoded_forms() {
     let other_lan: IpAddr = "192.168.1.77".parse().unwrap();
     assert!(!is_blocked_stream_ip(other_lan, policy));
     assert!(validate_stream_host_lexical_with_policy("192.168.1.77", policy).is_ok());
+
+    // Self-IP error message explains the reason clearly.
+    let err = validate_stream_host_lexical_with_policy("192.168.1.50", policy).unwrap_err();
+    assert!(
+        err.contains("this PC's own address"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn f3_self_ip_policy_blocks_other_local_host_adapters() {
+    use audiophile_player_source::http_stream::validate_stream_host_lexical_with_policy;
+    use std::net::{IpAddr, UdpSocket};
+
+    // Detect any real non-loopback local adapter IP via outbound route selection (no packets sent).
+    let Some(real_local_ip) = UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|s| s.connect("8.8.8.8:80").ok().map(|()| s))
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+    else {
+        return;
+    };
+    let synthetic_self: IpAddr = "192.0.2.1".parse().unwrap();
+    let policy = StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(synthetic_self);
+    assert!(
+        is_blocked_stream_ip(real_local_ip, policy),
+        "expected secondary local host adapter {real_local_ip} to be blocked under self-IP policy"
+    );
+    let err =
+        validate_stream_host_lexical_with_policy(&real_local_ip.to_string(), policy).unwrap_err();
+    assert!(
+        err.contains("this PC's own address"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn f8_format_friendly_stream_error_translates_common_failures() {
+    use audiophile_player_source::http_stream::format_friendly_stream_error;
+
+    let cert = format_friendly_stream_error(
+        "TLS handshake failed for 'nas': The certificate chain was issued by an authority that is not trusted (os error -2146893019)",
+    );
+    assert!(cert.contains("untrusted or invalid HTTPS certificate"));
+    assert!(cert.contains("-2146893019"));
+
+    let timeout = format_friendly_stream_error("HTTP stream timed out waiting for audio data");
+    assert!(timeout.contains("stopped responding"));
+    assert!(timeout.contains("timed out"));
+
+    let ssrf = format_friendly_stream_error(
+        "blocked HTTP stream destination 'evil:80' resolved to disallowed address '127.0.0.1'",
+    );
+    assert!(ssrf.contains("blocked for safety"));
+    assert!(ssrf.contains("127.0.0.1"));
+
+    let self_msg = "refused UPnP stream from this PC's own address '192.168.1.50' for security (play local files directly, or stream from a remote UPnP server)";
+    assert_eq!(format_friendly_stream_error(self_msg), self_msg);
+
+    let refused =
+        format_friendly_stream_error("failed connecting to 'nas:8000': connection refused");
+    assert!(refused.contains("check that it is still running"));
 }

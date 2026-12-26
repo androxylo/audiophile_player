@@ -331,9 +331,10 @@ impl RunStateGuard {
     pub fn remove_now(&mut self) {
         if let Some(p) = self.path.take()
             && let Some(cur) = RunStateFile::read_from(&p)
-                && cur.pid == self.pid {
-                    let _ = fs::remove_file(&p);
-                }
+            && cur.pid == self.pid
+        {
+            let _ = fs::remove_file(&p);
+        }
     }
 }
 
@@ -1007,11 +1008,10 @@ pub fn spawn_detached_player(
         }
         if let Some(rs) = RunStateFile::read_default()
             && rs.pid == new_pid
-                && let Ok((200, _)) =
-                    api_v1_request(&rs.url, &rs.token, "GET", "/api/v1/status", None)
-                {
-                    return Ok(rs);
-                }
+            && let Ok((200, _)) = api_v1_request(&rs.url, &rs.token, "GET", "/api/v1/status", None)
+        {
+            return Ok(rs);
+        }
         std::thread::sleep(Duration::from_millis(120));
     }
 
@@ -1121,29 +1121,28 @@ pub fn restart_running_instance_with_clears(
     let new_rs = spawn_detached_player(&merged_argv, Duration::from_secs(15))?;
 
     let mut resumed = false;
-    if was_playing
-        && let Some(folder) = old_folder {
-            let order = if old_mode.to_ascii_lowercase().contains("sequential") {
-                "sequential"
-            } else {
-                "random"
-            };
-            let play_body = JsonValue::obj(vec![
-                ("folder", JsonValue::from(folder)),
-                ("order", JsonValue::from(order)),
-            ]);
-            if api_v1_request(
-                &new_rs.url,
-                &new_rs.token,
-                "POST",
-                "/api/v1/play",
-                Some(&play_body),
-            )
-            .is_ok()
-            {
-                resumed = true;
-            }
+    if was_playing && let Some(folder) = old_folder {
+        let order = if old_mode.to_ascii_lowercase().contains("sequential") {
+            "sequential"
+        } else {
+            "random"
+        };
+        let play_body = JsonValue::obj(vec![
+            ("folder", JsonValue::from(folder)),
+            ("order", JsonValue::from(order)),
+        ]);
+        if api_v1_request(
+            &new_rs.url,
+            &new_rs.token,
+            "POST",
+            "/api/v1/play",
+            Some(&play_body),
+        )
+        .is_ok()
+        {
+            resumed = true;
         }
+    }
 
     let new_options = api_v1_request(&new_rs.url, &new_rs.token, "GET", "/api/v1/status", None)
         .ok()
@@ -1400,7 +1399,10 @@ mod tests {
             .strip_prefix(&expected_prefix)
             .expect("captured URL must target /login?nonce=");
 
-        assert_eq!(out.get("schema").and_then(JsonValue::as_str), Some("ap.open/1"));
+        assert_eq!(
+            out.get("schema").and_then(JsonValue::as_str),
+            Some("ap.open/1")
+        );
         assert_eq!(out.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(out.get("opened").and_then(JsonValue::as_bool), Some(true));
         assert!(out.get("ui_url").is_none());

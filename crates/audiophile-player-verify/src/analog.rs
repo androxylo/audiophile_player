@@ -344,7 +344,9 @@ pub fn try_analyze_analog_loopback(
         ));
     }
     if reference.is_empty() || capture.is_empty() {
-        return Err("analog loopback analysis requires non-empty reference and capture audio".to_string());
+        return Err(
+            "analog loopback analysis requires non-empty reference and capture audio".to_string(),
+        );
     }
     let lag = find_alignment_lag(reference, capture);
     let (r_slice, _) = aligned_slices(reference, capture, lag);

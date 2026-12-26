@@ -25,8 +25,12 @@ use audiophile_player_core::format::StreamSpec;
 use audiophile_player_core::headroom::TrackPeakMetadata;
 use audiophile_player_stream_protocol::{
     AP_STREAM_ABI_VERSION, ApDriverConfig, ApDriverStatus, ApPcmChunkHeader, ApStreamFormat,
+    is_audiodg_name, is_system_or_idle_name, proc_name_str, stage_name,
+};
+#[cfg(windows)]
+use audiophile_player_stream_protocol::{
     DEVICE_WIN32_PATH, IOCTL_AP_GET_STATUS, IOCTL_AP_READ_PCM, IOCTL_AP_RESET_RING,
-    IOCTL_AP_SET_CONFIG, is_audiodg_name, is_system_or_idle_name, proc_name_str, stage_name,
+    IOCTL_AP_SET_CONFIG,
 };
 
 use crate::flac::AudioBlockSource;
@@ -782,10 +786,11 @@ fn drainer_loop(
 
     // 1. Drain any stashed first chunk for this generation (Review #8 B2) before issuing new IOCTLs.
     if let Some((hdr, bytes)) = transport.take_stash_for(generation)
-        && let Err(err) = push_verified_chunk(&hdr, bytes) {
-            finish(CaptureEndReason::Error, Some(err));
-            return;
-        }
+        && let Err(err) = push_verified_chunk(&hdr, bytes)
+    {
+        finish(CaptureEndReason::Error, Some(err));
+        return;
+    }
 
     loop {
         if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {

@@ -80,9 +80,10 @@ fn extract_header_value<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
     let (head, _) = split_response(resp);
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim());
-            }
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim());
+        }
     }
     None
 }
@@ -114,8 +115,8 @@ fn login_and_get_cookie(addr: std::net::SocketAddr, shared: &SharedControl) -> (
         "missing Path=/: {set_cookie}"
     );
     assert!(
-        set_cookie.contains("Max-Age="),
-        "missing Max-Age: {set_cookie}"
+        !set_cookie.contains("Max-Age=") && !set_cookie.contains("Expires="),
+        "session cookie must be ephemeral (no Max-Age/Expires): {set_cookie}"
     );
     let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
     assert!(
@@ -418,7 +419,10 @@ fn spa_assets_nonce_cookie_auth_legacy_404_and_restart_invalidation() {
         .get("position_s")
         .and_then(JsonValue::as_f64)
         .expect("playing status must include numeric position_s");
-    assert!((12.5..=240.0).contains(&pos_s), "unexpected position_s={pos_s}");
+    assert!(
+        (12.5..=240.0).contains(&pos_s),
+        "unexpected position_s={pos_s}"
+    );
     assert_eq!(
         sjson.get("duration_s").and_then(JsonValue::as_f64),
         Some(240.0)
@@ -601,10 +605,6 @@ fn cookie_post_requires_origin_and_sec_fetch_site_and_blocks_csrf() {
         format!(
             "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: null\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
         ),
-        // Missing Sec-Fetch-Site
-        format!(
-            "POST /api/v1/next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
-        ),
         // Cross-site Sec-Fetch-Site
         format!(
             "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
@@ -620,6 +620,19 @@ fn cookie_post_requires_origin_and_sec_fetch_site_and_blocks_csrf() {
         assert_error_envelope(&resp, "HTTP/1.1 403 Forbidden", "forbidden");
         assert_eq!(shared.take_pending_command(), None);
     }
+
+    // Cookie-authenticated POST with valid exact Origin and NO Sec-Fetch-Site is accepted (ap-2 F7).
+    let no_fetch_site = http_request(
+        server.addr(),
+        &format!(
+            "POST /api/v1/pause HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert!(
+        no_fetch_site.starts_with("HTTP/1.1 200 OK"),
+        "POST with exact Origin and omitted Sec-Fetch-Site must succeed, got: {no_fetch_site}"
+    );
+    assert!(shared.take_pending_command().is_some());
 
     let dup_cookie = http_request(
         server.addr(),
@@ -1646,7 +1659,9 @@ fn previous_and_seek_endpoints_validate_auth_csrf_bounds_and_playing_state() {
     assert_error_envelope(
         &http_request(
             addr,
-            &format!("POST /api/v1/previous HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"),
+            &format!(
+                "POST /api/v1/previous HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+            ),
         ),
         "HTTP/1.1 401 Unauthorized",
         "unauthorized",
@@ -1675,15 +1690,33 @@ fn previous_and_seek_endpoints_validate_auth_csrf_bounds_and_playing_state() {
     // 2. Previous works over cookie and Bearer, trips stop_flag.
     stop_flag.store(false, Ordering::SeqCst);
     let prev_cookie = cookie_post(addr, &cookie, "/api/v1/previous", "");
-    assert!(prev_cookie.starts_with("HTTP/1.1 200 OK"), "got: {prev_cookie}");
+    assert!(
+        prev_cookie.starts_with("HTTP/1.1 200 OK"),
+        "got: {prev_cookie}"
+    );
     let prev_json = parse_json_body(&prev_cookie);
-    assert_eq!(prev_json.get("schema").and_then(JsonValue::as_str), Some("ap.action/1"));
-    assert_eq!(prev_json.get("action").and_then(JsonValue::as_str), Some("previous"));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::Previous));
+    assert_eq!(
+        prev_json.get("schema").and_then(JsonValue::as_str),
+        Some("ap.action/1")
+    );
+    assert_eq!(
+        prev_json.get("action").and_then(JsonValue::as_str),
+        Some("previous")
+    );
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::Previous)
+    );
     assert!(stop_flag.load(Ordering::SeqCst));
 
     // 3. Seek while paused returns 409 Conflict (not_playing).
-    let paused_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":15}"#);
+    let paused_seek = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/seek",
+        TEST_TOKEN,
+        r#"{"position_s":15}"#,
+    );
     assert_error_envelope(&paused_seek, "HTTP/1.1 409 Conflict", "not_playing");
     assert_eq!(shared.take_pending_command(), None);
 
@@ -1715,16 +1748,40 @@ fn previous_and_seek_endpoints_validate_auth_csrf_bounds_and_playing_state() {
     let ok_seek = cookie_post(addr, &cookie, "/api/v1/seek", r#"{"position_s":42.1256}"#);
     assert!(ok_seek.starts_with("HTTP/1.1 200 OK"), "got: {ok_seek}");
     let ok_json = parse_json_body(&ok_seek);
-    assert_eq!(ok_json.get("action").and_then(JsonValue::as_str), Some("seek"));
-    assert_eq!(ok_json.get("position_s").and_then(JsonValue::as_f64), Some(42.126));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::SeekMs(42_126)));
+    assert_eq!(
+        ok_json.get("action").and_then(JsonValue::as_str),
+        Some("seek")
+    );
+    assert_eq!(
+        ok_json.get("position_s").and_then(JsonValue::as_f64),
+        Some(42.126)
+    );
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::SeekMs(42_126))
+    );
     assert!(stop_flag.load(Ordering::SeqCst));
 
-    let clamped_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":999}"#);
-    assert!(clamped_seek.starts_with("HTTP/1.1 200 OK"), "got: {clamped_seek}");
+    let clamped_seek = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/seek",
+        TEST_TOKEN,
+        r#"{"position_s":999}"#,
+    );
+    assert!(
+        clamped_seek.starts_with("HTTP/1.1 200 OK"),
+        "got: {clamped_seek}"
+    );
     let clamped_json = parse_json_body(&clamped_seek);
-    assert_eq!(clamped_json.get("position_s").and_then(JsonValue::as_f64), Some(120.0));
-    assert_eq!(shared.take_pending_command(), Some(ControlCommand::SeekMs(120_000)));
+    assert_eq!(
+        clamped_json.get("position_s").and_then(JsonValue::as_f64),
+        Some(120.0)
+    );
+    assert_eq!(
+        shared.take_pending_command(),
+        Some(ControlCommand::SeekMs(120_000))
+    );
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
@@ -1754,7 +1811,10 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
     let body = resp.split_once("\r\n\r\n").unwrap().1;
     let spec = JsonValue::parse(body).expect("openapi.json must be valid JSON");
-    assert_eq!(spec.get("openapi").and_then(JsonValue::as_str), Some("3.1.0"));
+    assert_eq!(
+        spec.get("openapi").and_then(JsonValue::as_str),
+        Some("3.1.0")
+    );
 
     let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1770,7 +1830,9 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
     );
 
     // 3. Every /api/v1 route handled by server.rs is documented in openapi.json paths.
-    let paths = spec.get("paths").expect("openapi.json missing paths object");
+    let paths = spec
+        .get("paths")
+        .expect("openapi.json missing paths object");
     for (route, method) in [
         ("/api/v1/status", "get"),
         ("/api/v1/events", "get"),
@@ -1803,8 +1865,9 @@ fn openapi_spec_is_valid_json_in_sync_with_docs_and_covers_all_api_v1_routes() {
     }
 
     // Also guard against newly added route arms in handle_api_v1() missing from openapi.json.
-    let server_rs = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"))
-        .expect("read server.rs");
+    let server_rs =
+        fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"))
+            .expect("read server.rs");
     for line in server_rs.lines() {
         let trimmed = line.trim();
         if (trimmed.starts_with("(\"GET\",") || trimmed.starts_with("(\"POST\","))
@@ -1864,10 +1927,19 @@ fn shutdown_rejects_malformed_json_and_non_string_when() {
         TEST_TOKEN,
         r#"{"when":"after_track"}"#,
     );
-    assert!(ok_resp.starts_with("HTTP/1.1 202 Accepted"), "got: {ok_resp}");
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 202 Accepted"),
+        "got: {ok_resp}"
+    );
     let json = parse_json_body(&ok_resp);
-    assert_eq!(json.get("when").and_then(JsonValue::as_str), Some("after_track"));
-    assert_eq!(json.get("immediate").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        json.get("when").and_then(JsonValue::as_str),
+        Some("after_track")
+    );
+    assert_eq!(
+        json.get("immediate").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert!(shared.is_shutdown_after_track());
     assert!(!shared.is_shutdown());
 
@@ -1892,7 +1964,13 @@ fn seek_does_not_discard_queued_pause_or_play_command() {
     // and keep Pause intact!
     let pause_resp = bearer_req(addr, "POST", "/api/v1/pause", TEST_TOKEN, "");
     assert!(pause_resp.starts_with("HTTP/1.1 200 OK"));
-    let seek_resp = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":12.5}"#);
+    let seek_resp = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/seek",
+        TEST_TOKEN,
+        r#"{"position_s":12.5}"#,
+    );
     assert_error_envelope(&seek_resp, "HTTP/1.1 409 Conflict", "not_playing");
     assert_eq!(shared.take_pending_command(), Some(ControlCommand::Pause));
 
@@ -1939,7 +2017,9 @@ fn evicted_session_closes_open_sse_stream() {
     // Mint 16 fresh sessions to evict session 1 (MAX_ACTIVE_SESSIONS = 16).
     for _ in 0..16 {
         let nonce = shared.issue_login_nonce().unwrap();
-        let _ = shared.consume_login_nonce_and_create_session(&nonce).unwrap();
+        let _ = shared
+            .consume_login_nonce_and_create_session(&nonce)
+            .unwrap();
     }
 
     // The server must close the SSE socket promptly once session 1 is evicted.
@@ -2032,9 +2112,7 @@ fn validate_against_schema(
     if let Some(enum_vals) = schema.get("enum").and_then(JsonValue::as_array)
         && !enum_vals.iter().any(|e| e == val)
     {
-        return Err(format!(
-            "{path}: value {val:?} not in enum {enum_vals:?}"
-        ));
+        return Err(format!("{path}: value {val:?} not in enum {enum_vals:?}"));
     }
 
     if let Some(n) = val.as_f64() {
@@ -2070,7 +2148,9 @@ fn validate_against_schema(
             for (k, v) in obj {
                 if let Some(prop_schema) = props.get(k) {
                     validate_against_schema(root, prop_schema, v, &format!("{path}.{k}"))?;
-                } else if schema.get("additionalProperties").and_then(JsonValue::as_bool)
+                } else if schema
+                    .get("additionalProperties")
+                    .and_then(JsonValue::as_bool)
                     == Some(false)
                 {
                     return Err(format!("{path}: unexpected additional property '{k}'"));
@@ -2112,9 +2192,7 @@ fn response_schema<'a>(
         .get("content")
         .and_then(|c| c.get("application/json"))
         .and_then(|m| m.get("schema"))
-        .unwrap_or_else(|| {
-            panic!("missing application/json schema for {method} {route} {status}")
-        })
+        .unwrap_or_else(|| panic!("missing application/json schema for {method} {route} {status}"))
 }
 
 #[test]
@@ -2169,13 +2247,23 @@ fn openapi_get_responses_conform_to_spec_schemas() {
 
     // 2. Validate representative POST 200/202 responses against ActionResponse & LoginNonceResponse.
     for (route, body_str, expected_prefix, status_code) in [
-        ("/api/v1/play", r#"{"order":"random"}"#, "HTTP/1.1 200 OK", "200"),
+        (
+            "/api/v1/play",
+            r#"{"order":"random"}"#,
+            "HTTP/1.1 200 OK",
+            "200",
+        ),
         ("/api/v1/pause", "", "HTTP/1.1 200 OK", "200"),
         ("/api/v1/resume", "", "HTTP/1.1 200 OK", "200"),
         ("/api/v1/next", "", "HTTP/1.1 200 OK", "200"),
         ("/api/v1/previous", "", "HTTP/1.1 200 OK", "200"),
         ("/api/v1/login-nonce", "", "HTTP/1.1 200 OK", "200"),
-        ("/api/v1/shutdown", r#"{"when":"after_track"}"#, "HTTP/1.1 202 Accepted", "202"),
+        (
+            "/api/v1/shutdown",
+            r#"{"when":"after_track"}"#,
+            "HTTP/1.1 202 Accepted",
+            "202",
+        ),
     ] {
         let resp = bearer_req(addr, "POST", route, TEST_TOKEN, body_str);
         assert!(
@@ -2208,7 +2296,13 @@ fn openapi_get_responses_conform_to_spec_schemas() {
         .unwrap_or_else(|e| panic!("OpenAPI 400 mismatch: {e}"));
 
     shared.set_paused("test paused");
-    let conflict_seek = bearer_req(addr, "POST", "/api/v1/seek", TEST_TOKEN, r#"{"position_s":5}"#);
+    let conflict_seek = bearer_req(
+        addr,
+        "POST",
+        "/api/v1/seek",
+        TEST_TOKEN,
+        r#"{"position_s":5}"#,
+    );
     assert!(conflict_seek.starts_with("HTTP/1.1 409 Conflict"));
     let conflict_json = parse_json_body(&conflict_seek);
     let schema_409 = response_schema(&spec, "/api/v1/seek", "post", "409");

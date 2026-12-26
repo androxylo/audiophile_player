@@ -93,9 +93,9 @@ fn detect_install_kind_for_exe(exe: Option<&Path>) -> &'static str {
             && (parent.join("unins000.exe").is_file()
                 || lower.contains("\\program files\\audiophile player\\")
                 || lower.contains("\\program files (x86)\\audiophile player\\"))
-            {
-                return "setup";
-            }
+        {
+            return "setup";
+        }
         if lower.contains("\\target\\release\\") || lower.contains("\\target\\debug\\") {
             return "source";
         }
@@ -258,15 +258,16 @@ fn evaluate_autostart_status(
         );
     }
     if let Some(cur) = current_exe
-        && normalize_win_path_key(&target) != normalize_win_path_key(cur) {
-            return DoctorCheck::fail(
-                "tray_autostart",
-                "warn",
-                format!("enabled -> {} (differs from current exe)", target.display()),
-                "Start with Windows points to a different copy of audiophile-player.exe",
-                "Toggle Start with Windows in the tray menu or run `audiophile-player --tray-autostart on` from the copy you want to use",
-            );
-        }
+        && normalize_win_path_key(&target) != normalize_win_path_key(cur)
+    {
+        return DoctorCheck::fail(
+            "tray_autostart",
+            "warn",
+            format!("enabled -> {} (differs from current exe)", target.display()),
+            "Start with Windows points to a different copy of audiophile-player.exe",
+            "Toggle Start with Windows in the tray menu or run `audiophile-player --tray-autostart on` from the copy you want to use",
+        );
+    }
     DoctorCheck::pass("tray_autostart", format!("enabled -> {}", target.display()))
 }
 
@@ -1606,11 +1607,9 @@ mod tests {
         };
 
         let t0 = std::time::Instant::now();
-        let res = run_command_stdout_with_timeout(
-            &mut slow_cmd,
-            std::time::Duration::from_millis(150),
-        )
-        .expect("spawn must succeed");
+        let res =
+            run_command_stdout_with_timeout(&mut slow_cmd, std::time::Duration::from_millis(150))
+                .expect("spawn must succeed");
         assert!(res.is_none(), "slow command must time out and be killed");
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(2),

@@ -19,7 +19,10 @@ use audiophile_player_testkit::{
     splitmix64,
 };
 
-fn corpus_files_or_fixture(test: &'static str, limit: Option<usize>) -> (u64, FormatFilter, Vec<(PathBuf, String)>) {
+fn corpus_files_or_fixture(
+    test: &'static str,
+    limit: Option<usize>,
+) -> (u64, FormatFilter, Vec<(PathBuf, String)>) {
     match corpus_with_limit(test, &["flac"], limit) {
         Source::Corpus(c) => {
             let mut items = Vec::new();
@@ -42,7 +45,12 @@ fn corpus_files_or_fixture(test: &'static str, limit: Option<usize>) -> (u64, Fo
     }
 }
 
-fn check_single_file_p1_p3(path: &Path, rel: &str, seed: u64, filter: FormatFilter) -> Option<bool> {
+fn check_single_file_p1_p3(
+    path: &Path,
+    rel: &str,
+    seed: u64,
+    filter: FormatFilter,
+) -> Option<bool> {
     let mut reader = match FlacBlockReader::open(path) {
         Ok(r) => r,
         Err(e) if e.starts_with(UNSUPPORTED_CHANNEL_LAYOUT_PREFIX) => {
@@ -177,9 +185,7 @@ fn corpus_flac_decode_md5_and_random_chunks_match_streaminfo_and_full_decode() {
             }
         }
     }
-    println!(
-        "corpus[p1/p3]: checked={checked} md5_unset={md5_unset}/{checked} seed={seed:#x}"
-    );
+    println!("corpus[p1/p3]: checked={checked} md5_unset={md5_unset}/{checked} seed={seed:#x}");
 }
 
 #[test]
@@ -270,7 +276,10 @@ fn corpus_skip_frames_then_read_equals_full_decode_suffix() {
             "reader must report is_eof() after skipping past EOF file={rel} seed={seed:#x}"
         );
         assert!(
-            r_eof.read_next_block(1024).expect("read after eof").is_none(),
+            r_eof
+                .read_next_block(1024)
+                .expect("read after eof")
+                .is_none(),
             "read after past-EOF skip must return None"
         );
     }
@@ -331,9 +340,7 @@ fn corpus_metadata_parse_never_errors_and_peak_meta_finite() {
         let _track_meta = reader.track_meta();
         checked += 1;
     }
-    println!(
-        "corpus[p12]: checked={checked} unsupported={unsupported} seed={seed:#x}"
-    );
+    println!("corpus[p12]: checked={checked} unsupported={unsupported} seed={seed:#x}");
     // Ensure corpus() default helper compiles and is exercised cleanly too.
     let _ = corpus("corpus_metadata_parse_probe", &["flac"]);
 }

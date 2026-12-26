@@ -535,9 +535,10 @@ fn cmd_migrate(
 
     // 2. Optionally collect `<track.flac>.ap.yaml` sidecars under `sidecar_root`.
     if let Some(root_dir) = sidecar_root
-        && root_dir.is_dir() {
-            collect_sidecar_yamls_recursive(root_dir, &mut entries);
-        }
+        && root_dir.is_dir()
+    {
+        collect_sidecar_yamls_recursive(root_dir, &mut entries);
+    }
 
     if entries.is_empty() {
         return Ok(format!(
@@ -710,9 +711,10 @@ fn collect_schema1_yamls_in_dir(dir: &Path, dst: &mut Vec<TrackDbEntry>) {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("yaml"))
             && let Ok(text) = fs::read_to_string(&p)
-                && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
-                    dst.push(parsed);
-                }
+            && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text)
+        {
+            dst.push(parsed);
+        }
     }
 }
 
@@ -728,11 +730,11 @@ fn collect_sidecar_yamls_recursive(dir: &Path, dst: &mut Vec<TrackDbEntry>) {
             n.to_string_lossy()
                 .to_ascii_lowercase()
                 .ends_with(".ap.yaml")
-        })
-            && let Ok(text) = fs::read_to_string(&p)
-                && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text) {
-                    dst.push(parsed);
-                }
+        }) && let Ok(text) = fs::read_to_string(&p)
+            && let Ok(parsed) = TrackDbEntry::from_yaml_str(&text)
+        {
+            dst.push(parsed);
+        }
     }
 }
 

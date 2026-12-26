@@ -196,9 +196,10 @@ pub fn extract_xml_tag_attribute(xml: &str, tag_local: &str, attr_name: &str) ->
         let found_local = full_name.rsplit(':').next().unwrap_or(full_name);
         if found_local == tag_local
             && let Some(attrs) = parts.next()
-                && let Some(v) = parse_attribute_from_slice(attrs, attr_name) {
-                    return Some(xml_unescape(&v));
-                }
+            && let Some(v) = parse_attribute_from_slice(attrs, attr_name)
+        {
+            return Some(xml_unescape(&v));
+        }
         i = gt + 1;
     }
     None

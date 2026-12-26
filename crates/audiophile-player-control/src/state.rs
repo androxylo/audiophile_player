@@ -263,7 +263,12 @@ impl SharedControl {
 
     /// Wait until `state_seq != last_seq`, `shutdown`, `stop`, or `timeout` elapses.
     /// Returns `true` when the caller should terminate its SSE stream (`stop` or `shutdown`).
-    pub fn wait_for_state_change(&self, last_seq: u64, timeout: Duration, stop: &AtomicBool) -> bool {
+    pub fn wait_for_state_change(
+        &self,
+        last_seq: u64,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -404,10 +409,9 @@ impl SharedControl {
                 st.pending_commands.push_back(other);
             }
         }
-        if trip_sink_stop
-            && let Some(flag) = st.sink_stop_flag.as_ref() {
-                flag.store(true, Ordering::SeqCst);
-            }
+        if trip_sink_stop && let Some(flag) = st.sink_stop_flag.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
         st.state_seq = st.state_seq.wrapping_add(1);
         self.cv.notify_all();
         self.state_cv.notify_all();
@@ -763,9 +767,11 @@ impl SharedControl {
             0.0
         };
         if let Some(d) = dur
-            && d > 0.0 && offset > d {
-                offset = d;
-            }
+            && d > 0.0
+            && offset > d
+        {
+            offset = d;
+        }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.live_output_peak_u32.store(0, Ordering::Relaxed);
         st.is_playing = true;
@@ -859,9 +865,11 @@ impl SharedControl {
                 elapsed += started.elapsed().as_secs_f64();
             }
             if let Some(d) = dur
-                && d > 0.0 && elapsed > d {
-                    elapsed = d;
-                }
+                && d > 0.0
+                && elapsed > d
+            {
+                elapsed = d;
+            }
             if !elapsed.is_finite() || elapsed < 0.0 {
                 elapsed = 0.0;
             }
@@ -1128,12 +1136,21 @@ mod tests {
         );
         let snap1 = ctrl.snapshot();
         assert_eq!(snap1.duration_s, Some(0.05));
-        let p1 = snap1.position_s.expect("position_s must be Some while playing");
-        assert!((0.02..=0.05).contains(&p1), "unexpected initial position {p1}");
+        let p1 = snap1
+            .position_s
+            .expect("position_s must be Some while playing");
+        assert!(
+            (0.02..=0.05).contains(&p1),
+            "unexpected initial position {p1}"
+        );
 
         std::thread::sleep(Duration::from_millis(60));
         let snap2 = ctrl.snapshot();
-        assert_eq!(snap2.position_s, Some(0.05), "position must clamp at duration_s");
+        assert_eq!(
+            snap2.position_s,
+            Some(0.05),
+            "position must clamp at duration_s"
+        );
 
         // JSON rounds cleanly to millisecond precision.
         let status = ctrl.api_v1_status_json();

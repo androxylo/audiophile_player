@@ -98,7 +98,6 @@ dependencies = [
  "audiophile-player-control",
  "audiophile-player-core",
  "audiophile-player-source",
- "audiophile-player-testkit",
  "windows-sys",
 ]
 

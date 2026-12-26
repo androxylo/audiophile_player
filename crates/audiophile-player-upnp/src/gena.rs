@@ -311,10 +311,11 @@ impl GenaEventHub {
 
     fn enqueue(&self, job: NotifyJob) -> bool {
         if let Ok(txs) = self.txs.lock()
-            && !txs.is_empty() {
-                let idx = sid_worker_index(&job.sid, txs.len());
-                return txs[idx].try_send(job).is_ok();
-            }
+            && !txs.is_empty()
+        {
+            let idx = sid_worker_index(&job.sid, txs.len());
+            return txs[idx].try_send(job).is_ok();
+        }
         false
     }
 }

@@ -128,9 +128,10 @@ impl Default for TrackDbEntry {
 /// used strictly by `audiophile-player filters migrate`.
 pub fn default_legacy_trackdb_dir() -> PathBuf {
     if let Some(cfg) = crate::config::PlayerConfig::default_user_config_path()
-        && let Some(parent) = cfg.parent() {
-            return parent.join("trackdb");
-        }
+        && let Some(parent) = cfg.parent()
+    {
+        return parent.join("trackdb");
+    }
     PathBuf::from("trackdb")
 }
 
@@ -170,9 +171,11 @@ impl TrackDbEntry {
         let flush_peak = |cur: &mut Option<PostChainPeakEntry>,
                           dst: &mut Vec<PostChainPeakEntry>| {
             if let Some(p) = cur.take()
-                && !p.key.upsampler.is_empty() && p.peak_dbfs.is_finite() {
-                    dst.push(p);
-                }
+                && !p.key.upsampler.is_empty()
+                && p.peak_dbfs.is_finite()
+            {
+                dst.push(p);
+            }
         };
 
         for (idx, raw_line) in text.lines().enumerate() {
@@ -245,10 +248,10 @@ impl TrackDbEntry {
                     continue;
                 } else if indent >= 6
                     && let (Some(p), Some((pk, pv))) = (cur_peak.as_mut(), trimmed.split_once(':'))
-                    {
-                        apply_peak_field(p, pk.trim(), pv.trim(), line_no)?;
-                        continue;
-                    }
+                {
+                    apply_peak_field(p, pk.trim(), pv.trim(), line_no)?;
+                    continue;
+                }
             }
 
             if indent <= 2 && in_peaks_list {

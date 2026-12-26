@@ -69,10 +69,11 @@ pub fn is_legacy_schema_yaml(text: &str) -> bool {
         }
         if let Some((k_raw, v_raw)) = split_yaml_key_val(trimmed)
             && let Ok(k) = parse_yaml_string(k_raw)
-                && k == "schema"
-                    && let Ok(ver) = v_raw.trim().parse::<u32>() {
-                        return ver < FILTER_DB_SCHEMA_VERSION;
-                    }
+            && k == "schema"
+            && let Ok(ver) = v_raw.trim().parse::<u32>()
+        {
+            return ver < FILTER_DB_SCHEMA_VERSION;
+        }
         break;
     }
     false
@@ -705,8 +706,7 @@ impl AlbumAnalysisFile {
         #[cfg(windows)]
         {
             let needle = file_name.to_lowercase();
-            self
-                .tracks
+            self.tracks
                 .iter()
                 .find(|(k, _)| k.to_lowercase() == needle)
                 .map(|(_, v)| v)
@@ -724,8 +724,7 @@ impl AlbumAnalysisFile {
         #[cfg(windows)]
         {
             let needle = file_name.to_lowercase();
-            self
-                .tracks
+            self.tracks
                 .keys()
                 .find(|k| k.to_lowercase() == needle)
                 .cloned()
@@ -971,10 +970,9 @@ impl AlbumAnalysisFile {
                             format!("album YAML line {line_no}: invalid scanned_unix_s '{val}'")
                         })?;
                     }
-                    "tracks"
-                        if val != "{}" => {
-                            in_tracks = true;
-                        }
+                    "tracks" if val != "{}" => {
+                        in_tracks = true;
+                    }
                     _ => {}
                 }
                 continue;
@@ -1070,10 +1068,9 @@ impl AlbumAnalysisFile {
                             }
                         }
                     }
-                    "post_chain_peaks"
-                        if val != "[]" => {
-                            cur_subsection = "post_chain_peaks";
-                        }
+                    "post_chain_peaks" if val != "[]" => {
+                        cur_subsection = "post_chain_peaks";
+                    }
                     _ => {}
                 }
                 continue;
@@ -1247,10 +1244,9 @@ impl RelinkReport {
                     "generated_unix_s" => {
                         out.generated_unix_s = val.parse().unwrap_or(0);
                     }
-                    "moves"
-                        if val != "[]" => {
-                            in_moves = true;
-                        }
+                    "moves" if val != "[]" => {
+                        in_moves = true;
+                    }
                     _ => {}
                 }
             } else if in_moves {
@@ -1419,18 +1415,20 @@ impl FilterDbStore {
     /// Default per-user central directory (`%APPDATA%\audiophile-player\filterdb`).
     pub fn default_dir() -> PathBuf {
         if let Some(cfg) = PlayerConfig::default_user_config_path()
-            && let Some(parent) = cfg.parent() {
-                return parent.join("filterdb");
-            }
+            && let Some(parent) = cfg.parent()
+        {
+            return parent.join("filterdb");
+        }
         PathBuf::from("filterdb")
     }
 
     /// Default per-user choices file (`%APPDATA%\audiophile-player\my-filters.yaml`).
     pub fn default_choices_path() -> PathBuf {
         if let Some(cfg) = PlayerConfig::default_user_config_path()
-            && let Some(parent) = cfg.parent() {
-                return parent.join("my-filters.yaml");
-            }
+            && let Some(parent) = cfg.parent()
+        {
+            return parent.join("my-filters.yaml");
+        }
         PathBuf::from("my-filters.yaml")
     }
 
@@ -1875,12 +1873,13 @@ impl FilterDbStore {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("yaml"))
                     && let Ok(meta) = fs::metadata(&p)
-                        && meta.len() <= MAX_ALBUM_YAML_BYTES as u64
-                            && let Ok(text) = fs::read_to_string(&p)
-                                && !is_legacy_schema_yaml(&text)
-                                    && let Ok(album) = AlbumAnalysisFile::from_yaml_str(&text) {
-                                        out.push((p, album));
-                                    }
+                    && meta.len() <= MAX_ALBUM_YAML_BYTES as u64
+                    && let Ok(text) = fs::read_to_string(&p)
+                    && !is_legacy_schema_yaml(&text)
+                    && let Ok(album) = AlbumAnalysisFile::from_yaml_str(&text)
+                {
+                    out.push((p, album));
+                }
             }
         }
         out
@@ -1911,12 +1910,13 @@ fn is_stale_lock(lock_path: &Path) -> bool {
         && let Some(pid_s) = txt
             .split_whitespace()
             .find_map(|tok| tok.strip_prefix("pid="))
-            && let Ok(pid) = pid_s.parse::<u32>() {
-                if pid == std::process::id() || is_process_alive(pid) {
-                    return false;
-                }
-                return true;
-            }
+        && let Ok(pid) = pid_s.parse::<u32>()
+    {
+        if pid == std::process::id() || is_process_alive(pid) {
+            return false;
+        }
+        return true;
+    }
     let age_s = meta
         .modified()
         .ok()

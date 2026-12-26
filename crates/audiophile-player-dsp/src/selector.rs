@@ -771,25 +771,26 @@ impl UpsamplerPicker {
         };
 
         if filter == FilterArchetype::SimpleTest
-            && let UpsampleRatio::Integer(r) = ratio {
-                let mult = r as usize;
-                match simple_test_taps_per_phase(mult, self.policy.max_taps) {
-                    None => {
-                        reason.push_str(&format!(
-                            " [error: --max-taps {} below {}x minimum {} taps]",
-                            self.policy.max_taps,
-                            mult,
-                            mult * SIMPLE_TEST_MIN_TAPS_PER_PHASE
-                        ));
-                    }
-                    Some(tpp) if tpp < SIMPLE_TEST_QUALITY_FLOOR_TAPS_PER_PHASE => {
-                        reason.push_str(&format!(
+            && let UpsampleRatio::Integer(r) = ratio
+        {
+            let mult = r as usize;
+            match simple_test_taps_per_phase(mult, self.policy.max_taps) {
+                None => {
+                    reason.push_str(&format!(
+                        " [error: --max-taps {} below {}x minimum {} taps]",
+                        self.policy.max_taps,
+                        mult,
+                        mult * SIMPLE_TEST_MIN_TAPS_PER_PHASE
+                    ));
+                }
+                Some(tpp) if tpp < SIMPLE_TEST_QUALITY_FLOOR_TAPS_PER_PHASE => {
+                    reason.push_str(&format!(
                             " [warn: {tpp} taps/phase below {SIMPLE_TEST_QUALITY_FLOOR_TAPS_PER_PHASE}-tap quality floor]"
                         ));
-                    }
-                    Some(_) => {}
                 }
+                Some(_) => {}
             }
+        }
 
         SelectedDspPlan {
             source_rate_hz: source.sample_rate_hz,
@@ -958,28 +959,27 @@ fn resolve_ultimate_filter_choice(
         _ => false,
     };
 
-    if phase_beats_filter
-        && let Some(ref phase_ev) = fused.phase_override {
-            match phase_ev.value {
-                PhaseTagOverride::Minimum => {
-                    return (
-                        FilterArchetype::MinphaseLong,
-                        "user_phase_min".to_string(),
-                        format!("ultimate: {} -> minphase-long", phase_ev.detail),
-                        warnings,
-                    );
-                }
-                PhaseTagOverride::Intermediate => {
-                    return (
-                        FilterArchetype::IntermediateLong,
-                        "user_phase_ip".to_string(),
-                        format!("ultimate: {} -> intermediate-long", phase_ev.detail),
-                        warnings,
-                    );
-                }
-                PhaseTagOverride::Linear => {}
+    if phase_beats_filter && let Some(ref phase_ev) = fused.phase_override {
+        match phase_ev.value {
+            PhaseTagOverride::Minimum => {
+                return (
+                    FilterArchetype::MinphaseLong,
+                    "user_phase_min".to_string(),
+                    format!("ultimate: {} -> minphase-long", phase_ev.detail),
+                    warnings,
+                );
             }
+            PhaseTagOverride::Intermediate => {
+                return (
+                    FilterArchetype::IntermediateLong,
+                    "user_phase_ip".to_string(),
+                    format!("ultimate: {} -> intermediate-long", phase_ev.detail),
+                    warnings,
+                );
+            }
+            PhaseTagOverride::Linear => {}
         }
+    }
 
     if let Some(ref uf) = fused.user_filter {
         match FilterArchetype::from_str(&uf.value) {
@@ -1554,10 +1554,11 @@ pub fn resolve_active_selection(
             policy,
             genre_rules,
             used_cached_wt,
-        ) {
-            selection.suggested_filter = sug_sel.plan.filter;
-            selection.suggested_rule = sug_sel.winning_rule;
-        }
+        )
+    {
+        selection.suggested_filter = sug_sel.plan.filter;
+        selection.suggested_rule = sug_sel.winning_rule;
+    }
     Ok(selection)
 }
 

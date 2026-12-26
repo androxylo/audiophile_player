@@ -28,9 +28,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
 ] }
 
-[dev-dependencies]
-audiophile-player-testkit = { path = "../audiophile-player-testkit" }
-
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
 targets = ["x86_64-pc-windows-msvc"]

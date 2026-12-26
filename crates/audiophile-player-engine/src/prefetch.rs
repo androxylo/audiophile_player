@@ -542,9 +542,10 @@ impl BoundedBlockStreamBuffer {
         if st.epoch == expected_epoch {
             if skip_front_track_start
                 && matches!(st.events.front(), Some((StreamEvent::TrackStart { .. }, _)))
-                && let Some((StreamEvent::TrackStart { path, .. }, _)) = st.pop_front_event() {
-                    skipped_front_path = Some(path);
-                }
+                && let Some((StreamEvent::TrackStart { path, .. }, _)) = st.pop_front_event()
+            {
+                skipped_front_path = Some(path);
+            }
             if let Some(next_idx) = st.events.iter().position(|(ev, _)| {
                 matches!(
                     ev,
@@ -704,6 +705,131 @@ impl BoundedBlockStreamBuffer {
                     st.pinned_guards.insert(ptr_key, guard);
                 }
                 st.push_back_event(event, block_peak_u32);
+                if guards.is_empty() && drops.is_empty() {
+                    let (g2, d2) = st.swap_deferred_with_spares();
+                    if guards.capacity() == 0 {
+                        guards = g2;
+                    } else {
+                        st.restore_spares(g2, Vec::new());
+                    }
+                    if drops.capacity() == 0 {
+                        drops = d2;
+                    } else {
+                        st.restore_spares(Vec::new(), d2);
+                    }
+                }
+                self.cv.notify_all();
+                drop(st);
+                guards.clear();
+                drops.clear();
+                if guards.capacity() > 0 || drops.capacity() > 0 {
+                    let mut st2 = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st2.restore_spares(guards, drops);
+                }
+                return true;
+            }
+            if !drops.is_empty() || !guards.is_empty() {
+                drop(st);
+                guards.clear();
+                drops.clear();
+                st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.restore_spares(guards, drops);
+                let (g2, d2) = st.swap_deferred_with_spares();
+                guards = g2;
+                drops = d2;
+                continue;
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            if guards.is_empty() && drops.is_empty() {
+                st.restore_spares(guards, drops);
+                let (g2, d2) = st.swap_deferred_with_spares();
+                guards = g2;
+                drops = d2;
+            }
+        }
+    }
+
+    /// Producer side: atomically push a small ordered batch of events (for example
+    /// `[TrackEnd(A), TrackStart(B), PcmBlock(first)]`) under a single `self.inner` lock so the
+    /// RT pump never observes a half-queued track transition (`ap-1 N7`).
+    ///
+    /// Preserves F10 (page locking outside `self.inner`) and unlock-before-free ordering on
+    /// stale/closed epochs.
+    pub fn push_many_for_epoch(&self, epoch: u64, events: Vec<StreamEvent>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        self.drain_deferred_drops();
+
+        let mut prepared: Vec<(StreamEvent, u32)> = Vec::with_capacity(events.len());
+        let mut batch_frames: usize = 0;
+        let mut batch_dur_ns: u128 = 0;
+        let mut pre_pinned: Vec<(usize, PinGuard)> = Vec::new();
+        let pin = self.pin_blocks.load(Ordering::Relaxed);
+
+        for ev in events {
+            let (frames, dur_ns, _) = event_metrics(&ev);
+            batch_frames = batch_frames.saturating_add(frames);
+            batch_dur_ns = batch_dur_ns.saturating_add(dur_ns);
+            let peak_u32 = match &ev {
+                StreamEvent::PcmBlock(b) => pcm_block_peak_u32(&b.frames),
+                _ => 0,
+            };
+            if pin
+                && let StreamEvent::PcmBlock(ref b) = ev
+                && !b.frames.is_empty()
+            {
+                let ptr_key = b.frames.as_ptr() as usize;
+                #[cfg(test)]
+                let on_lock = self.test_on_lock.lock().unwrap().clone();
+                #[cfg(test)]
+                let on_unlock = self.test_on_unlock.lock().unwrap().clone().map(|cb| {
+                    let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || cb(ptr_key));
+                    f
+                });
+                let guard = PinGuard::lock_slice(
+                    &b.frames,
+                    #[cfg(test)]
+                    on_lock.as_ref(),
+                    #[cfg(test)]
+                    on_unlock,
+                );
+                pre_pinned.push((ptr_key, guard));
+            }
+            prepared.push((ev, peak_u32));
+        }
+
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guards, mut drops) = st.swap_deferred_with_spares();
+        loop {
+            if st.closed || st.epoch != epoch {
+                drop(st);
+                drop(pre_pinned);
+                drop(prepared);
+                guards.clear();
+                drops.clear();
+                if guards.capacity() > 0 || drops.capacity() > 0 {
+                    let mut st2 = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st2.restore_spares(guards, drops);
+                }
+                return false;
+            }
+            let effective_dur_cap = st
+                .epoch_duration_cap_ns
+                .map_or(st.max_buffered_duration_ns, |c| {
+                    c.min(st.max_buffered_duration_ns)
+                });
+            if batch_frames == 0
+                || st.buffered_frames == 0
+                || (st.buffered_frames + batch_frames <= st.max_buffered_frames
+                    && st.buffered_duration_ns.saturating_add(batch_dur_ns) <= effective_dur_cap)
+            {
+                for (ptr_key, guard) in pre_pinned {
+                    st.pinned_guards.insert(ptr_key, guard);
+                }
+                for (ev, peak_u32) in prepared {
+                    st.push_back_event(ev, peak_u32);
+                }
                 if guards.is_empty() && drops.is_empty() {
                     let (g2, d2) = st.swap_deferred_with_spares();
                     if guards.capacity() == 0 {
@@ -1333,9 +1459,10 @@ mod tests {
         let flag = Arc::clone(&saw_unlocked);
         *buf.test_on_lock.lock().unwrap() = Some(Arc::new(move || {
             if let Some(b) = buf_weak.upgrade()
-                && b.inner.try_lock().is_ok() {
-                    flag.store(true, Ordering::SeqCst);
-                }
+                && b.inner.try_lock().is_ok()
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
         }));
 
         let ep = buf.current_epoch();
@@ -1466,5 +1593,78 @@ mod tests {
             assert!(st.deferred_guards.capacity() >= INITIAL_DEFERRED_DROP_CAPACITY);
             assert!(st.deferred_drops.capacity() >= INITIAL_DEFERRED_DROP_CAPACITY);
         }
+    }
+
+    #[test]
+    fn push_many_for_epoch_enables_atomic_gapless_crossing_n7() {
+        use audiophile_player_core::config::ConvolutionConfig;
+        use audiophile_player_core::format::StreamSpec;
+        use audiophile_player_core::headroom::TrackPeakMetadata;
+        use audiophile_player_dsp::pipeline::AudioPipeline;
+        use audiophile_player_dsp::selector::UpsamplerPolicy;
+
+        let buf = BoundedBlockStreamBuffer::new(65_536);
+        let ep = buf.current_epoch();
+        let pipeline = AudioPipeline::with_rew_config_full_tail(
+            UpsamplerPolicy::default(),
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
+        let report = pipeline
+            .start_track(
+                StreamSpec {
+                    sample_rate_hz: 44_100,
+                    bits_per_sample: 24,
+                    channels: 2,
+                },
+                &TrackPeakMetadata::default(),
+                false,
+            )
+            .unwrap()
+            .report()
+            .clone();
+        let out_rate = report.output_rate_hz;
+        let wf = report.wire_format;
+        let b1 = make_block_at(out_rate, 64);
+        let b2 = make_block_at(out_rate, 64);
+
+        // Seed Track A's final block.
+        assert!(buf.push_for_epoch(ep, StreamEvent::PcmBlock(b1)));
+        // Atomically push [TrackEnd(A), TrackStart(B), PcmBlock(B0)] in one call.
+        assert!(buf.push_many_for_epoch(
+            ep,
+            vec![
+                StreamEvent::TrackEnd,
+                StreamEvent::TrackStart {
+                    path: PathBuf::from("b.flac"),
+                    upnp_uri: None,
+                    upnp_next_gen: None,
+                    upnp_transport_gen: None,
+                    mode_label: PlayModeLabel::SingleFile,
+                    report,
+                    total_duration_s: Some(1.0),
+                    position_offset_s: 0.0,
+                    had_gapless_carryover: true,
+                },
+                StreamEvent::PcmBlock(b2),
+            ],
+        ));
+
+        // First pop returns Track A's block.
+        assert!(matches!(
+            buf.try_pop_continuous_pcm_block_with_peak(ep, out_rate, wf, false)
+                .0,
+            PopBlockResult::Block(_)
+        ));
+        // Second pop crosses TrackEnd(A) + TrackStart(B) seamlessly straight to B0.
+        assert!(matches!(
+            buf.try_pop_continuous_pcm_block_with_peak(ep, out_rate, wf, false)
+                .0,
+            PopBlockResult::Block(_)
+        ));
+        // Verify TrackStart(B) was recorded as a completed seamless transition.
+        let tr = buf.wait_completed_transition(&AtomicBool::new(true), Duration::from_millis(10));
+        assert!(matches!(tr, Some(StreamEvent::TrackStart { path, .. }) if path == *"b.flac"));
     }
 }

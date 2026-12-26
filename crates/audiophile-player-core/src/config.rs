@@ -185,24 +185,26 @@ impl ConvolutionConfig {
             return Ok(());
         }
         if let Some(ref dir) = self.dir
-            && !dir.is_dir() {
-                return Err(format!(
-                    "[convolution] configured 'dir' does not exist or is not a directory: '{}'",
-                    dir.display()
-                ));
-            }
+            && !dir.is_dir()
+        {
+            return Err(format!(
+                "[convolution] configured 'dir' does not exist or is not a directory: '{}'",
+                dir.display()
+            ));
+        }
         for (label, opt) in [
             ("file", &self.file),
             ("file_352800", &self.file_352800),
             ("file_384000", &self.file_384000),
         ] {
             if let Some(path) = opt
-                && !path.is_file() {
-                    return Err(format!(
-                        "[convolution] configured '{label}' does not exist or is not a file: '{}'",
-                        path.display()
-                    ));
-                }
+                && !path.is_file()
+            {
+                return Err(format!(
+                    "[convolution] configured '{label}' does not exist or is not a file: '{}'",
+                    path.display()
+                ));
+            }
         }
         Ok(())
     }
@@ -257,12 +259,13 @@ impl QuantizerConfig {
             ));
         }
         if let Some(ref shaper) = self.shaper
-            && !is_valid_shaper_name(shaper) {
-                return Err(format!(
-                    "[quantizer] unknown 'shaper' '{shaper}'; expected auto, bypass, tpdf, \
+            && !is_valid_shaper_name(shaper)
+        {
+            return Err(format!(
+                "[quantizer] unknown 'shaper' '{shaper}'; expected auto, bypass, tpdf, \
                      ns-gentle-2, ns-sharp-5, ns-smooth-15, or ns-wide-9 (alias wide40-9)"
-                ));
-            }
+            ));
+        }
         Ok(())
     }
 }
@@ -364,33 +367,39 @@ impl PlayerSectionConfig {
             OutputTransport::parse(out).map_err(|e| format!("[player] {e}"))?;
         }
         if let Some(ref f) = self.filter
-            && !f.eq_ignore_ascii_case("auto") && !is_known_filter_name(f) {
-                return Err(format!(
-                    "[player] unknown 'filter' '{f}'; expected auto or a known filter name"
-                ));
-            }
+            && !f.eq_ignore_ascii_case("auto")
+            && !is_known_filter_name(f)
+        {
+            return Err(format!(
+                "[player] unknown 'filter' '{f}'; expected auto or a known filter name"
+            ));
+        }
         if let Some(t) = self.max_taps
-            && (t == 0 || t > 4_000_000) {
-                return Err(format!(
-                    "[player] invalid 'max_taps' ({t}); expected 1..=4000000"
-                ));
-            }
+            && (t == 0 || t > 4_000_000)
+        {
+            return Err(format!(
+                "[player] invalid 'max_taps' ({t}); expected 1..=4000000"
+            ));
+        }
         if let Some(r) = self.max_rate
-            && !crate::format::is_valid_max_rate(r) {
-                return Err(format!(
-                    "[player] invalid 'max_rate' ({r}); expected one of 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000"
-                ));
-            }
+            && !crate::format::is_valid_max_rate(r)
+        {
+            return Err(format!(
+                "[player] invalid 'max_rate' ({r}); expected one of 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000"
+            ));
+        }
         if let Some(p) = self.port
-            && p == 0 {
-                return Err("[player] 'port' must be in 1..=65535".to_string());
-            }
+            && p == 0
+        {
+            return Err("[player] 'port' must be in 1..=65535".to_string());
+        }
         if let Some(ref o) = self.opt
-            && !ALLOWED_OPT_LEVELS.iter().any(|a| a.eq_ignore_ascii_case(o)) {
-                return Err(format!(
-                    "[player] invalid 'opt' '{o}'; expected normal, high, or extreme"
-                ));
-            }
+            && !ALLOWED_OPT_LEVELS.iter().any(|a| a.eq_ignore_ascii_case(o))
+        {
+            return Err(format!(
+                "[player] invalid 'opt' '{o}'; expected normal, high, or extreme"
+            ));
+        }
         Ok(())
     }
 }
@@ -1008,22 +1017,24 @@ impl PlayerConfig {
         }
 
         if let Some(path) = local_path
-            && path.is_file() {
-                let config = Self::load_from_file(path)?;
-                return Ok(LoadedPlayerConfig {
-                    config,
-                    source_path: Some(path.to_path_buf()),
-                });
-            }
+            && path.is_file()
+        {
+            let config = Self::load_from_file(path)?;
+            return Ok(LoadedPlayerConfig {
+                config,
+                source_path: Some(path.to_path_buf()),
+            });
+        }
 
         if let Some(path) = user_path
-            && path.is_file() {
-                let config = Self::load_from_file(path)?;
-                return Ok(LoadedPlayerConfig {
-                    config,
-                    source_path: Some(path.to_path_buf()),
-                });
-            }
+            && path.is_file()
+        {
+            let config = Self::load_from_file(path)?;
+            return Ok(LoadedPlayerConfig {
+                config,
+                source_path: Some(path.to_path_buf()),
+            });
+        }
 
         Ok(LoadedPlayerConfig {
             config: Self::default(),
@@ -1466,16 +1477,17 @@ pub fn upsert_toml_key_preserving_comments(
             let stripped = strip_toml_comment(line);
             let trimmed = stripped.trim();
             if let Some((raw_k, _)) = trimmed.split_once('=')
-                && raw_k.trim() == target_key {
-                    let trailing_comment = &line[stripped.len()..];
-                    *line = if trailing_comment.is_empty() {
-                        new_line.clone()
-                    } else {
-                        format!("{new_line} {trailing_comment}")
-                    };
-                    replaced = true;
-                    break;
-                }
+                && raw_k.trim() == target_key
+            {
+                let trailing_comment = &line[stripped.len()..];
+                *line = if trailing_comment.is_empty() {
+                    new_line.clone()
+                } else {
+                    format!("{new_line} {trailing_comment}")
+                };
+                replaced = true;
+                break;
+            }
         }
         if !replaced {
             let mut insert_at = sec_end;
@@ -1518,10 +1530,11 @@ pub fn unset_toml_key_preserving_comments(
         }
         if in_sec
             && let Some((raw_k, _)) = stripped.split_once('=')
-                && raw_k.trim() == target_key {
-                    remove_idx = Some(i);
-                    break;
-                }
+            && raw_k.trim() == target_key
+        {
+            remove_idx = Some(i);
+            break;
+        }
     }
 
     if let Some(idx) = remove_idx {

@@ -17,9 +17,7 @@ use audiophile_player_source::flac::{
     AudioBlockSource, UNSUPPORTED_CHANNEL_LAYOUT_PREFIX, decode_flac_full_memory,
     decode_flac_full_memory_int32,
 };
-use audiophile_player_source::http_stream::{
-    HttpAudioSource, HttpStreamHints, StreamTargetPolicy,
-};
+use audiophile_player_source::http_stream::{HttpAudioSource, HttpStreamHints, StreamTargetPolicy};
 use audiophile_player_testkit::{corpus_or_skip, splitmix64};
 
 const MAX_HTTP_CORPUS_BYTES: u64 = 200 * 1024 * 1024;
@@ -93,10 +91,7 @@ fn spawn_loopback_server(
     (url, handle)
 }
 
-fn drain_http_source(
-    url: &str,
-    seek_offset_s: Option<f64>,
-) -> (Vec<f64>, Vec<f64>) {
+fn drain_http_source(url: &str, seek_offset_s: Option<f64>) -> (Vec<f64>, Vec<f64>) {
     let mut src = HttpAudioSource::open_at_offset_with_policy(
         url,
         &HttpStreamHints::default(),

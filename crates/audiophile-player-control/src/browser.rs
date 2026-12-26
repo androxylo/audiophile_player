@@ -92,9 +92,11 @@ fn list_folder_entries_inner(dir: &Path, allowed_root: Option<&Path>) -> FolderL
 /// are encoded with an unambiguous hex prefix so no OS path characters are ever lost to U+FFFD.
 pub fn encode_path_token(path: &Path) -> String {
     if let Some(s) = path.to_str()
-        && !s.starts_with(RAW_OS_PATH_PREFIX_UTF16) && !s.starts_with(RAW_OS_PATH_PREFIX_BYTES) {
-            return s.to_owned();
-        }
+        && !s.starts_with(RAW_OS_PATH_PREFIX_UTF16)
+        && !s.starts_with(RAW_OS_PATH_PREFIX_BYTES)
+    {
+        return s.to_owned();
+    }
 
     #[cfg(windows)]
     {
@@ -252,9 +254,10 @@ fn hex_val(b: u8) -> Option<u8> {
 pub fn parse_form_param(encoded: &str, key: &str) -> Option<String> {
     for pair in encoded.split('&') {
         if let Some((k, v)) = pair.split_once('=')
-            && url_decode(k) == key {
-                return Some(url_decode(v));
-            }
+            && url_decode(k) == key
+        {
+            return Some(url_decode(v));
+        }
     }
     None
 }

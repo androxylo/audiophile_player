@@ -249,6 +249,77 @@ fn playback_stats_merge_from_preserves_prior_event_mode_counters_and_histogram()
 }
 
 #[test]
+fn f6_prefill_replay_pump_replays_bytes_without_double_counting_frames() {
+    use audiophile_player_output_win::sink::PlaybackStats;
+    use audiophile_player_output_win::wasapi_exclusive::PrefillReplayPump;
+    use audiophile_player_output_win::wdm_ks::WaveRtPumpSource;
+
+    struct SlicePump {
+        data: Vec<u8>,
+        pos: usize,
+        wf: DacWireFormat,
+    }
+    impl WaveRtPumpSource for SlicePump {
+        fn wire_format(&self) -> DacWireFormat {
+            self.wf
+        }
+        fn frames_written(&self) -> usize {
+            self.pos / self.bytes_per_frame()
+        }
+        fn is_eof(&self) -> bool {
+            self.pos >= self.data.len()
+        }
+        fn fill_slice(&mut self, dst: &mut [u8]) -> usize {
+            let bpf = self.bytes_per_frame();
+            let avail = self.data.len() - self.pos;
+            let take = (avail.min(dst.len())) / bpf * bpf;
+            dst[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            take / bpf
+        }
+        fn fill_fade_out_slice(&mut self, dst: &mut [u8]) -> usize {
+            self.fill_slice(dst)
+        }
+    }
+
+    let wf = DacWireFormat::Int32;
+    let bpf = wf.bytes_per_frame();
+    // 6 frames total: 2 frames prefilled (already popped from inner pump), 4 remaining.
+    let all_bytes: Vec<u8> = (0u8..(6 * bpf) as u8).collect();
+    let prefill = all_bytes[..2 * bpf].to_vec();
+    let mut inner = SlicePump {
+        data: all_bytes[2 * bpf..].to_vec(),
+        pos: 0,
+        wf,
+    };
+    let mut replay = PrefillReplayPump::new(prefill, &mut inner);
+    let mut out = vec![0u8; 6 * bpf];
+    // Read in two calls: 1 frame (still inside prefill), then 5 frames (1 prefill + 4 inner).
+    assert!(!replay.is_eof());
+    let f1 = replay.fill_slice(&mut out[..bpf]);
+    assert_eq!(f1, 1);
+    assert!(!replay.is_eof());
+    let f2 = replay.fill_slice(&mut out[bpf..]);
+    assert_eq!(f2, 5);
+    assert!(replay.is_eof());
+    assert_eq!(out, all_bytes);
+
+    // Merging prior startup timeout stats (frames_played = 0) yields exact total frames played.
+    let prior = PlaybackStats {
+        frames_played: 0,
+        underrun_halves: 1,
+        ..PlaybackStats::default()
+    };
+    let mut push = PlaybackStats {
+        frames_played: f1 + f2,
+        ..PlaybackStats::default()
+    };
+    push.merge_from(&prior);
+    assert_eq!(push.frames_played, 6);
+    assert_eq!(push.underrun_halves, 1);
+}
+
+#[test]
 fn wdm_ks_stop_fade_propagates_pump_error_instead_of_swallowing() {
     use audiophile_player_output_win::wdm_ks::{
         WaveRtLoopController, WaveRtPumpSource, WaveRtRingLayout,

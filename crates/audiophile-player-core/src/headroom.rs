@@ -219,79 +219,85 @@ impl TrackPeakMetadata {
             return None;
         }
         if let Some(p) = self.true_peak_linear
-            && p.is_finite() && p > 0.0 {
-                if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
-                    return None;
-                }
-                let below_sample_peak = self.replaygain_track_peak.is_some_and(|sp| {
-                    sp.is_finite() && sp > 0.0 && p < sp * (1.0 - PEAK_TAG_ROUNDING_TOLERANCE)
-                });
-                if !below_sample_peak {
-                    let dbfs = 20.0 * p.log10();
-                    if dbfs >= min_db - 1e-9 {
-                        return Some(ClassifiedPeak {
-                            linear: p,
-                            dbfs,
-                            kind: PeakKind::TruePeak,
-                            source_tag: "TRUE_PEAK",
-                        });
-                    }
+            && p.is_finite()
+            && p > 0.0
+        {
+            if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
+                return None;
+            }
+            let below_sample_peak = self.replaygain_track_peak.is_some_and(|sp| {
+                sp.is_finite() && sp > 0.0 && p < sp * (1.0 - PEAK_TAG_ROUNDING_TOLERANCE)
+            });
+            if !below_sample_peak {
+                let dbfs = 20.0 * p.log10();
+                if dbfs >= min_db - 1e-9 {
+                    return Some(ClassifiedPeak {
+                        linear: p,
+                        dbfs,
+                        kind: PeakKind::TruePeak,
+                        source_tag: "TRUE_PEAK",
+                    });
                 }
             }
+        }
 
         // §2 tag sanity: track sample peak must be <= album sample peak (within 0.5% rounding)
         // whenever both positive finite tags exist.
         if let (Some(tp), Some(ap)) = (self.replaygain_track_peak, self.replaygain_album_peak)
             && tp.is_finite()
-                && ap.is_finite()
-                && tp > 0.0
-                && ap > 0.0
-                && tp > ap * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE)
-            {
-                return None;
-            }
+            && ap.is_finite()
+            && tp > 0.0
+            && ap > 0.0
+            && tp > ap * (1.0 + PEAK_TAG_ROUNDING_TOLERANCE)
+        {
+            return None;
+        }
 
         // Priority 3: REPLAYGAIN_TRACK_PEAK.
         if let Some(p) = self.replaygain_track_peak
-            && p.is_finite() && p > 0.0 {
-                if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
-                    return None;
-                }
-                if let Some(dbfs) = realistic_dbfs_for_bits(p, bits_per_sample) {
-                    let kind = if p > sp_upper * (1.0 + SAMPLE_PEAK_UPPER_ROUNDING_TOLERANCE) {
-                        PeakKind::TruePeak
-                    } else {
-                        PeakKind::SamplePeak
-                    };
-                    return Some(ClassifiedPeak {
-                        linear: p,
-                        dbfs,
-                        kind,
-                        source_tag: "REPLAYGAIN_TRACK_PEAK",
-                    });
-                }
+            && p.is_finite()
+            && p > 0.0
+        {
+            if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
+                return None;
             }
+            if let Some(dbfs) = realistic_dbfs_for_bits(p, bits_per_sample) {
+                let kind = if p > sp_upper * (1.0 + SAMPLE_PEAK_UPPER_ROUNDING_TOLERANCE) {
+                    PeakKind::TruePeak
+                } else {
+                    PeakKind::SamplePeak
+                };
+                return Some(ClassifiedPeak {
+                    linear: p,
+                    dbfs,
+                    kind,
+                    source_tag: "REPLAYGAIN_TRACK_PEAK",
+                });
+            }
+        }
 
         // Priority 4: REPLAYGAIN_ALBUM_PEAK.
         if let Some(p) = self.replaygain_album_peak
-            && p.is_finite() && p > 0.0 {
-                if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
-                    return None;
-                }
-                if let Some(dbfs) = realistic_dbfs_for_bits(p, bits_per_sample) {
-                    let kind = if p > sp_upper * (1.0 + SAMPLE_PEAK_UPPER_ROUNDING_TOLERANCE) {
-                        PeakKind::TruePeak
-                    } else {
-                        PeakKind::SamplePeak
-                    };
-                    return Some(ClassifiedPeak {
-                        linear: p,
-                        dbfs,
-                        kind,
-                        source_tag: "REPLAYGAIN_ALBUM_PEAK",
-                    });
-                }
+            && p.is_finite()
+            && p > 0.0
+        {
+            if p > MAX_REALISTIC_TRUE_PEAK_LINEAR + 1e-9 {
+                return None;
             }
+            if let Some(dbfs) = realistic_dbfs_for_bits(p, bits_per_sample) {
+                let kind = if p > sp_upper * (1.0 + SAMPLE_PEAK_UPPER_ROUNDING_TOLERANCE) {
+                    PeakKind::TruePeak
+                } else {
+                    PeakKind::SamplePeak
+                };
+                return Some(ClassifiedPeak {
+                    linear: p,
+                    dbfs,
+                    kind,
+                    source_tag: "REPLAYGAIN_ALBUM_PEAK",
+                });
+            }
+        }
 
         None
     }

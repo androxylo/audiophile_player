@@ -790,14 +790,8 @@ fn issue23_p3_select_ultimate_headroom_v2_binary_step_dac_margin_and_streaming_t
             a_up_mp,
             m_q,
         );
-        let d_str = select_ultimate_headroom_v2(
-            &quiet_exact,
-            true,
-            conv_boost,
-            Some(-10.0),
-            a_up_mp,
-            m_q,
-        );
+        let d_str =
+            select_ultimate_headroom_v2(&quiet_exact, true, conv_boost, Some(-10.0), a_up_mp, m_q);
         let expected_s = -(a_up_mp + conv_boost.unwrap_or(0.0) + m_q + dm);
         assert!(
             (d_unk.convolution_scale_db - expected_s).abs() < 1e-9,

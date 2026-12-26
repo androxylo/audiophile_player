@@ -332,13 +332,84 @@ fn canonicalize_ip_for_match(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Return `true` if `ip` is currently assigned to any local network interface on this host.
+///
+/// Uses a local `UdpSocket::bind((ip, 0))` kernel check (zero network traffic) so secondary
+/// Ethernet/Wi-Fi adapters, Hyper-V/WSL `vEthernet`, VPN, and IPv6 ULA/global addresses are all
+/// recognized as local (`ap-2 F3`).
+fn is_local_host_ip(ip: IpAddr) -> bool {
+    let canon = canonicalize_ip_for_match(ip);
+    match canon {
+        IpAddr::V4(v4)
+            if v4.octets()[0] == 0
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast() =>
+        {
+            false
+        }
+        IpAddr::V6(v6) if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() => false,
+        _ => std::net::UdpSocket::bind((canon, 0)).is_ok(),
+    }
+}
+
+/// Return `true` when `policy` blocks self-host streams and `ip` matches either the recorded
+/// receiving interface IP or any other local network interface on this host (`ap-2 F3`).
+pub fn is_self_host_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
+    if let StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip) = policy {
+        canonicalize_ip_for_match(ip) == canonicalize_ip_for_match(self_ip) || is_local_host_ip(ip)
+    } else {
+        false
+    }
+}
+
+/// Format an HTTP/TLS/network stream open error in plain English while preserving the raw detail
+/// in parentheses (`ap-2 F8`).
+pub fn format_friendly_stream_error(raw: &str) -> String {
+    if raw.contains("this PC's own address") {
+        return raw.to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("certificate")
+        || lower.contains("untrusted")
+        || lower.contains("authority")
+        || lower.contains("expired")
+        || lower.contains("-2146893019")
+        || lower.contains("0x80090325")
+        || lower.contains("-2146762487")
+        || lower.contains("-2146762495")
+        || lower.contains("-2146762481")
+    {
+        return format!(
+            "The music server uses an untrusted or invalid HTTPS certificate; try using its http:// address ({raw})"
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return format!("The music server stopped responding ({raw})");
+    }
+    if lower.contains("disallowed address")
+        || lower.contains("disallowed loopback")
+        || lower.contains("disallowed http stream")
+    {
+        return format!("This address is blocked for safety (loopback/link-local) ({raw})");
+    }
+    if lower.contains("failed resolving") || lower.contains("no addresses resolved") {
+        return format!("Could not find the music server on the network ({raw})");
+    }
+    if lower.contains("refused") {
+        return format!(
+            "Could not connect to the music server; check that it is still running ({raw})"
+        );
+    }
+    raw.to_string()
+}
+
 /// Return `true` if `ip` is disallowed as an HTTP audio stream destination under `policy`.
 pub fn is_blocked_stream_ip(ip: IpAddr, policy: StreamTargetPolicy) -> bool {
     let blocks_loopback = !matches!(policy, StreamTargetPolicy::AllowLoopback);
-    if let StreamTargetPolicy::BlockLoopbackLinkLocalAndSelf(self_ip) = policy
-        && canonicalize_ip_for_match(ip) == canonicalize_ip_for_match(self_ip) {
-            return true;
-        }
+    if is_self_host_stream_ip(ip, policy) {
+        return true;
+    }
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
@@ -375,8 +446,8 @@ pub fn validate_stream_host_lexical(host: &str) -> Result<(), String> {
     validate_stream_host_lexical_with_policy(host, StreamTargetPolicy::BlockLoopbackAndLinkLocal)
 }
 
-/// Zero-I/O lexical check enforcing [`StreamTargetPolicy`] (including optional self-LAN IP
-/// blocking for remote UPnP peers).
+/// Zero-I/O lexical check enforcing [`StreamTargetPolicy`]; when `policy` is
+/// `BlockLoopbackLinkLocalAndSelf`, also rejects any address assigned to a local host interface.
 pub fn validate_stream_host_lexical_with_policy(
     host: &str,
     policy: StreamTargetPolicy,
@@ -396,14 +467,22 @@ pub fn validate_stream_host_lexical_with_policy(
     {
         return Err(format!("disallowed loopback stream host '{host}'"));
     }
-    if let Ok(ip) = no_dot.parse::<IpAddr>() {
-        if is_blocked_stream_ip(ip, policy) {
-            return Err(format!("disallowed HTTP stream destination address '{ip}'"));
+    let parsed_ip = no_dot
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| parse_non_canonical_ipv4(no_dot).map(IpAddr::V4));
+    if let Some(ip) = parsed_ip
+        && is_blocked_stream_ip(ip, policy)
+    {
+        if !is_blocked_stream_ip(ip, StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+            && is_self_host_stream_ip(ip, policy)
+        {
+            return Err(format!(
+                "refused UPnP stream from this PC's own address '{ip}' for security (play local files directly, or stream from a remote UPnP server)"
+            ));
         }
-    } else if let Some(v4) = parse_non_canonical_ipv4(no_dot)
-        && is_blocked_stream_ip(IpAddr::V4(v4), policy) {
-            return Err(format!("disallowed HTTP stream destination address '{v4}'"));
-        }
+        return Err(format!("disallowed HTTP stream destination address '{ip}'"));
+    }
     Ok(())
 }
 
@@ -665,17 +744,17 @@ impl HttpBodyReader {
         // Review #6 Finding #15: if the server sent a `Content-Range` header, require its
         // byte-range start to match `self.bytes_consumed` exactly so mismatched offsets never
         // splice corrupted audio into the PCM stream.
-        if parsed.content_range_seen
-            && parsed.content_range_start != Some(self.bytes_consumed) {
-                return Ok(false);
-            }
+        if parsed.content_range_seen && parsed.content_range_start != Some(self.bytes_consumed) {
+            return Ok(false);
+        }
         // Verify resumed response supplies the exact remaining byte count when declared,
         // and adopt `parsed.framing` (SR6: prevents chunked 206 resume from splicing chunk-size
         // lines into PCM/audio bytes).
         if let BodyFraming::ContentLength(cl) = parsed.framing
-            && cl != remaining {
-                return Ok(false);
-            }
+            && cl != remaining
+        {
+            return Ok(false);
+        }
         self.stream = parsed.stream;
         self.buffered = parsed.leftover;
         self.framing = parsed.framing;
@@ -807,9 +886,7 @@ impl Read for HttpBodyReader {
                         }
                         let size_line = self.read_raw_line(256)?;
                         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-                        if hex_part.is_empty()
-                            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
+                        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidData,
                                 format!("invalid HTTP chunk size '{hex_part}'"),
@@ -962,8 +1039,9 @@ fn wrap_tls_with_deadline(
     // Drive the SChannel handshake on a non-blocking socket so `WouldBlock` yields
     // `MidHandshake` cleanly while we enforce BOTH cooperative `cancel` and a strict total
     // wall-clock deadline (preventing dripping-byte handshake stalls).
-    tcp.set_nonblocking(true)
-        .map_err(|e| format!("failed switching TCP socket to nonblocking for TLS handshake: {e}"))?;
+    tcp.set_nonblocking(true).map_err(|e| {
+        format!("failed switching TCP socket to nonblocking for TLS handshake: {e}")
+    })?;
 
     let deadline = Instant::now() + handshake_timeout;
     let mut state = builder.connect(cred, tcp);
@@ -1003,16 +1081,14 @@ fn wrap_tls_with_deadline(
         .set_nonblocking(false)
         .map_err(|e| format!("failed restoring blocking mode after TLS handshake: {e}"))?;
     let _ = tls.get_ref().set_read_timeout(Some(HTTP_READ_POLL_SLICE));
-    let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = tls
+        .get_ref()
+        .set_write_timeout(Some(Duration::from_secs(5)));
     Ok(StreamTransport::Tls(Box::new(tls)))
 }
 
 #[cfg(not(windows))]
-fn wrap_tls(
-    _tcp: TcpStream,
-    _host: &str,
-    _cancel: &AtomicBool,
-) -> Result<StreamTransport, String> {
+fn wrap_tls(_tcp: TcpStream, _host: &str, _cancel: &AtomicBool) -> Result<StreamTransport, String> {
     Err("HTTPS streams are only supported on Windows (SChannel) in this build".to_string())
 }
 
@@ -1036,6 +1112,14 @@ fn connect_tcp_with_timeout(
     // non-canonical IPv4 literals, dual-record bypasses, and redirect targets).
     for addr in &addrs {
         if is_blocked_stream_ip(addr.ip(), policy) {
+            if !is_blocked_stream_ip(addr.ip(), StreamTargetPolicy::BlockLoopbackAndLinkLocal)
+                && is_self_host_stream_ip(addr.ip(), policy)
+            {
+                return Err(format!(
+                    "refused UPnP stream from this PC's own address '{}' for security (play local files directly, or stream from a remote UPnP server)",
+                    addr.ip()
+                ));
+            }
             return Err(format!(
                 "blocked HTTP stream destination '{host}:{port}' resolved to disallowed address '{}'",
                 addr.ip()
@@ -1933,13 +2017,16 @@ impl<R: Read> GenericFlacDecoder<R> {
         let frames = filled / ch;
         let sample_count = frames * ch;
         if sample_count > 0
-            && let Some(ref mut hasher) = self.md5_hasher {
-                hasher.update_raw_samples(&self.scratch[..sample_count]);
-            }
-        if self.eof && !self.saw_decode_error
-            && let Some(hasher) = self.md5_hasher.take() {
-                self.finalized_md5 = Some(hasher.finalize());
-            }
+            && let Some(ref mut hasher) = self.md5_hasher
+        {
+            hasher.update_raw_samples(&self.scratch[..sample_count]);
+        }
+        if self.eof
+            && !self.saw_decode_error
+            && let Some(hasher) = self.md5_hasher.take()
+        {
+            self.finalized_md5 = Some(hasher.finalize());
+        }
         if frames == 0 {
             return Ok(None);
         }
@@ -2137,17 +2224,18 @@ impl HttpAudioSource {
                 if byte_offset > 0
                     && let Ok(ranged_body) =
                         HttpBodyReader::connect_with_policy(url, Some(byte_offset), policy, cancel)
-                        && ranged_body.is_partial_content() {
-                            let rem_len = ranged_body.content_length();
-                            return Self::from_lpcm(
-                                PrefixedReader::new(&[], ranged_body),
-                                rate,
-                                ch,
-                                bits,
-                                rem_len,
-                                content_length.map(|l| l / frame_bytes),
-                            );
-                        }
+                    && ranged_body.is_partial_content()
+                {
+                    let rem_len = ranged_body.content_length();
+                    return Self::from_lpcm(
+                        PrefixedReader::new(&[], ranged_body),
+                        rate,
+                        ch,
+                        bits,
+                        rem_len,
+                        content_length.map(|l| l / frame_bytes),
+                    );
+                }
             }
             Self::from_lpcm(prefixed, rate, ch, bits, content_length, None)?
         } else {
@@ -2159,20 +2247,22 @@ impl HttpAudioSource {
         };
 
         if let Some(target_s) = seek_offset_s
-            && target_s.is_finite() && target_s > 0.0 {
-                let mut skip_frames = (target_s * f64::from(source.spec.sample_rate_hz))
-                    .round()
-                    .max(0.0) as u64;
-                while skip_frames > 0 {
-                    let step = (skip_frames as usize).min(16_384);
-                    match source.read_next_block(step)? {
-                        Some(b) if !b.is_empty() => {
-                            skip_frames = skip_frames.saturating_sub(b.len() as u64);
-                        }
-                        _ => break,
+            && target_s.is_finite()
+            && target_s > 0.0
+        {
+            let mut skip_frames = (target_s * f64::from(source.spec.sample_rate_hz))
+                .round()
+                .max(0.0) as u64;
+            while skip_frames > 0 {
+                let step = (skip_frames as usize).min(16_384);
+                match source.read_next_block(step)? {
+                    Some(b) if !b.is_empty() => {
+                        skip_frames = skip_frames.saturating_sub(b.len() as u64);
                     }
+                    _ => break,
                 }
             }
+        }
 
         Ok(source)
     }
@@ -2371,16 +2461,18 @@ pub fn parse_lpcm_params(
             let part = part.trim();
             if rate.is_none()
                 && let Some(v) = part.strip_prefix("rate=")
-                    && let Ok(r) = v.trim().parse::<u32>()
-                        && r > 0 {
-                            rate = Some(r);
-                        }
+                && let Ok(r) = v.trim().parse::<u32>()
+                && r > 0
+            {
+                rate = Some(r);
+            }
             if channels.is_none()
                 && let Some(v) = part.strip_prefix("channels=")
-                    && let Ok(c) = v.trim().parse::<u16>()
-                        && c > 0 {
-                            channels = Some(c);
-                        }
+                && let Ok(c) = v.trim().parse::<u16>()
+                && c > 0
+            {
+                channels = Some(c);
+            }
         }
     };
 

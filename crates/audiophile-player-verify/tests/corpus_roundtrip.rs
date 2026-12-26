@@ -27,7 +27,10 @@ use audiophile_player_verify::runner::{NullRunConfig, run_loopback_null_buffers}
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
-fn corpus_or_fixture(test: &'static str, max_files: usize) -> (u64, FormatFilter, bool, Vec<(PathBuf, String)>) {
+fn corpus_or_fixture(
+    test: &'static str,
+    max_files: usize,
+) -> (u64, FormatFilter, bool, Vec<(PathBuf, String)>) {
     match corpus_with_limit(test, &["flac"], Some(max_files)) {
         Source::Corpus(c) => {
             let mut files = Vec::new();

@@ -211,22 +211,26 @@ pub fn contains_unquoted_yaml_special(line: &str) -> bool {
             in_single = !in_single;
             continue;
         }
-        if !in_double && !in_single && matches!(ch, '!' | '&' | '*')
-            && (i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'{' | b'[')) {
-                // YAML 1.2 anchors (`&name`) and aliases (`*name`) must be immediately followed by
-                // a non-whitespace, non-flow-indicator character; standalone `" & "` (e.g.
-                // `Simon & Garfunkel:`) or `" * "` are plain scalar text, not anchors/aliases.
-                if ch == '!' {
-                    return true;
-                }
-                if let Some(&next) = bytes.get(i + 1)
-                    && !matches!(
-                        next,
-                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
-                    ) {
-                        return true;
-                    }
+        if !in_double
+            && !in_single
+            && matches!(ch, '!' | '&' | '*')
+            && (i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'{' | b'['))
+        {
+            // YAML 1.2 anchors (`&name`) and aliases (`*name`) must be immediately followed by
+            // a non-whitespace, non-flow-indicator character; standalone `" & "` (e.g.
+            // `Simon & Garfunkel:`) or `" * "` are plain scalar text, not anchors/aliases.
+            if ch == '!' {
+                return true;
             }
+            if let Some(&next) = bytes.get(i + 1)
+                && !matches!(
+                    next,
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                )
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -246,7 +250,7 @@ pub fn check_yaml_line_safety(
         || contains_unquoted_yaml_special(trimmed)
     {
         return Err(format!(
-            "{label} line {line_no}: unsafe YAML tags, anchors, aliases, or directives are forbidden"
+            "{label} line {line_no}: unsafe YAML tags, anchors, aliases, or directives are forbidden (quote keys or values containing '!', '&', or '*')"
         ));
     }
     Ok(())
@@ -435,18 +439,24 @@ mod tests {
     fn hp18_allows_standalone_ampersand_and_asterisk_while_blocking_yaml_anchors_aliases_tags() {
         // Real music artist/folder names with standalone `&` or `*` must be accepted:
         assert!(!contains_unquoted_yaml_special("Simon & Garfunkel:"));
-        assert!(!contains_unquoted_yaml_special("  Earth, Wind & Fire/Greatest Hits:"));
+        assert!(!contains_unquoted_yaml_special(
+            "  Earth, Wind & Fire/Greatest Hits:"
+        ));
         assert!(!contains_unquoted_yaml_special("  R&B/Track 1.flac:"));
         assert!(!contains_unquoted_yaml_special("  2 * 3 = 6:"));
         assert!(!contains_unquoted_yaml_special("  Hello! World:"));
-        assert!(!contains_unquoted_yaml_special("  note: \"&anchor *alias !tag\""));
-        assert!(check_yaml_line_safety(
-            "  Simon & Garfunkel:",
-            "Simon & Garfunkel:",
-            1,
-            "my-filters.yaml"
-        )
-        .is_ok());
+        assert!(!contains_unquoted_yaml_special(
+            "  note: \"&anchor *alias !tag\""
+        ));
+        assert!(
+            check_yaml_line_safety(
+                "  Simon & Garfunkel:",
+                "Simon & Garfunkel:",
+                1,
+                "my-filters.yaml"
+            )
+            .is_ok()
+        );
 
         // Real YAML anchors, aliases, and tags must still be rejected:
         assert!(contains_unquoted_yaml_special("&anchor"));
@@ -455,12 +465,8 @@ mod tests {
         assert!(contains_unquoted_yaml_special("key: [*a, *b]"));
         assert!(contains_unquoted_yaml_special("key: !!str foo"));
         assert!(contains_unquoted_yaml_special("key: ! foo"));
-        assert!(check_yaml_line_safety(
-            "  a: &bad val",
-            "a: &bad val",
-            2,
-            "my-filters.yaml"
-        )
-        .is_err());
+        assert!(
+            check_yaml_line_safety("  a: &bad val", "a: &bad val", 2, "my-filters.yaml").is_err()
+        );
     }
 }

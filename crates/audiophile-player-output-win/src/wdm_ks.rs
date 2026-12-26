@@ -15,7 +15,9 @@ use core::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+#[cfg(windows)]
+use std::sync::atomic::fence;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
@@ -23,7 +25,9 @@ use std::time::Instant;
 use audiophile_player_core::buffer::InterleavedInt32Buffer;
 use audiophile_player_core::format::{DacOutputCapabilities, DacWireFormat};
 
-use crate::hygiene::{MemoryLockGuard, MmcssGuard, OptimizationLevel};
+use crate::hygiene::OptimizationLevel;
+#[cfg(windows)]
+use crate::hygiene::{MemoryLockGuard, MmcssGuard};
 use crate::sink::{OutputError, PlaybackStats, ZeroMixerAudioSink};
 
 #[cfg(windows)]
@@ -284,7 +288,6 @@ impl KsPinConnectBlob {
     }
 
     pub fn channel_mask(&self) -> u32 {
-        
         self.layout().wave_format.dwChannelMask
     }
 }
@@ -745,18 +748,20 @@ where
 
     fn release_current(&mut self) {
         if let Some(old) = self.current.take()
-            && let Some(ref mut recycle) = self.recycler {
-                recycle(old);
-            }
+            && let Some(ref mut recycle) = self.recycler
+        {
+            recycle(old);
+        }
         self.cursor = 0;
     }
 
     fn ensure_current(&mut self) -> bool {
         while !self.eof {
             if let Some(buf) = &self.current
-                && self.cursor < buf.frames.len() {
-                    return true;
-                }
+                && self.cursor < buf.frames.len()
+            {
+                return true;
+            }
             self.release_current();
             match (self.next_block)().into() {
                 StreamBlock::Ready(buf) if !buf.frames.is_empty() => {
@@ -1996,32 +2001,35 @@ impl WaveRtLoopController {
         // on zero-lag position registers (`lag_bytes == 0`) or boundary-quantized cursors!
         let min_lag_for_upper_guard =
             (half / 32).max((self.layout.bytes_per_frame() as u64).saturating_mul(2));
-        if self.observed_intra_half_pos && self.lag_bytes > min_lag_for_upper_guard
-            && let Some((now, hd)) = clock_info {
-                let candidate_next = raw_bidx.saturating_add(1);
-                let next_byte = self.boundary_byte(candidate_next);
-                let upper_margin = (half / 16).max(self.layout.bytes_per_frame() as u64);
-                if adj_pos < next_byte
-                    && next_byte - adj_pos <= upper_margin
-                    && (now.as_nanos() as i128) >= self.ideal_boundary_ns(candidate_next, hd)
-                {
-                    raw_bidx = candidate_next;
-                }
+        if self.observed_intra_half_pos
+            && self.lag_bytes > min_lag_for_upper_guard
+            && let Some((now, hd)) = clock_info
+        {
+            let candidate_next = raw_bidx.saturating_add(1);
+            let next_byte = self.boundary_byte(candidate_next);
+            let upper_margin = (half / 16).max(self.layout.bytes_per_frame() as u64);
+            if adj_pos < next_byte
+                && next_byte - adj_pos <= upper_margin
+                && (now.as_nanos() as i128) >= self.ideal_boundary_ns(candidate_next, hd)
+            {
+                raw_bidx = candidate_next;
             }
+        }
 
         // Guard against an initially overestimated stale lag sample falsely triggering coalescing
         // when the wall clock proves the subsequent boundary has not yet been reached.
         if raw_bidx == next_expected_bidx.saturating_add(1)
-            && let Some((now, hd)) = clock_info {
-                let now_ns = now.as_nanos() as i128;
-                let ideal_raw = self.ideal_boundary_ns(raw_bidx, hd);
-                let early_margin = self.effective_half_ns_for(hd) / 8;
-                if now_ns.saturating_add(early_margin) < ideal_raw
-                    && unwrapped < self.boundary_byte(raw_bidx)
-                {
-                    raw_bidx = next_expected_bidx;
-                }
+            && let Some((now, hd)) = clock_info
+        {
+            let now_ns = now.as_nanos() as i128;
+            let ideal_raw = self.ideal_boundary_ns(raw_bidx, hd);
+            let early_margin = self.effective_half_ns_for(hd) / 8;
+            if now_ns.saturating_add(early_margin) < ideal_raw
+                && unwrapped < self.boundary_byte(raw_bidx)
+            {
+                raw_bidx = next_expected_bidx;
             }
+        }
 
         let (new_bidx, coalesced, record_lag, rescue) = if raw_bidx
             >= next_expected_bidx.saturating_add(1)
@@ -2342,6 +2350,7 @@ pub fn select_wdm_ks_device(
 #[derive(Debug)]
 pub struct WdmKsSink {
     device: KsRenderDevice,
+    #[cfg_attr(not(windows), allow(dead_code))]
     optimization: OptimizationLevel,
     stop_flag: Arc<AtomicBool>,
     trace_wavert: bool,
@@ -3430,16 +3439,17 @@ fn create_ks_render_pin(
         }
         // Confirm via KSPROPERTY_PIN_CINSTANCES whether another exclusive/KS client holds the pin.
         if let Some(inst) = query_pin_cinstances(filter, device.render_pin_id)
-            && inst.CurrentCount >= inst.PossibleCount {
-                return Err(OutputError::DeviceBusy {
-                    device: device.friendly_name.clone(),
-                    os_error: status,
-                    detail: format!(
-                        "KS pin {} is at capacity ({}/{} instances active)",
-                        device.render_pin_id, inst.CurrentCount, inst.PossibleCount
-                    ),
-                });
-            }
+            && inst.CurrentCount >= inst.PossibleCount
+        {
+            return Err(OutputError::DeviceBusy {
+                device: device.friendly_name.clone(),
+                os_error: status,
+                detail: format!(
+                    "KS pin {} is at capacity ({}/{} instances active)",
+                    device.render_pin_id, inst.CurrentCount, inst.PossibleCount
+                ),
+            });
+        }
         return Err(classify_ks_pin_error(
             status,
             &device.friendly_name,
@@ -3757,18 +3767,20 @@ fn get_friendly_name(
             let _ = RegCloseKey(hkey);
         }
         if let Some(n) = name
-            && !n.is_empty() {
-                return Some(n);
-            }
+            && !n.is_empty()
+        {
+            return Some(n);
+        }
     }
 
     // 2. Fallback to device SPDRP_FRIENDLYNAME or SPDRP_DEVICEDESC.
     let _ = DIREG_DEV;
     for prop in [SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC] {
         if let Some(s) = query_dev_registry_string(dev_info, dev_data, prop)
-            && !s.is_empty() {
-                return Some(s);
-            }
+            && !s.is_empty()
+        {
+            return Some(s);
+        }
     }
     None
 }
@@ -3831,6 +3843,7 @@ fn query_dev_registry_string(
     Some(wide_slice_to_string(&buf[..units]))
 }
 
+#[cfg(any(windows, test))]
 fn wide_slice_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])

@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -606,9 +607,10 @@ fn review6_gena_per_sid_strict_seq_ordering_per_peer_cap_and_ssdp_unicast_mx0() 
             for line in text.split("\r\n") {
                 if let Some((k, v)) = line.split_once(':')
                     && k.trim().eq_ignore_ascii_case("SEQ")
-                        && let Ok(s) = v.trim().parse::<u32>() {
-                            seqs.push(s);
-                        }
+                    && let Ok(s) = v.trim().parse::<u32>()
+                {
+                    seqs.push(s);
+                }
             }
             let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
@@ -1111,14 +1113,15 @@ fn sr15_remote_peer_self_lan_ip_rejected_at_soap_avtransport() {
 
     let shared = SharedControl::new(std::env::temp_dir(), "Self-IP SSRF DAC");
     let state = UpnpRendererState::new(
-        shared,
+        Arc::clone(&shared),
         GenaEventHub::new_for_test(),
         "uuid:test-self-ip".to_string(),
         "Test".to_string(),
     );
     let host_lan_ip: IpAddr = "192.168.1.50".parse().unwrap();
 
-    // Remote peer attempting to point renderer at its own LAN IP must get UPnP fault 714.
+    // Remote peer attempting to point renderer at its own LAN IP must get UPnP fault 714
+    // with a clear security explanation (never the misleading "Illegal MIME-type" wording).
     let blocked = handle_av_transport_with_self_ip(
         "SetAVTransportURI",
         "<InstanceID>0</InstanceID><CurrentURI>http://192.168.1.50:9000/admin</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
@@ -1129,6 +1132,20 @@ fn sr15_remote_peer_self_lan_ip_rejected_at_soap_avtransport() {
     assert_eq!(
         extract_xml_element_text(&blocked.xml, "errorCode").as_deref(),
         Some("714")
+    );
+    let desc = extract_xml_element_text(&blocked.xml, "errorDescription").unwrap_or_default();
+    assert!(
+        !desc.contains("Illegal MIME-type") && desc.contains("this PC's own address"),
+        "expected clear self-IP fault description, got: {desc}"
+    );
+    assert!(
+        shared
+            .snapshot()
+            .recent_actions
+            .iter()
+            .any(|a| a.contains("this PC's own address")),
+        "expected self-IP rejection notice in SharedControl status log, got: {:?}",
+        shared.snapshot().recent_actions
     );
 
     // Another LAN media server IP is allowed and carries blocked_self_ip onto the play request.

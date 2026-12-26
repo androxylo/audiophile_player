@@ -408,10 +408,11 @@ impl McpServer {
                 // scan at a time so concurrent scanners never race on album YAMLs.
                 for job in self.scan_jobs.values_mut() {
                     if !job.finished
-                        && let Ok(Some(st)) = job.child.try_wait() {
-                            job.finished = true;
-                            job.exit_code = st.code();
-                        }
+                        && let Ok(Some(st)) = job.child.try_wait()
+                    {
+                        job.finished = true;
+                        job.exit_code = st.code();
+                    }
                 }
                 if let Some(active) = self.scan_jobs.values().find(|j| !j.finished) {
                     return Err(format!(
@@ -488,10 +489,11 @@ impl McpServer {
                     .get_mut(job_id)
                     .ok_or_else(|| format!("unknown scan job '{job_id}'"))?;
                 if !job.finished
-                    && let Ok(Some(st)) = job.child.try_wait() {
-                        job.finished = true;
-                        job.exit_code = st.code();
-                    }
+                    && let Ok(Some(st)) = job.child.try_wait()
+                {
+                    job.finished = true;
+                    job.exit_code = st.code();
+                }
                 Ok(JsonValue::obj(vec![
                     ("job", JsonValue::from(job.id.clone())),
                     ("folder", JsonValue::from(job.folder.clone())),
@@ -1179,8 +1181,16 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap();
         assert!(tools.len() >= 25);
-        assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("previous")));
-        assert!(tools.iter().any(|t| t.get("name").and_then(JsonValue::as_str) == Some("seek")));
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("previous"))
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("seek"))
+        );
 
         // 4. tools/call options_list & option_describe
         let opt_resp = srv

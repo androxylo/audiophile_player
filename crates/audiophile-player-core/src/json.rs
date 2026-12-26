@@ -506,10 +506,9 @@ impl<'a> JsonParser<'a> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in number".to_string())?;
-        if !is_float
-            && let Ok(n) = raw.parse::<i64>() {
-                return Ok(JsonValue::Int(n));
-            }
+        if !is_float && let Ok(n) = raw.parse::<i64>() {
+            return Ok(JsonValue::Int(n));
+        }
         let f = raw
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number '{raw}'"))?;

@@ -988,8 +988,8 @@ fn rejects_oversized_ir_wav_and_handles_zero_sized_or_reordered_data_chunks_safe
         f.write_all(&data_bytes.to_le_bytes()).unwrap();
         f.set_len(44 + u64::from(data_bytes)).unwrap();
     }
-    let huge_err = probe_wav_header(&huge_path)
-        .expect_err("oversized WAV must be rejected before allocation");
+    let huge_err =
+        probe_wav_header(&huge_path).expect_err("oversized WAV must be rejected before allocation");
     assert!(
         huge_err.contains("exceeds maximum supported"),
         "unexpected oversized WAV error: {huge_err}"

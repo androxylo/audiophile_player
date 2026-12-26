@@ -375,12 +375,7 @@ pub fn set_autostart_enabled(_enabled: bool) -> Result<(), CliError> {
 pub fn should_auto_enable_tray_now(raw_arg_count: usize) -> bool {
     let no_auto = std::env::var(NO_AUTO_TRAY_ENV).ok();
     let (console_procs, redirected) = win32::probe_console_launch();
-    should_auto_enable_tray_with_env(
-        raw_arg_count,
-        console_procs,
-        redirected,
-        no_auto.as_deref(),
-    )
+    should_auto_enable_tray_with_env(raw_arg_count, console_procs, redirected, no_auto.as_deref())
 }
 
 #[cfg(not(windows))]
@@ -459,9 +454,10 @@ pub fn run_tray_host(
 
     // SingleInstanceGuard is now held by the engine thread; safe to rotate if player.log >= 1 MiB.
     if let Some(ref mgr) = log_manager
-        && let Ok(mut guard) = mgr.lock() {
-            guard.rotate_if_needed();
-        }
+        && let Ok(mut guard) = mgr.lock()
+    {
+        guard.rotate_if_needed();
+    }
 
     // Run Win32 tray icon + hidden window message loop until Quit, stop, or session end.
     let loop_res = win32::run_message_loop(
@@ -934,7 +930,11 @@ mod win32 {
                 return;
             }
             rotate_log_if_needed(&self.path, LOG_ROTATE_MAX_BYTES, LOG_MAX_FILES);
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            if let Ok(file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
                 let new_raw = file.into_raw_handle();
                 unsafe {
                     let _ = SetStdHandle(STD_OUTPUT_HANDLE, new_raw);
@@ -1125,9 +1125,10 @@ mod win32 {
             Ok(nonce) => {
                 let ui_url = format!("{}/login?nonce={nonce}", base_url.trim_end_matches('/'));
                 if let Err(err) = crate::lifecycle::open_url_in_browser(&ui_url)
-                    && let Some(lp) = log_path {
-                        let _ = append_log_line(lp, &format!("[tray error] {}", err.message));
-                    }
+                    && let Some(lp) = log_path
+                {
+                    let _ = append_log_line(lp, &format!("[tray error] {}", err.message));
+                }
             }
             Err(err) => {
                 if let Some(lp) = log_path {
@@ -1243,9 +1244,10 @@ mod win32 {
             if ticks >= LOG_ROTATE_CHECK_EVERY_TICKS {
                 self.log_check_ticks.set(0);
                 if let Some(ref mgr) = self.log_manager
-                    && let Ok(mut guard) = mgr.try_lock() {
-                        guard.rotate_if_needed();
-                    }
+                    && let Ok(mut guard) = mgr.try_lock()
+                {
+                    guard.rotate_if_needed();
+                }
             } else {
                 self.log_check_ticks.set(ticks);
             }
@@ -1367,10 +1369,11 @@ mod win32 {
                 }
                 IDM_OPEN_LOGS => {
                     if let Some(ref lp) = self.log_path
-                        && let Some(dir) = lp.parent() {
-                            let _ = fs::create_dir_all(dir);
-                            open_folder_in_explorer(dir);
-                        }
+                        && let Some(dir) = lp.parent()
+                    {
+                        let _ = fs::create_dir_all(dir);
+                        open_folder_in_explorer(dir);
+                    }
                 }
                 IDM_QUIT => {
                     self.controller.trigger(ShutdownSignal::ApiShutdown);
@@ -1625,10 +1628,7 @@ mod win32 {
 
         fn dummy_init() -> TrayInit {
             TrayInit {
-                shared: SharedControl::new(
-                    PathBuf::from(r"C:\Music"),
-                    "Test DAC".to_string(),
-                ),
+                shared: SharedControl::new(PathBuf::from(r"C:\Music"), "Test DAC".to_string()),
                 url: "http://127.0.0.1:8085".to_string(),
             }
         }
@@ -1641,15 +1641,8 @@ mod win32 {
             // run_message_loop calls CreateWindowExW / set_hwnd.
             notifier.notify_engine_done();
             let t0 = Instant::now();
-            let res = run_message_loop_inner(
-                dummy_init(),
-                &controller,
-                notifier,
-                None,
-                None,
-                true,
-                None,
-            );
+            let res =
+                run_message_loop_inner(dummy_init(), &controller, notifier, None, None, true, None);
             assert!(res.is_ok());
             assert!(
                 t0.elapsed() < Duration::from_secs(2),
@@ -1811,12 +1804,7 @@ mod tests {
         assert!(!should_auto_enable_tray_with_env(0, 1, false, Some("true")));
         assert!(should_auto_enable_tray_with_env(0, 0, false, None));
         assert!(should_auto_enable_tray_with_env(0, 0, false, Some("0")));
-        assert!(should_auto_enable_tray_with_env(
-            0,
-            0,
-            false,
-            Some("false")
-        ));
+        assert!(should_auto_enable_tray_with_env(0, 0, false, Some("false")));
     }
 
     #[test]

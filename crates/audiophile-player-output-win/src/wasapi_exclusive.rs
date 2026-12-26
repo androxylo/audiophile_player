@@ -24,9 +24,13 @@ use std::time::{Duration, Instant};
 use audiophile_player_core::buffer::InterleavedInt32Buffer;
 use audiophile_player_core::format::{DacOutputCapabilities, DacWireFormat};
 
-use crate::hygiene::{MemoryLockGuard, MmcssGuard, OptimizationLevel};
+use crate::hygiene::OptimizationLevel;
+#[cfg(windows)]
+use crate::hygiene::{MemoryLockGuard, MmcssGuard};
 use crate::sink::{OutputError, PlaybackStats, ZeroMixerAudioSink};
-use crate::wdm_ks::{StreamBlock, StreamingWaveRtPump, WaveRtFramePump, WaveRtPumpSource};
+use crate::wdm_ks::{StreamBlock, WaveRtPumpSource};
+#[cfg(windows)]
+use crate::wdm_ks::{StreamingWaveRtPump, WaveRtFramePump};
 
 /// WASAPI Exclusive delivery pacing mode (`WDMKS_TIMING_TESTS_REVIEW.md` §5.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -400,7 +404,10 @@ pub fn should_fallback_wasapi_event_to_push(err: &OutputError) -> bool {
         OutputError::Win32 { operation, .. } => {
             operation.starts_with("IAudioClient::Initialize")
                 || operation.starts_with("CreateEventW")
-                || matches!(*operation, OP_WASAPI_SET_EVENT_HANDLE | OP_WASAPI_WAIT_EVENT)
+                || matches!(
+                    *operation,
+                    OP_WASAPI_SET_EVENT_HANDLE | OP_WASAPI_WAIT_EVENT
+                )
         }
         _ => false,
     }
@@ -412,11 +419,75 @@ pub fn should_fallback_wasapi_event_to_push(err: &OutputError) -> bool {
 /// A mid-stream timeout after audio has already been playing (`event_notifications > 0`) is a
 /// real hardware stall / dropout (>= 1.5 s) and must NOT silently fall back to push mode and hide
 /// the glitch.
-pub fn should_fallback_wasapi_event_failure(
-    err: &OutputError,
-    event_notifications: usize,
-) -> bool {
+pub fn should_fallback_wasapi_event_failure(err: &OutputError, event_notifications: usize) -> bool {
     event_notifications == 0 && should_fallback_wasapi_event_to_push(err)
+}
+
+/// Replays unplayed prefilled bytes from a failed event-driven startup before delegating to the
+/// inner [`WaveRtPumpSource`], preventing a lost period and `frames_played` double-counting when
+/// falling back to WASAPI Exclusive Push mode (`ap-2 F6`).
+pub struct PrefillReplayPump<'a> {
+    prefill_bytes: Vec<u8>,
+    offset: usize,
+    inner: &'a mut dyn WaveRtPumpSource,
+}
+
+impl<'a> PrefillReplayPump<'a> {
+    pub fn new(prefill_bytes: Vec<u8>, inner: &'a mut dyn WaveRtPumpSource) -> Self {
+        Self {
+            prefill_bytes,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl WaveRtPumpSource for PrefillReplayPump<'_> {
+    fn wire_format(&self) -> DacWireFormat {
+        self.inner.wire_format()
+    }
+
+    fn frames_written(&self) -> usize {
+        self.inner.frames_written()
+    }
+
+    fn is_eof(&self) -> bool {
+        self.offset >= self.prefill_bytes.len() && self.inner.is_eof()
+    }
+
+    fn fill_slice(&mut self, dst: &mut [u8]) -> usize {
+        let bpf = self.bytes_per_frame().max(1);
+        let usable = dst.len() - (dst.len() % bpf);
+        let avail = self.prefill_bytes.len().saturating_sub(self.offset);
+        let take = avail.min(usable);
+        // Keep replay frame-aligned even if a caller passes a non-multiple slice.
+        let take_aligned = take - (take % bpf);
+        if take_aligned > 0 {
+            dst[..take_aligned]
+                .copy_from_slice(&self.prefill_bytes[self.offset..self.offset + take_aligned]);
+            self.offset += take_aligned;
+        }
+        let replayed_frames = take_aligned / bpf;
+        if take_aligned < usable {
+            let extra = self.inner.fill_slice(&mut dst[take_aligned..usable]);
+            replayed_frames + extra
+        } else {
+            replayed_frames
+        }
+    }
+
+    fn fill_fade_out_slice(&mut self, dst: &mut [u8]) -> usize {
+        self.offset = self.prefill_bytes.len();
+        self.inner.fill_fade_out_slice(dst)
+    }
+
+    fn take_error(&mut self) -> Option<OutputError> {
+        self.inner.take_error()
+    }
+
+    fn underrun_events(&self) -> usize {
+        self.inner.underrun_events()
+    }
 }
 
 #[cfg(windows)]
@@ -424,6 +495,7 @@ struct WasapiEventPumpFailure {
     err: OutputError,
     notifications: usize,
     partial_stats: Option<PlaybackStats>,
+    unplayed_prefill: Option<Vec<u8>>,
 }
 
 /// Pure, unit-testable format-negotiation quirk selector (`WDMKS_TIMING_TESTS_REVIEW.md` §5.3 & §5.5).
@@ -449,6 +521,7 @@ where
 #[derive(Debug)]
 pub struct WasapiExclusiveSink {
     device: WasapiRenderDevice,
+    #[cfg_attr(not(windows), allow(dead_code))]
     optimization: OptimizationLevel,
     delivery_mode: WasapiDeliveryMode,
     stop_flag: Arc<AtomicBool>,
@@ -615,13 +688,13 @@ impl WasapiExclusiveSink {
         }
 
         if self.delivery_mode == WasapiDeliveryMode::Push {
-            return self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump);
+            return self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump, None);
         }
 
         // Review #10 OD4: if Event-Driven WASAPI Exclusive fails on event-init or startup event
         // timeout before any hardware event has fired (excluding busy/unsupported/unplugged),
         // automatically fall back once to WASAPI Exclusive Push mode (still zero-mixer Exclusive
-        // Mode), carry over any partial stats / timeout underrun, and log the switch.
+        // Mode), carry over any partial stats / timeout underrun, and replay the unplayed prefill.
         // Mid-stream timeouts (`notifications > 0`) return the error loudly rather than hiding a
         // 1.5 s+ hardware stall.
         match self.run_wasapi_event_pump(sample_rate_hz, wire_format, pump) {
@@ -635,8 +708,12 @@ impl WasapiExclusiveSink {
                     self.device.friendly_name, fail.err
                 );
                 self.delivery_mode = WasapiDeliveryMode::Push;
-                let mut push_stats =
-                    self.run_wasapi_push_pump(sample_rate_hz, wire_format, pump)?;
+                let mut push_stats = self.run_wasapi_push_pump(
+                    sample_rate_hz,
+                    wire_format,
+                    pump,
+                    fail.unplayed_prefill,
+                )?;
                 if let Some(prior) = fail.partial_stats {
                     push_stats.merge_from(&prior);
                 }
@@ -658,6 +735,7 @@ impl WasapiExclusiveSink {
             err,
             notifications: 0,
             partial_stats: None,
+            unplayed_prefill: None,
         };
         let mmcss = MmcssGuard::enter_pro_audio(self.optimization);
         let _com = win::ComGuard::init_mta().map_err(wrap_init)?;
@@ -665,8 +743,9 @@ impl WasapiExclusiveSink {
         // Declare `event` before `audio_client` so `audio_client` is always released before the
         // event handle closes on drop.
         let event = win::OwnedEvent::create_auto_reset().map_err(wrap_init)?;
-        let mm_device = win::open_endpoint_by_id(&self.device.endpoint_id, &self.device.friendly_name)
-            .map_err(wrap_init)?;
+        let mm_device =
+            win::open_endpoint_by_id(&self.device.endpoint_id, &self.device.friendly_name)
+                .map_err(wrap_init)?;
         let (audio_client, buffer_frames) = win::initialize_exclusive_event_client(
             &mm_device,
             &self.device.friendly_name,
@@ -687,7 +766,7 @@ impl WasapiExclusiveSink {
         let mut controller = WasapiLoopController::new(period_frames, bpf).map_err(wrap_init)?;
 
         // Pre-fill initial exclusive buffer BEFORE `Start()` (required by MSDN).
-        {
+        let prefill_backup: Vec<u8> = {
             let ptr = win::render_client_get_buffer(
                 &render_client,
                 buffer_frames,
@@ -696,6 +775,15 @@ impl WasapiExclusiveSink {
             .map_err(wrap_init)?;
             let slice = unsafe { core::slice::from_raw_parts_mut(ptr, period_bytes) };
             let prefill_res = controller.prefill(slice, pump);
+            let backup = if prefill_res.is_ok() {
+                let played_bytes = controller
+                    .frames_played()
+                    .saturating_mul(bpf)
+                    .min(slice.len());
+                slice[..played_bytes].to_vec()
+            } else {
+                Vec::new()
+            };
             let is_silent = matches!(prefill_res, Ok(true)) || prefill_res.is_err();
             let flags = if is_silent {
                 AUDCLNT_BUFFERFLAGS_SILENT as u32
@@ -710,11 +798,11 @@ impl WasapiExclusiveSink {
             )
             .map_err(wrap_init)?;
             prefill_res.map_err(wrap_init)?;
-        }
+            backup
+        };
 
-        let start_guard =
-            win::WasapiStartGuard::start(&audio_client, &self.device.friendly_name)
-                .map_err(wrap_init)?;
+        let start_guard = win::WasapiStartGuard::start(&audio_client, &self.device.friendly_name)
+            .map_err(wrap_init)?;
         let mut last_wake = Instant::now();
         let mut notifications: usize = 0;
         let mut pump_error: Option<OutputError> = None;
@@ -733,7 +821,15 @@ impl WasapiExclusiveSink {
                 let stalled_ns = last_wake.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 drop(start_guard);
                 stats.record_wake_interval_ns(stalled_ns);
-                stats.frames_played = controller.frames_played();
+                // When notifications == 0, the hardware never clocked out the prefilled period:
+                // report 0 played frames and pass the prefill bytes back for push-mode replay (F6).
+                let unplayed_prefill = if notifications == 0 {
+                    stats.frames_played = 0;
+                    (!prefill_backup.is_empty()).then_some(prefill_backup)
+                } else {
+                    stats.frames_played = controller.frames_played();
+                    None
+                };
                 stats.notifications = notifications;
                 // Count the 1.5 s hardware event timeout itself as an underrun event.
                 stats.underrun_halves = controller
@@ -758,6 +854,7 @@ impl WasapiExclusiveSink {
                     },
                     notifications,
                     partial_stats: Some(stats),
+                    unplayed_prefill,
                 });
             }
             let now = Instant::now();
@@ -819,6 +916,7 @@ impl WasapiExclusiveSink {
                 err,
                 notifications,
                 partial_stats: Some(stats),
+                unplayed_prefill: None,
             });
         }
 
@@ -837,7 +935,15 @@ impl WasapiExclusiveSink {
         sample_rate_hz: u32,
         wire_format: DacWireFormat,
         pump: &mut dyn WaveRtPumpSource,
+        unplayed_prefill: Option<Vec<u8>>,
     ) -> Result<PlaybackStats, OutputError> {
+        let mut replay_holder = unplayed_prefill
+            .filter(|b| !b.is_empty())
+            .map(|b| PrefillReplayPump::new(b, pump));
+        let pump: &mut dyn WaveRtPumpSource = match replay_holder.as_mut() {
+            Some(r) => r,
+            None => &mut *pump,
+        };
         let mmcss = MmcssGuard::enter_pro_audio(self.optimization);
         let _com = win::ComGuard::init_mta()?;
 

@@ -17,8 +17,8 @@
 //! - Retires unauthenticated `/action/*` and `/api/status` routes; all state and control live
 //!   under `/api/v1/*`, authenticated via Bearer token (CLI/MCP) or an ephemeral single-use-nonce
 //!   `HttpOnly; SameSite=Strict` session cookie (Web UI).
-//! - Requires valid `Origin` and `Sec-Fetch-Site` on cookie-authenticated `POST` requests
-//!   (missing headers are rejected with `403`).
+//! - Requires exact `Origin` on cookie-authenticated `POST` requests (rejects missing/foreign
+//!   `Origin` with `403`), and rejects `Sec-Fetch-Site` when present and not `same-origin`/`none`.
 //! - Rejects UNC, verbatim, device-namespace, reserved DOS device, and out-of-root paths before
 //!   any filesystem syscall, and requires regular `.flac` files for `/api/v1/play-file`.
 //! - Caps headers at 8 KiB, enforces an overall per-request deadline (5 s), and dispatches
@@ -57,8 +57,8 @@ const UI_APP_JS: &str = include_str!("../assets/app.js");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
 const OPENAPI_JSON: &str = include_str!("../assets/openapi.json");
 const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
-const UNAUTH_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Audiophile Player</h1><p>This control interface requires a browser session started from the player launcher.</p><p>Run <code>audiophile-player open</code> or double-click the desktop shortcut to sign in.</p></main></body></html>";
-const INVALID_NONCE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Launch link expired</h1><p>This one-time launch URL is invalid or was already used.</p><p>Run <code>audiophile-player open</code> to open a fresh session.</p></main></body></html>";
+const UNAUTH_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Audiophile Player</h1><p>Signed out. Open Audiophile Player from the tray icon or desktop shortcut to reconnect.</p><p class=\"muted\"><small>CLI: run <code>audiophile-player open</code>.</small></p></main></body></html>";
+const INVALID_NONCE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Audiophile Player</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><main class=\"card auth-card\"><h1>Launch link expired</h1><p>This one-time launch link has expired or was already used. Open Audiophile Player from the tray icon or desktop shortcut to reconnect.</p><p class=\"muted\"><small>CLI: run <code>audiophile-player open</code>.</small></p></main></body></html>";
 
 /// Reasonable default localhost port range (avoids 80, 443, 8080; auto-skips busy ports).
 pub const DEFAULT_PORT_START: u16 = 8085;
@@ -193,12 +193,13 @@ fn populate_reparse_volume_cache_bounded(path: &Path) {
         }
     });
     if resolved != lexical
-        && let Ok(mut cache) = reparse_key_cache().lock() {
-            if cache.len() >= REPARSE_KEY_CACHE_MAX_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(normalized_cache_path_key(path), resolved);
+        && let Ok(mut cache) = reparse_key_cache().lock()
+    {
+        if cache.len() >= REPARSE_KEY_CACHE_MAX_ENTRIES {
+            cache.clear();
         }
+        cache.insert(normalized_cache_path_key(path), resolved);
+    }
 }
 
 /// Pure-lexical pre-validation (ZERO filesystem syscalls) enforcing syntax & allowed-root
@@ -606,16 +607,17 @@ fn parse_session_cookie(req: &HttpRequest, bound_port: u16) -> Option<&str> {
     for part in header.split(';') {
         let trimmed = part.trim();
         if let Some((name, val)) = trimmed.split_once('=')
-            && name.trim() == expected_name {
-                if found.is_some() {
-                    // Reject duplicate session cookies (fail closed against cookie shadowing).
-                    return None;
-                }
-                let v = val.trim();
-                if !v.is_empty() {
-                    found = Some(v);
-                }
+            && name.trim() == expected_name
+        {
+            if found.is_some() {
+                // Reject duplicate session cookies (fail closed against cookie shadowing).
+                return None;
             }
+            let v = val.trim();
+            if !v.is_empty() {
+                found = Some(v);
+            }
+        }
     }
     found
 }
@@ -769,9 +771,8 @@ fn handle_connection(
             match shared.consume_login_nonce_and_create_session(&nonce) {
                 Ok(Some(session)) => {
                     let cookie_name = session_cookie_name(bound_port);
-                    let cookie = format!(
-                        "{cookie_name}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-                    );
+                    let cookie =
+                        format!("{cookie_name}={session}; HttpOnly; SameSite=Strict; Path=/");
                     write_response_ext(
                         stream,
                         "303 See Other",
@@ -1028,7 +1029,8 @@ fn handle_api_v1(
     if req.method == "POST" {
         match &auth {
             ApiAuth::SessionCookie(_) => {
-                // Cookie-authenticated POST requires BOTH Origin and Sec-Fetch-Site (CSRF defense).
+                // Cookie-authenticated POST requires exact Origin; Sec-Fetch-Site is enforced when
+                // present (older browsers / WebViews omit it; ap-2 F7).
                 let valid_origin = req
                     .header("origin")
                     .is_some_and(|origin| is_valid_localhost_origin(origin, bound_port));
@@ -1043,15 +1045,15 @@ fn handle_api_v1(
                     );
                     return;
                 }
-                let valid_site = req
+                if req
                     .header("sec-fetch-site")
-                    .is_some_and(is_allowed_fetch_site);
-                if !valid_site {
+                    .is_some_and(|site| !is_allowed_fetch_site(site))
+                {
                     json_err(
                         stream,
                         "403 Forbidden",
                         "forbidden",
-                        "missing or invalid Sec-Fetch-Site header for cookie-authenticated POST",
+                        "cross-site Sec-Fetch-Site header rejected for cookie-authenticated POST",
                         deadline,
                         stop,
                     );
@@ -1213,7 +1215,10 @@ fn handle_api_v1(
                 ),
             }
         }
-        ("POST", route @ ("/api/v1/pause" | "/api/v1/resume" | "/api/v1/next" | "/api/v1/previous")) => {
+        (
+            "POST",
+            route @ ("/api/v1/pause" | "/api/v1/resume" | "/api/v1/next" | "/api/v1/previous"),
+        ) => {
             let (cmd, action) = match route {
                 "/api/v1/pause" => (ControlCommand::Pause, "pause"),
                 "/api/v1/resume" => (ControlCommand::Resume, "resume"),
@@ -1715,7 +1720,8 @@ fn stream_sse_events(
     // Read cursor before serializing so any concurrent state bump is caught on the next iteration.
     let (mut last_seq, mut was_playing, mut last_peak_raw) = shared.state_event_cursor();
     let initial_payload = shared.api_v1_status_json().to_compact_string();
-    let initial_frame = format!("retry: 2000\nid: {last_seq}\nevent: status\ndata: {initial_payload}\n\n");
+    let initial_frame =
+        format!("retry: 2000\nid: {last_seq}\nevent: status\ndata: {initial_payload}\n\n");
     if !write_sse_bytes(stream, initial_frame.as_bytes(), stop) {
         return;
     }
@@ -1726,9 +1732,10 @@ fn stream_sse_events(
             return;
         }
         if let Some(tok) = session_token
-            && !shared.verify_session_token(tok) {
-                return;
-            }
+            && !shared.verify_session_token(tok)
+        {
+            return;
+        }
         let wait_timeout = if was_playing {
             SSE_PLAYING_REFRESH_INTERVAL
         } else {
@@ -1740,9 +1747,10 @@ fn stream_sse_events(
             return;
         }
         if let Some(tok) = session_token
-            && !shared.verify_session_token(tok) {
-                return;
-            }
+            && !shared.verify_session_token(tok)
+        {
+            return;
+        }
         let (cur_seq, cur_playing, cur_peak_raw) = shared.state_event_cursor();
         if cur_seq != last_seq || (cur_playing && cur_peak_raw != last_peak_raw) {
             let payload = shared.api_v1_status_json().to_compact_string();

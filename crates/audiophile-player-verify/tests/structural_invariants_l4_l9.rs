@@ -561,19 +561,20 @@ fn l5_ultimate_gapless_equals_continuous_with_negative_gain_rew_and_downsampler(
                 .frames,
         );
         if let Some((tail, off)) = additive_tail.take()
-            && off < tail.left.len() {
-                let zeros = StereoF64Buffer {
-                    sample_rate_hz: out_rate,
-                    left: vec![0.0; tail.left.len() - off],
-                    right: vec![0.0; tail.right.len() - off],
-                };
-                let mut rem = Some((tail, off));
-                gap_frames.extend_from_slice(
-                    &s_b.quantize_scaled_block(&zeros, 0.0, &mut rem)
-                        .unwrap()
-                        .frames,
-                );
-            }
+            && off < tail.left.len()
+        {
+            let zeros = StereoF64Buffer {
+                sample_rate_hz: out_rate,
+                left: vec![0.0; tail.left.len() - off],
+                right: vec![0.0; tail.right.len() - off],
+            };
+            let mut rem = Some((tail, off));
+            gap_frames.extend_from_slice(
+                &s_b.quantize_scaled_block(&zeros, 0.0, &mut rem)
+                    .unwrap()
+                    .frames,
+            );
+        }
 
         // Compare overlapping body + full join region (must match within <= 1 LSB at 24-bit!).
         let cmp_len = cont_frames.len().min(gap_frames.len());

@@ -296,7 +296,13 @@ fn accept_loop(
                     .name("ap-upnp-worker".to_string())
                     .spawn(move || {
                         let _g = guard;
-                        handle_connection(&mut stream, bound_port, advertised_ip, &state_w, &stop_w);
+                        handle_connection(
+                            &mut stream,
+                            bound_port,
+                            advertised_ip,
+                            &state_w,
+                            &stop_w,
+                        );
                     });
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {

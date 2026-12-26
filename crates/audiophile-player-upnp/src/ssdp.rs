@@ -137,9 +137,10 @@ pub fn parse_msearch_request(packet: &str, udn: &str) -> Option<MatchedMSearch> 
         } else if key.eq_ignore_ascii_case("HOST") {
             host = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("MX")
-            && let Ok(parsed) = val.parse::<u32>() {
-                mx = Some(parsed.min(5) as u8);
-            }
+            && let Ok(parsed) = val.parse::<u32>()
+        {
+            mx = Some(parsed.min(5) as u8);
+        }
     }
     if !man_ok {
         return None;
@@ -175,12 +176,13 @@ pub fn detect_local_ipv4() -> Ipv4Addr {
     for target in ["192.0.2.1:80", "8.8.8.8:80", "10.255.255.1:80"] {
         if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             && sock.connect(target).is_ok()
-                && let Ok(SocketAddr::V4(local)) = sock.local_addr() {
-                    let ip = *local.ip();
-                    if !ip.is_unspecified() && !ip.is_loopback() {
-                        return ip;
-                    }
-                }
+            && let Ok(SocketAddr::V4(local)) = sock.local_addr()
+        {
+            let ip = *local.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                return ip;
+            }
+        }
     }
     Ipv4Addr::LOCALHOST
 }
@@ -367,30 +369,30 @@ fn ssdp_loop(local_ip: Ipv4Addr, location_url: String, udn: String, stop: Arc<At
                         continue;
                     }
                     if let Ok(text) = std::str::from_utf8(&buf[..n])
-                        && let Some(matched) = parse_msearch_request(text, &udn) {
-                            let is_local_host = matches!(src.ip(), IpAddr::V4(v4) if v4.is_loopback() || v4 == local_ip);
-                            if is_local_host || matched.mx_secs == 0 {
-                                // Answer local host, unicast M-SEARCH, or MX: 0 promptly.
-                                let reply_sock = send_sock.as_ref().unwrap_or(rs);
-                                for st in matched.targets {
-                                    let resp =
-                                        build_msearch_response_packet(&location_url, &udn, &st);
-                                    let _ = reply_sock.send_to(resp.as_bytes(), src);
-                                }
-                            } else if pending_replies.len() < 32 {
-                                // Review #5 Finding #28: spread LAN multicast replies over 0..MX s.
-                                rng_state = rng_state
-                                    .wrapping_mul(6364136223846793005)
-                                    .wrapping_add(1442695040888963407);
-                                let max_ms = u64::from(matched.mx_secs) * 800;
-                                let delay_ms = (rng_state >> 32) % max_ms.max(1);
-                                pending_replies.push((
-                                    Instant::now() + Duration::from_millis(delay_ms),
-                                    src,
-                                    matched.targets,
-                                ));
+                        && let Some(matched) = parse_msearch_request(text, &udn)
+                    {
+                        let is_local_host = matches!(src.ip(), IpAddr::V4(v4) if v4.is_loopback() || v4 == local_ip);
+                        if is_local_host || matched.mx_secs == 0 {
+                            // Answer local host, unicast M-SEARCH, or MX: 0 promptly.
+                            let reply_sock = send_sock.as_ref().unwrap_or(rs);
+                            for st in matched.targets {
+                                let resp = build_msearch_response_packet(&location_url, &udn, &st);
+                                let _ = reply_sock.send_to(resp.as_bytes(), src);
                             }
+                        } else if pending_replies.len() < 32 {
+                            // Review #5 Finding #28: spread LAN multicast replies over 0..MX s.
+                            rng_state = rng_state
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let max_ms = u64::from(matched.mx_secs) * 800;
+                            let delay_ms = (rng_state >> 32) % max_ms.max(1);
+                            pending_replies.push((
+                                Instant::now() + Duration::from_millis(delay_ms),
+                                src,
+                                matched.targets,
+                            ));
                         }
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
                 Err(_) => thread::sleep(Duration::from_millis(50)),

@@ -565,8 +565,8 @@ pub fn short_gaussian_spec(
     }
     let fc_hz = f_pass + GAUSS_PASSBAND_SIGMAS * sigma_f_hz;
     let sigma_t_seconds = 1.0 / (2.0 * PI * sigma_f_hz);
-    let half_span_f = (SHORT_GAUSS_TRUNCATION_SIGMAS * sigma_t_seconds * (target_rate_hz as f64))
-        .ceil();
+    let half_span_f =
+        (SHORT_GAUSS_TRUNCATION_SIGMAS * sigma_t_seconds * (target_rate_hz as f64)).ceil();
     if !half_span_f.is_finite() || half_span_f < 0.0 || half_span_f > (MAX_FILTER_TAPS as f64) {
         return Err(format!(
             "short Gaussian half-span ({half_span_f}) exceeds hard {MAX_FILTER_TAPS}-tap cap"
@@ -1568,9 +1568,10 @@ fn gauss_spec_for_plan(
                     f_pass,
                     f_stop,
                     Some(f_eff),
-                ) {
-                    return Ok(spec);
-                }
+                )
+            {
+                return Ok(spec);
+            }
         }
     }
     GaussianFilterSpec::for_default_archetype(archetype, plan.source_rate_hz, plan.target_rate_hz)
