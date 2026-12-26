@@ -1609,7 +1609,7 @@ mod tests {
 
         let buf = BoundedBlockStreamBuffer::new(65_536);
         let ep = buf.current_epoch();
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy::default(),
             ConvolutionConfig::disabled(),
             true,

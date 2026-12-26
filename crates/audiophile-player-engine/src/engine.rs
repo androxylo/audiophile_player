@@ -2220,7 +2220,7 @@ fn prepare_engine_generation(
     };
     let shared_dac_caps = Arc::new(std::sync::RwLock::new(dac_caps));
 
-    let pipeline = AudioPipeline::with_rew_config_full_tail(
+    let pipeline = AudioPipeline::with_convolution_config_full_tail(
         effective_policy,
         effective_conv,
         effective_ultimate.enabled,
@@ -6722,7 +6722,7 @@ mod tests {
         write_flac(&music_dir.join("01_44k.flac"), 44_100);
         write_flac(&music_dir.join("02_48k.flac"), 48_000);
 
-        let pipeline = AudioPipeline::with_rew_config(
+        let pipeline = AudioPipeline::with_convolution_config(
             UpsamplerPolicy::default(),
             ConvolutionConfig::auto_dir(ir_dir),
         )
@@ -6924,7 +6924,7 @@ mod tests {
 
         write_flac(&f04, n_frames);
 
-        let pipeline = AudioPipeline::with_rew_config(
+        let pipeline = AudioPipeline::with_convolution_config(
             UpsamplerPolicy::default(),
             ConvolutionConfig::auto_dir(ir_dir),
         )
@@ -7425,7 +7425,7 @@ mod tests {
             fs::write(&b_path, &bytes).unwrap();
         }
 
-        let pipeline = AudioPipeline::with_rew_config(
+        let pipeline = AudioPipeline::with_convolution_config(
             UpsamplerPolicy::default(),
             ConvolutionConfig::auto_dir(ir_dir),
         )
@@ -8570,7 +8570,7 @@ mod tests {
         let track_b = root.join("track_b.flac");
         std::fs::write(&track_b, b"b").unwrap();
 
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -8763,7 +8763,7 @@ mod tests {
                 }
                 std::fs::write(&rew_ir, &wav).unwrap();
             }
-            let q_pipeline = AudioPipeline::with_rew_config_full_tail(
+            let q_pipeline = AudioPipeline::with_convolution_config_full_tail(
                 UpsamplerPolicy {
                     filter_override: Some(FilterArchetype::Null),
                     ..UpsamplerPolicy::default()
@@ -8976,7 +8976,7 @@ mod tests {
 
         let transport =
             SharedCaptureTransport::new(Some(Box::new(MockCaptureTransport::new(7, 8_192))));
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy::default(),
             ConvolutionConfig::disabled(),
             true,
@@ -9229,7 +9229,7 @@ mod tests {
             chunks: std::collections::VecDeque::from([(hdr7, pcm7), (hdr8, pcm8)]),
         };
         let transport = SharedCaptureTransport::new(Some(Box::new(mock)));
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy::default(),
             ConvolutionConfig::disabled(),
             true,
@@ -9532,9 +9532,12 @@ mod tests {
             max_taps: 65_536,
             ..UpsamplerPolicy::default()
         };
-        let pipeline =
-            AudioPipeline::with_rew_config_full_tail(policy, ConvolutionConfig::disabled(), true)
-                .unwrap();
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
+            policy,
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
 
         let buf = BoundedBlockStreamBuffer::with_limits(
             ULTIMATE_MAX_BUFFERED_FRAMES,

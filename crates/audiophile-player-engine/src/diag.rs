@@ -61,65 +61,41 @@ pub fn version_json() -> JsonValue {
     ])
 }
 
-fn detect_install_kind_for_exe(exe: Option<&Path>) -> &'static str {
-    if let Some(exe) = exe {
-        // Review #9 Q14: check `install-receipt.yaml` FIRST (handling both quoted `'binary'`
-        // written by bootstrap.ps1 and unquoted values) in both exe's parent and grandparent
-        // (for `<root>\bin\vX.Y.Z\audiophile-player.exe` layouts).
-        for dir in [
-            exe.parent(),
-            exe.parent().and_then(Path::parent),
-            exe.parent().and_then(Path::parent).and_then(Path::parent),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(text) = fs::read_to_string(dir.join("install-receipt.yaml")) {
-                for line in text.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("install_kind:") {
-                        let val = rest.trim().trim_matches('\'').trim_matches('"');
-                        if val.eq_ignore_ascii_case("binary") {
-                            return "binary";
-                        }
-                        if val.eq_ignore_ascii_case("source") {
-                            return "source";
-                        }
-                    }
-                }
-            }
-        }
-        let lower = exe.to_string_lossy().to_ascii_lowercase();
-        if let Some(parent) = exe.parent()
-            && (parent.join("unins000.exe").is_file()
-                || lower.contains("\\program files\\audiophile player\\")
-                || lower.contains("\\program files (x86)\\audiophile player\\"))
-        {
-            return "setup";
-        }
-        if lower.contains("\\target\\release\\") || lower.contains("\\target\\debug\\") {
-            return "source";
-        }
-        if lower.contains("\\bin\\v") || lower.contains("/bin/v") {
-            return "binary";
-        }
-        if exe.parent().is_some_and(|p| {
-            p.join("scripts")
-                .join("launch-audiophile-player.ps1")
-                .is_file()
-        }) {
-            return "zip";
-        }
+/// Strip Windows extended-length prefix (`\\?\`) so canonical paths match Win32 firewall strings.
+pub(crate) fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
     }
-    "source"
 }
 
-pub(crate) fn detect_install_kind() -> &'static str {
-    let exe = std::env::current_exe().ok();
-    detect_install_kind_for_exe(exe.as_deref())
+/// Resolve symlinks/junctions (e.g. Scoop `current`, winget `Links`) for accurate WFP path checks.
+pub(crate) fn resolve_final_path(p: &Path) -> PathBuf {
+    fs::canonicalize(p)
+        .map(|cp| strip_verbatim_prefix(&cp))
+        .unwrap_or_else(|_| strip_verbatim_prefix(p))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FirewallRule {
+    enabled: bool,
+    direction: String,
+    action: String,
+    profile: String,
+    program: String,
+}
+
+fn detect_install_kind() -> &'static str {
+    crate::update::detect_install_kind().as_str()
 }
 
 fn normalize_win_path_key(p: &Path) -> String {
-    p.to_string_lossy()
+    strip_verbatim_prefix(p)
+        .to_string_lossy()
         .trim()
         .trim_matches('"')
         .replace('/', "\\")
@@ -197,30 +173,36 @@ pub(crate) fn detect_public_network_warning() -> Option<String> {
 }
 
 fn evaluate_firewall_rules(
-    rules: &[(bool, String, String)],
+    rules: &[FirewallRule],
     current_exe: &Path,
     install_kind: &str,
     upnp_enabled: bool,
 ) -> DoctorCheck {
-    if rules.is_empty() {
+    let inbound: Vec<&FirewallRule> = rules
+        .iter()
+        .filter(|r| r.direction.eq_ignore_ascii_case("Inbound"))
+        .collect();
+    if inbound.is_empty() {
         if install_kind == "setup" {
             return DoctorCheck::fail(
                 "firewall_rule",
                 "warn",
                 "rule 'Audiophile Player' not found",
                 "Expected Private-only inbound firewall rule is missing for this Setup install",
-                "Re-run Audiophile Player Setup to restore the Private-only firewall rule",
+                "Re-run Audiophile Player Setup (or `audiophile-player setup --firewall=yes`) to restore the Private-only firewall rule",
             );
         }
         if upnp_enabled {
             return DoctorCheck::fail(
                 "firewall_rule",
                 "warn",
-                format!("no Private-only firewall rule for {install_kind} copy (UPnP enabled)"),
+                format!(
+                    "no Private-only inbound firewall rule for {install_kind} copy (UPnP enabled)"
+                ),
                 "Portable, Scoop, winget, and Cargo copies do not add a Windows Firewall rule automatically, so phone UPnP apps may not discover the player",
                 format!(
-                    "Run in an elevated PowerShell: netsh advfirewall firewall add rule name=\"Audiophile Player\" dir=in action=allow program=\"{}\" profile=private enable=yes",
-                    current_exe.display()
+                    "Run `audiophile-player setup --firewall=yes` (elevates once), or in an elevated PowerShell: netsh advfirewall firewall add rule name=\"Audiophile Player\" dir=in action=allow program=\"{}\" profile=private enable=yes",
+                    resolve_final_path(current_exe).display()
                 ),
             );
         }
@@ -229,28 +211,46 @@ fn evaluate_firewall_rules(
             "rule 'Audiophile Player' not installed (UPnP disabled)",
         );
     }
-    let cur_key = normalize_win_path_key(current_exe);
+    let cur_key = normalize_win_path_key(&resolve_final_path(current_exe));
     let mut matches_exe = false;
+    let mut block_rule: Option<String> = None;
     let mut public_profile: Option<String> = None;
     let mut first_prog = String::new();
     let mut first_profile = String::new();
-    for (enabled, profile, prog) in rules {
+    for rule in inbound {
+        let prog_resolved = resolve_final_path(Path::new(&rule.program));
+        let prog_key = normalize_win_path_key(&prog_resolved);
+        let is_block = rule.action.eq_ignore_ascii_case("Block");
+        let is_allow = rule.action.eq_ignore_ascii_case("Allow");
         if first_prog.is_empty() {
-            first_prog = prog.clone();
-            first_profile = profile.clone();
+            first_prog = rule.program.clone();
+            first_profile = rule.profile.clone();
         }
-        if *enabled && normalize_win_path_key(Path::new(prog)) == cur_key {
+        if rule.enabled && is_block && prog_key == cur_key && block_rule.is_none() {
+            block_rule = Some(rule.profile.clone());
+        }
+        if rule.enabled && is_allow && prog_key == cur_key {
             matches_exe = true;
-            first_prog = prog.clone();
-            first_profile = profile.clone();
+            first_prog = rule.program.clone();
+            first_profile = rule.profile.clone();
         }
-        let lower_prof = profile.to_ascii_lowercase();
-        if *enabled
+        let lower_prof = rule.profile.to_ascii_lowercase();
+        if rule.enabled
+            && is_allow
             && (lower_prof.contains("public") || lower_prof.contains("any"))
             && public_profile.is_none()
         {
-            public_profile = Some(profile.clone());
+            public_profile = Some(rule.profile.clone());
         }
+    }
+    if let Some(block_prof) = block_rule {
+        return DoctorCheck::fail(
+            "firewall_rule",
+            "warn",
+            format!("inbound Block rule overrides Allow (profile: '{block_prof}')"),
+            "An enabled Windows Firewall Block rule for this executable overrides Allow rules and blocks UPnP discovery",
+            "Run `audiophile-player setup --firewall=yes` to clean up blocking rules for this executable, or remove the Block rule in Windows Defender Firewall",
+        );
     }
     if let Some(offending_profile) = public_profile {
         return DoctorCheck::fail(
@@ -259,7 +259,7 @@ fn evaluate_firewall_rules(
             format!("rule 'Audiophile Player' allows profile '{offending_profile}'"),
             "Firewall rule unexpectedly allows Public/Any network profile",
             if install_kind == "setup" {
-                "Re-run Audiophile Player Setup to reset the firewall rule to Private only"
+                "Re-run Audiophile Player Setup (or `audiophile-player setup --firewall=yes`) to reset the firewall rule to Private only"
             } else {
                 "Restrict the 'Audiophile Player' firewall rule to Profile=Private"
             },
@@ -271,19 +271,19 @@ fn evaluate_firewall_rules(
             "warn",
             format!(
                 "rule 'Audiophile Player' targets '{first_prog}' (current exe: '{}')",
-                current_exe.display()
+                resolve_final_path(current_exe).display()
             ),
-            "Firewall rule does not match the currently running executable (or is disabled)",
+            "Firewall Allow rule does not match the resolved path of the currently running executable (or is disabled)",
             if install_kind == "setup" {
-                "Re-run Audiophile Player Setup to update the firewall rule path"
+                "Re-run Audiophile Player Setup (or `audiophile-player setup --firewall=yes`) to update the firewall rule path"
             } else {
-                "Update or recreate the 'Audiophile Player' Private-only rule for this executable if UPnP discovery is blocked"
+                "Run `audiophile-player setup --firewall=yes` to create a Private-only Allow rule for this executable"
             },
         );
     }
     DoctorCheck::pass(
         "firewall_rule",
-        format!("enabled ({first_profile}) -> {first_prog}"),
+        format!("enabled inbound Allow ({first_profile}) -> {first_prog}"),
     )
 }
 
@@ -331,7 +331,7 @@ fn evaluate_autostart_status(
 enum WindowsNetQuery {
     Ok {
         profiles: Vec<String>,
-        rules: Vec<(bool, String, String)>,
+        rules: Vec<FirewallRule>,
     },
     TimedOut,
 }
@@ -389,9 +389,10 @@ fn run_command_stdout_with_timeout(
 fn query_windows_network_and_firewall() -> WindowsNetQuery {
     let script = concat!(
         "Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { 'PROF|' + $_.NetworkCategory }; ",
-        "Get-NetFirewallRule -DisplayName 'Audiophile Player' -ErrorAction SilentlyContinue | ForEach-Object { ",
+        "Get-NetFirewallRule -Direction Inbound -ErrorAction SilentlyContinue | ",
+        "Where-Object { $_.DisplayName -like 'Audiophile Player*' } | ForEach-Object { ",
         "$p = ($_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program; ",
-        "'FW|' + $_.Enabled + '|' + $_.Profile + '|' + $p }; exit 0"
+        "'FW|' + $_.Enabled + '|' + $_.Direction + '|' + $_.Action + '|' + $_.Profile + '|' + $p }; exit 0"
     );
     let mut profiles = Vec::new();
     let mut rules = Vec::new();
@@ -405,12 +406,21 @@ fn query_windows_network_and_firewall() -> WindowsNetQuery {
                 if let Some(prof) = line.trim().strip_prefix("PROF|") {
                     profiles.push(prof.to_string());
                 } else if let Some(rest) = line.trim().strip_prefix("FW|") {
-                    let mut parts = rest.splitn(3, '|');
-                    if let (Some(en), Some(prof), Some(prog)) =
-                        (parts.next(), parts.next(), parts.next())
-                    {
-                        let enabled = en.eq_ignore_ascii_case("True");
-                        rules.push((enabled, prof.to_string(), prog.to_string()));
+                    let mut parts = rest.splitn(5, '|');
+                    if let (Some(en), Some(dir), Some(act), Some(prof), Some(prog)) = (
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                    ) {
+                        rules.push(FirewallRule {
+                            enabled: en.eq_ignore_ascii_case("True"),
+                            direction: dir.to_string(),
+                            action: act.to_string(),
+                            profile: prof.to_string(),
+                            program: prog.to_string(),
+                        });
                     }
                 }
             }
@@ -1554,6 +1564,15 @@ mod tests {
                 .is_some()
         );
 
+        let fw = |enabled: bool, direction: &str, action: &str, profile: &str, program: &str| {
+            FirewallRule {
+                enabled,
+                direction: direction.to_string(),
+                action: action.to_string(),
+                profile: profile.to_string(),
+                program: program.to_string(),
+            }
+        };
         let exe = Path::new(r"C:\Program Files\Audiophile Player\audiophile-player.exe");
         let missing_setup = evaluate_firewall_rules(&[], exe, "setup", true);
         assert!(!missing_setup.ok);
@@ -1570,17 +1589,63 @@ mod tests {
         let missing_src = evaluate_firewall_rules(&[], exe, "source", false);
         assert!(missing_src.ok);
         let match_priv = evaluate_firewall_rules(
-            &[(true, "Private".to_string(), exe.display().to_string())],
+            &[fw(
+                true,
+                "Inbound",
+                "Allow",
+                "Private",
+                &exe.display().to_string(),
+            )],
             exe,
             "setup",
             true,
         );
         assert!(match_priv.ok);
-        let mismatch = evaluate_firewall_rules(
-            &[(
+        // Outbound rule does not satisfy inbound check.
+        let outbound_only = evaluate_firewall_rules(
+            &[fw(
                 true,
-                "Private".to_string(),
-                r"C:\Old\audiophile-player.exe".to_string(),
+                "Outbound",
+                "Allow",
+                "Private",
+                &exe.display().to_string(),
+            )],
+            exe,
+            "setup",
+            true,
+        );
+        assert!(!outbound_only.ok);
+        // Inbound Block rule overrides Allow even when an Allow rule matches.
+        let block_override = evaluate_firewall_rules(
+            &[
+                fw(
+                    true,
+                    "Inbound",
+                    "Allow",
+                    "Private",
+                    &exe.display().to_string(),
+                ),
+                fw(
+                    true,
+                    "Inbound",
+                    "Block",
+                    "Private",
+                    &exe.display().to_string(),
+                ),
+            ],
+            exe,
+            "portable",
+            true,
+        );
+        assert!(!block_override.ok);
+        assert!(block_override.detail.contains("Block"));
+        let mismatch = evaluate_firewall_rules(
+            &[fw(
+                true,
+                "Inbound",
+                "Allow",
+                "Private",
+                r"C:\Old\audiophile-player.exe",
             )],
             exe,
             "setup",
@@ -1588,10 +1653,12 @@ mod tests {
         );
         assert!(!mismatch.ok);
         let public_fw = evaluate_firewall_rules(
-            &[(
+            &[fw(
                 true,
-                "Private, Public".to_string(),
-                exe.display().to_string(),
+                "Inbound",
+                "Allow",
+                "Private, Public",
+                &exe.display().to_string(),
             )],
             exe,
             "setup",
@@ -1601,7 +1668,13 @@ mod tests {
 
         // Disabled matching rule must warn (does not count as enabled match).
         let disabled_match = evaluate_firewall_rules(
-            &[(false, "Private".to_string(), exe.display().to_string())],
+            &[fw(
+                false,
+                "Inbound",
+                "Allow",
+                "Private",
+                &exe.display().to_string(),
+            )],
             exe,
             "setup",
             true,
@@ -1611,7 +1684,13 @@ mod tests {
 
         // Profile "Any" must warn as public/unrestricted exposure.
         let any_fw = evaluate_firewall_rules(
-            &[(true, "Any".to_string(), exe.display().to_string())],
+            &[fw(
+                true,
+                "Inbound",
+                "Allow",
+                "Any",
+                &exe.display().to_string(),
+            )],
             exe,
             "setup",
             true,
@@ -1623,12 +1702,20 @@ mod tests {
         // adding an enabled Public rule fails even when another Private rule matches.
         let multi_ok = evaluate_firewall_rules(
             &[
-                (
+                fw(
                     false,
-                    "Public".to_string(),
-                    r"C:\Old\audiophile-player.exe".to_string(),
+                    "Inbound",
+                    "Allow",
+                    "Public",
+                    r"C:\Old\audiophile-player.exe",
                 ),
-                (true, "Private".to_string(), exe.display().to_string()),
+                fw(
+                    true,
+                    "Inbound",
+                    "Allow",
+                    "Private",
+                    &exe.display().to_string(),
+                ),
             ],
             exe,
             "setup",
@@ -1637,11 +1724,19 @@ mod tests {
         assert!(multi_ok.ok);
         let multi_bad = evaluate_firewall_rules(
             &[
-                (true, "Private".to_string(), exe.display().to_string()),
-                (
+                fw(
                     true,
-                    "Public".to_string(),
-                    r"C:\Old\audiophile-player.exe".to_string(),
+                    "Inbound",
+                    "Allow",
+                    "Private",
+                    &exe.display().to_string(),
+                ),
+                fw(
+                    true,
+                    "Inbound",
+                    "Allow",
+                    "Public",
+                    r"C:\Old\audiophile-player.exe",
                 ),
             ],
             exe,
@@ -1665,14 +1760,6 @@ mod tests {
         assert!(!stale_auto.ok);
         assert_eq!(stale_auto.severity, "warn");
         assert!(stale_auto.detail.contains("stale"));
-
-        assert_eq!(detect_install_kind_for_exe(Some(exe)), "setup");
-        assert_eq!(
-            detect_install_kind_for_exe(Some(Path::new(
-                r"C:\repo\target\release\audiophile-player.exe"
-            ))),
-            "source"
-        );
     }
 
     #[test]

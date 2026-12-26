@@ -23,6 +23,9 @@ pub enum Cmd {
     Filters,
     Help,
     Doctor,
+    Setup,
+    Uninstall,
+    Licenses,
     Devices,
     Config,
     Status,
@@ -41,6 +44,9 @@ impl Cmd {
             Self::Filters => "filters",
             Self::Help => "help",
             Self::Doctor => "doctor",
+            Self::Setup => "setup",
+            Self::Uninstall => "uninstall",
+            Self::Licenses => "licenses",
             Self::Devices => "devices",
             Self::Config => "config",
             Self::Status => "status",
@@ -295,14 +301,50 @@ pub static COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "doctor",
-        usage: "audiophile-player doctor [--config <PATH>] [--json]",
-        summary: "Check OS, toolchain, DAC 8fS support, config, music folder, ports, and driver status",
-        details: "Runs non-destructive diagnostic checks and returns structured {ok, problem, fix} items. Reports opt-in ACX driver and Windows Test Mode state read-only without ever modifying system settings.",
+        usage: "audiophile-player doctor [--fix] [--config <PATH>] [--json]",
+        summary: "Check OS, toolchain, DAC 8fS support, config, music folder, ports, firewall, and driver status",
+        details: "Runs non-destructive diagnostic checks and returns structured {ok, problem, fix} items. Pass `--fix` to invoke `setup` for fixable warnings (Start Menu shortcut and Private-only firewall rule). Reports opt-in ACX driver and Windows Test Mode state read-only without ever modifying system settings.",
         examples: &[
             "audiophile-player doctor",
+            "audiophile-player doctor --fix",
             "audiophile-player doctor --json",
         ],
         since: "0.2.0",
+    },
+    CmdSpec {
+        name: "setup",
+        usage: "audiophile-player setup [--shortcut[=yes|no]] [--autostart[=on|off]] [--firewall[=yes|no]] [--yes] [--json]",
+        summary: "Idempotent per-user setup for a standalone executable (shortcut, autostart, firewall)",
+        details: "Creates a Start Menu shortcut (`--tray`), toggles Start with Windows, and adds a Private-only inbound Windows Firewall Allow rule (elevates once via UAC only for the firewall step). Records created artifacts in `%LOCALAPPDATA%\\audiophile-player\\setup.json` so `uninstall` cleans up cleanly.",
+        examples: &[
+            "audiophile-player setup",
+            "audiophile-player setup --firewall=yes --shortcut=yes --yes",
+            "audiophile-player setup --json",
+        ],
+        since: "0.7.2",
+    },
+    CmdSpec {
+        name: "uninstall",
+        usage: "audiophile-player uninstall [--purge] [--keep-exe] [--yes] [--json]",
+        summary: "Stop player and remove shortcuts, autostart, firewall rule (and optionally data/exe)",
+        details: "Cleanly stops any running instance, removes the HKCU Run entry only if it targets this executable, deletes setup-recorded shortcuts and firewall rules, optionally removes `%APPDATA%` / `%LOCALAPPDATA%` data with `--purge`, and either runs `unins000.exe` (Setup), schedules self-delete (portable), or prints the package-manager uninstall command.",
+        examples: &[
+            "audiophile-player uninstall",
+            "audiophile-player uninstall --purge --yes",
+            "audiophile-player uninstall --json",
+        ],
+        since: "0.7.2",
+    },
+    CmdSpec {
+        name: "licenses",
+        usage: "audiophile-player licenses [--json]",
+        summary: "Print embedded third-party Rust crate license notices",
+        details: "Displays the full compiled-in license notices for all third-party Rust crates linked into `audiophile-player`, ensuring MIT/Apache-2.0/BSD compliance even when distributed as a single executable.",
+        examples: &[
+            "audiophile-player licenses",
+            "audiophile-player licenses --json",
+        ],
+        since: "0.7.2",
     },
     CmdSpec {
         name: "devices",
@@ -497,7 +539,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::Output,
         restart: Restart::Always,
         summary: "Cap DAC output sample rate (Hz); main DSP stays locked at 8fS (352.8/384 kHz)",
-        details: "By default (`auto`), Audiophile Player probes your DAC and picks its highest supported rate in each clock family (preferring native 352.8 / 384 kHz with zero downsampling). On DACs below 352.8/384 kHz — or when capped with `--max-rate` — the entire main DSP chain (upsampling, de-emphasis, REW room convolution) still runs at locked 8fS in pure f64, and a linear-phase Kaiser anti-aliasing downsampler runs strictly at the very last stage right before the single quantizer.",
+        details: "By default (`auto`), Audiophile Player probes your DAC and picks its highest supported rate in each clock family (preferring native 352.8 / 384 kHz with zero downsampling). On DACs below 352.8/384 kHz — or when capped with `--max-rate` — the entire main DSP chain (upsampling, de-emphasis, stereo room convolution) still runs at locked 8fS in pure f64, and a linear-phase Kaiser anti-aliasing downsampler runs strictly at the very last stage right before the single quantizer.",
         examples: &[
             "audiophile-player --max-rate 192000",
             "audiophile-player --max-rate 96000",
@@ -587,9 +629,9 @@ pub static OPTIONS: &[OptSpec] = &[
         scope: &[Cmd::Play, Cmd::Scan, Cmd::Restart],
         group: Group::Dsp,
         restart: Restart::Always,
-        summary: "REW stereo WAV folder (auto-picks newest 352.8 / 384 kHz WAV)",
-        details: "Overrides [convolution] in config.toml to auto-select the most recently modified 2-channel .wav file in PATH matching the active 8fS output rate (352,800 or 384,000 Hz).",
-        examples: &["audiophile-player --conv-dir \"C:\\REW\\Filters\""],
+        summary: "Stereo convolution WAV folder (auto-picks newest 352.8 / 384 kHz WAV)",
+        details: "Overrides [convolution] in config.toml to auto-select the most recently modified 2-channel .wav file in PATH matching the active 8fS output rate (352,800 or 384,000 Hz, e.g. exported from Room EQ Wizard or roomfir).",
+        examples: &["audiophile-player --conv-dir \"C:\\RoomFilters\""],
         since: "0.1.0",
     },
     OptSpec {
@@ -601,9 +643,9 @@ pub static OPTIONS: &[OptSpec] = &[
         scope: &[Cmd::Play, Cmd::Scan, Cmd::Restart],
         group: Group::Dsp,
         restart: Restart::Always,
-        summary: "Explicit 2-channel REW stereo WAV file",
-        details: "Overrides [convolution] in config.toml to load one explicit 2-channel REW impulse response WAV file (active when its sample rate matches the 8fS output rate).",
-        examples: &["audiophile-player --conv-file C:\\REW\\room-384k.wav"],
+        summary: "Explicit 2-channel stereo convolution IR WAV file",
+        details: "Overrides [convolution] in config.toml to load one explicit 2-channel stereo impulse response WAV file (active when its sample rate matches the 8fS output rate).",
+        examples: &["audiophile-player --conv-file C:\\RoomFilters\\room-384k.wav"],
         since: "0.1.0",
     },
     OptSpec {
@@ -615,8 +657,8 @@ pub static OPTIONS: &[OptSpec] = &[
         scope: &[Cmd::Play, Cmd::Scan, Cmd::Restart],
         group: Group::Dsp,
         restart: Restart::Always,
-        summary: "Disable REW stereo room convolution (bypass)",
-        details: "Temporarily bypasses REW stereo convolution even if enabled in config.toml. Ideal for quick A/B comparison.",
+        summary: "Disable stereo room convolution (bypass)",
+        details: "Temporarily bypasses stereo room convolution even if enabled in config.toml. Ideal for quick A/B comparison.",
         examples: &["audiophile-player --no-conv"],
         since: "0.1.0",
     },
@@ -631,7 +673,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::Ultimate,
         restart: Restart::Always,
         summary: "Enable Ultimate Mode (30 s look-ahead, per-track analysis, exact-M)",
-        details: "Enables 30-second bounded look-ahead analysis (detectors H/A/L/B + true peak), full-tail REW convolution, exact post-chain whole-track fixed gain G, VirtualLock RAM pinning, mega-tap local filters, and learn-on-play Schema-3 YAML caching.",
+        details: "Enables 30-second bounded look-ahead analysis (detectors H/A/L/B + true peak), full-tail stereo convolution, exact post-chain whole-track fixed gain G, VirtualLock RAM pinning, mega-tap local filters, and learn-on-play Schema-3 YAML caching.",
         examples: &["audiophile-player --ultimate"],
         since: "0.1.0",
     },
@@ -778,7 +820,7 @@ pub static OPTIONS: &[OptSpec] = &[
         group: Group::Library,
         restart: Restart::NotApplicable,
         summary: "Also measure exact whole-track post-chain peak M during scan",
-        details: "Renders each scanned track through its real upsampler, de-emphasis, and REW convolver at unity gain so Ultimate Mode gets exact cached headroom from the very first play.",
+        details: "Renders each scanned track through its real upsampler, de-emphasis, and room convolver at unity gain so Ultimate Mode gets exact cached headroom from the very first play.",
         examples: &["audiophile-player scan D:\\Music --post-chain"],
         since: "0.1.0",
     },
@@ -1335,8 +1377,9 @@ pub fn render_summary_help() -> String {
         .collect::<Vec<_>>()
         .join("  ");
     out.push_str(&format!(
-        "\nDetails: audiophile-player help <option|command>  |  JSON: help --json  |  Docs: docs/CLI.md\n\
+        "\nDetails: audiophile-player help <option|command>  |  JSON: help --json  |  Docs: https://github.com/androxylo/audiophile_player/blob/main/docs/CLI.md\n\
          Exit codes: {exit_summary}\n\
+         Third-party names (e.g. Room EQ Wizard, MQA, TIDAL) are trademarks of their owners, used only to describe compatibility. Not affiliated with or endorsed by them.\n\
          Copyright (C) 2026 androxylo — License GPL-3.0-or-later (NO WARRANTY).\n"
     ));
     out

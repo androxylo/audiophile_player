@@ -124,7 +124,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Driver release packaging failed with $LASTEXITCODE" }
 
           $appZip = Get-ChildItem dist\audiophile-player-v*-win-x64.zip | Where-Object { $_.Name -notmatch '-driver-' } | Select-Object -First 1
-          $drvZip = Get-ChildItem dist\ADVANCED-tidal-kernel-driver-v*-win-x64.zip | Select-Object -First 1
+          $drvZip = Get-ChildItem dist\ADVANCED-exclusive-capture-driver-v*-win-x64.zip | Select-Object -First 1
           if (-not $appZip) { throw "App release zip missing in dist\" }
           if (-not $drvZip) { throw "Driver release zip missing in dist\" }
 
@@ -454,9 +454,9 @@ jobs:
             "| Asset | Contents |",
             "|---|---|",
             "| ``audiophile-player-setup-v$ver-win-x64.exe`` / ``audiophile-player-setup-win-x64.exe`` | Per-machine Windows Setup installer (tray icon, Start Menu shortcut, Private-only firewall rule, zero kernel ``.sys`` files) |",
-            "| ``audiophile-player-v$ver-win-x64.zip`` / ``audiophile-player-win-x64.zip`` | Standalone portable Windows x64 zip (no Setup exe, docs, scripts, third-party notices, zero kernel ``.sys`` files) |",
-            "| ``bootstrap.ps1`` | Windows installer script (builds from source by default; ``-Binary`` installs verified portable zip) |",
-            "| ``ADVANCED-tidal-kernel-driver-v$ver-win-x64.zip`` | **Opt-in** unsigned ACX 1.1 virtual render driver for Tidal Desktop Exclusive Mode (Windows 11 22H2+ x64 only; requires Secure Boot OFF + Test Mode ON — read [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in) first) |",
+            "| ``audiophile-player-v$ver-win-x64.zip`` / ``audiophile-player-win-x64.zip`` | Standalone portable Windows x64 zip: exe + docs + scripts + third-party notices (no Setup exe, no kernel ``.sys``) |",
+            "| ``bootstrap.ps1`` | Windows installer script (``-Binary`` installs verified portable zip; default builds from source) |",
+            "| ``ADVANCED-exclusive-capture-driver-v$ver-win-x64.zip`` | **Opt-in** unsigned ACX 1.1 virtual render driver for exclusive capture of a desktop streaming app (Windows 11 22H2+ x64 only; requires Secure Boot OFF + Test Mode ON — read [Getting Started](https://github.com/androxylo/audiophile_player/blob/$tag/docs/GETTING_STARTED.md#desktop-app-exclusive-capture-opt-in) first) |",
             "| ``SHA256SUMS`` + ``SHA256SUMS.minisig`` | SHA-256 checksums signed with Minisign 2.x (SLH-DSA) and verified against the embedded public key |",
             "",
             "**Build from source** (no Setup exe):",
@@ -560,3 +560,71 @@ jobs:
           audiophile-player-engine
           audiophile-player
           audiophile-player-verify
+
+  # Automated Scoop bucket + winget PR updates after the first manual submission and setup.
+  # Enable by setting repo variable ENABLE_PACKAGE_PUBLISH=true and adding WINGET_PAT +
+  # SCOOP_BUCKET_TOKEN in the `packaging` GitHub environment (see docs/RELEASING.md).
+  publish-packages:
+    needs: [build-and-test, publish-release]
+    if: >-
+      ${{ vars.ENABLE_PACKAGE_PUBLISH == 'true'
+          && needs.publish-release.result == 'success'
+          && needs.build-and-test.outputs.built_binaries == 'true'
+          && needs.build-and-test.outputs.is_prerelease == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: packaging
+    permissions:
+      contents: read
+    env:
+      VER: ${{ needs.build-and-test.outputs.version }}
+      TAG: ${{ needs.build-and-test.outputs.tag }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Download SHA256SUMS from the published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir .
+
+      - name: Extract hashes
+        id: h
+        run: |
+          zip_hash=$(awk -v f="audiophile-player-v${VER}-win-x64.zip" '$2==f{print $1}' SHA256SUMS)
+          setup_hash=$(awk -v f="audiophile-player-setup-v${VER}-win-x64.exe" '$2==f{print $1}' SHA256SUMS)
+          [ -n "$zip_hash" ] && [ -n "$setup_hash" ] || { echo "hash missing"; exit 1; }
+          echo "zip=$zip_hash" >> "$GITHUB_OUTPUT"
+          echo "setup=$setup_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Update Scoop bucket
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: androxylo/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket
+
+      - name: Commit Scoop manifest
+        env:
+          ZIP_HASH: ${{ steps.h.outputs.zip }}
+        run: |
+          f=bucket/bucket/audiophile-player.json
+          jq --arg v "$VER" --arg h "$ZIP_HASH" '
+            .version = $v
+            | .architecture."64bit".url = "https://github.com/androxylo/audiophile_player/releases/download/v\($v)/audiophile-player-v\($v)-win-x64.zip"
+            | .architecture."64bit".hash = $h
+            | .architecture."64bit".extract_dir = "audiophile-player-v\($v)-win-x64"' "$f" > "$f.tmp"
+          mv "$f.tmp" "$f"
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || { git commit -am "audiophile-player: Update to version $VER"; git push; }
+
+      - name: Install komac (pinned)
+        run: cargo install komac --version 2.17.2 --locked
+
+      - name: Submit winget update PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
+        run: |
+          komac update androxylo.AudiophilePlayer --version "$VER" \
+            --urls "https://github.com/androxylo/audiophile_player/releases/download/v${VER}/audiophile-player-setup-v${VER}-win-x64.exe" \
+            --submit

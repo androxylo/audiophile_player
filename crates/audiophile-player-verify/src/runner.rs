@@ -176,8 +176,9 @@ pub fn run_loopback_null_buffers(
         policy.dac_bits = bits;
     }
     let dac_caps = build_dac_caps(cfg.wire_format, cfg.max_rate_hz);
-    let pipeline = AudioPipeline::with_rew_config_full_tail(policy, cfg.conv_config.clone(), true)?
-        .with_dac_capabilities(dac_caps);
+    let pipeline =
+        AudioPipeline::with_convolution_config_full_tail(policy, cfg.conv_config.clone(), true)?
+            .with_dac_capabilities(dac_caps);
 
     let mut src_info = TrackSourceInfo::from_stream_spec(spec);
     src_info.deemphasis = cfg.deemphasis;

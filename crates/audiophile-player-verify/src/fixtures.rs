@@ -146,8 +146,8 @@ pub fn long_seam_track(
     piano_multitone(sample_rate_hz, bits_per_sample, 45.0, 0x455E)
 }
 
-/// Synthesize a REW-style stereo impulse response with a `+6 dB` mid-band peaking EQ (`1 kHz`, Q=2.0).
-pub fn rew_mid_peak_ir(sample_rate_hz: u32, len: usize) -> Vec<f64> {
+/// Synthesize a room-correction stereo impulse response with a `+6 dB` mid-band peaking EQ (`1 kHz`, Q=2.0).
+pub fn room_mid_peak_ir(sample_rate_hz: u32, len: usize) -> Vec<f64> {
     let f0_hz = 1_000.0_f64;
     let q = 2.0_f64;
     let gain_db = 6.0_f64;
@@ -175,4 +175,10 @@ pub fn rew_mid_peak_ir(sample_rate_hz: u32, len: usize) -> Vec<f64> {
         y1 = y0;
     }
     ir
+}
+
+/// Legacy alias for [`room_mid_peak_ir`].
+#[deprecated(since = "0.7.2", note = "renamed to room_mid_peak_ir")]
+pub fn rew_mid_peak_ir(sample_rate_hz: u32, len: usize) -> Vec<f64> {
+    room_mid_peak_ir(sample_rate_hz, len)
 }

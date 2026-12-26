@@ -89,8 +89,10 @@ impl fmt::Display for Version {
 pub enum InstallKind {
     Setup,
     Portable,
+    Bootstrap,
     Scoop,
     Winget,
+    Chocolatey,
     Cargo,
 }
 
@@ -99,8 +101,10 @@ impl InstallKind {
         match self {
             Self::Setup => "setup",
             Self::Portable => "portable",
+            Self::Bootstrap => "bootstrap",
             Self::Scoop => "scoop",
             Self::Winget => "winget",
+            Self::Chocolatey => "chocolatey",
             Self::Cargo => "cargo",
         }
     }
@@ -108,7 +112,11 @@ impl InstallKind {
     pub const fn update_command(self) -> Option<&'static str> {
         match self {
             Self::Scoop => Some("scoop update audiophile-player"),
-            Self::Winget => Some("winget upgrade audiophile-player"),
+            Self::Winget => Some("winget upgrade --id androxylo.AudiophilePlayer --exact"),
+            Self::Chocolatey => Some("choco upgrade audiophile-player"),
+            Self::Bootstrap => {
+                Some("powershell -ExecutionPolicy Bypass -File bootstrap.ps1 -Binary")
+            }
             Self::Cargo => Some("cargo binstall audiophile-player"),
             Self::Setup | Self::Portable => None,
         }
@@ -119,12 +127,32 @@ impl InstallKind {
     }
 }
 
-/// Pure testable install-kind detector matching `ap-10 §5a`.
+/// Pure testable install-kind detector matching `ap-10 §5a` and Deep Review 3 `ap-distribution`.
 pub fn detect_install_kind_for(
     exe: Option<&Path>,
     setup_install_location: Option<&Path>,
     local_app_data: Option<&Path>,
     user_profile: Option<&Path>,
+) -> InstallKind {
+    detect_install_kind_with_markers(
+        exe,
+        setup_install_location,
+        local_app_data,
+        user_profile,
+        None,
+        |_| false,
+    )
+}
+
+/// Marker-aware install-kind detector supporting Scoop (`install.json` + `manifest.json`),
+/// Cargo (`.crates2.json`), Bootstrap (`install-receipt.yaml`), and Chocolatey (`.nupkg`).
+pub fn detect_install_kind_with_markers(
+    exe: Option<&Path>,
+    setup_install_location: Option<&Path>,
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    chocolatey_install: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
 ) -> InstallKind {
     let Some(exe) = exe else {
         return InstallKind::Portable;
@@ -137,8 +165,26 @@ pub fn detect_install_kind_for(
             .trim_end_matches('\\')
             .to_ascii_lowercase()
     };
-    let exe_dir = exe.parent().map(norm).unwrap_or_default();
+    let exe_dir_path = exe.parent();
+    let exe_dir = exe_dir_path.map(norm).unwrap_or_default();
     let exe_lower = norm(exe);
+
+    // Chocolatey installs the Inno Setup exe into Program Files, so check its nupkg marker
+    // before Setup to keep Chocolatey's version record authoritative.
+    if let Some(choco_root) = chocolatey_install
+        && is_file(
+            &choco_root
+                .join("lib")
+                .join("audiophile-player")
+                .join("audiophile-player.nupkg"),
+        )
+        && setup_install_location.is_some_and(|loc| {
+            let loc_norm = norm(loc);
+            !loc_norm.is_empty() && exe_dir == loc_norm
+        })
+    {
+        return InstallKind::Chocolatey;
+    }
 
     if let Some(loc) = setup_install_location {
         let loc_norm = norm(loc);
@@ -146,7 +192,13 @@ pub fn detect_install_kind_for(
             return InstallKind::Setup;
         }
     }
-    if exe_lower.contains("\\scoop\\apps\\audiophile-player\\") {
+    if exe_dir_path.is_some_and(|d| is_file(&d.join("unins000.exe"))) {
+        return InstallKind::Setup;
+    }
+    if exe_lower.contains("\\scoop\\apps\\audiophile-player\\")
+        || exe_dir_path
+            .is_some_and(|d| is_file(&d.join("install.json")) && is_file(&d.join("manifest.json")))
+    {
         return InstallKind::Scoop;
     }
     if let Some(lad) = local_app_data {
@@ -156,9 +208,7 @@ pub fn detect_install_kind_for(
             return InstallKind::Winget;
         }
     }
-    if exe_lower.contains("\\microsoft\\winget\\packages\\")
-        || exe_lower.contains("\\microsoft\\winget\\links\\")
-    {
+    if exe_lower.contains("\\winget\\packages\\") || exe_lower.contains("\\winget\\links\\") {
         return InstallKind::Winget;
     }
     if let Some(up) = user_profile {
@@ -167,8 +217,24 @@ pub fn detect_install_kind_for(
             return InstallKind::Cargo;
         }
     }
-    if exe_lower.contains("\\.cargo\\bin\\") {
+    if exe_lower.contains("\\.cargo\\bin\\")
+        || exe_dir_path
+            .and_then(Path::parent)
+            .is_some_and(|r| is_file(&r.join(".crates2.json")))
+    {
         return InstallKind::Cargo;
+    }
+    for dir in [
+        exe_dir_path,
+        exe_dir_path.and_then(Path::parent),
+        exe_dir_path.and_then(Path::parent).and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_file(&dir.join("install-receipt.yaml")) {
+            return InstallKind::Bootstrap;
+        }
     }
     InstallKind::Portable
 }
@@ -179,11 +245,14 @@ pub fn detect_install_kind() -> InstallKind {
     let setup_loc = read_hklm_setup_install_location();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    detect_install_kind_for(
+    let choco = std::env::var_os("ChocolateyInstall").map(PathBuf::from);
+    detect_install_kind_with_markers(
         exe.as_deref(),
         setup_loc.as_deref(),
         local_app_data.as_deref(),
         user_profile.as_deref(),
+        choco.as_deref(),
+        |p| p.is_file(),
     )
 }
 

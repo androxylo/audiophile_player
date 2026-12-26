@@ -10,7 +10,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 # --- crates.io metadata (managed) ---
-description = "Headless Windows audiophile music player: pure 64-bit float 8fS (352.8/384 kHz) upsampling, REW room correction, WASAPI Exclusive / WDM-KS output, UPnP renderer and MCP control"
+description = "Headless Windows audiophile music player: pure 64-bit float 8fS (352.8/384 kHz) upsampling, convolution room correction (user-supplied FIR filters), WASAPI Exclusive / WDM-KS output, UPnP renderer and MCP control"
 readme = "README.md"
 keywords = ["audio", "audiophile", "dsp", "fft", "signal-processing"]
 categories = ["multimedia::audio", "command-line-utilities"]
@@ -31,11 +31,13 @@ audiophile-player-engine.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"
+static_vcruntime = "3.0.0"
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
-bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
+pkg-url = "{ repo }/releases/download/v{ version }/audiophile-player-v{ version }-win-x64.zip"
+bin-dir = "audiophile-player-v{ version }-win-x64/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-url = "{ repo }/releases/download/v{ version }/audiophile-player-v{ version }-win-x64.zip"

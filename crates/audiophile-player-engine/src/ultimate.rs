@@ -4236,7 +4236,7 @@ mod tests {
     fn make_fast_ultimate_pipeline() -> AudioPipeline {
         // Use Null filter at 352.8k or simple-test at 44.1k for fast debug/release TDD runs while
         // still exercising the full W0..W4 ultimate state machine.
-        AudioPipeline::with_rew_config_full_tail(
+        AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy::default(),
             ConvolutionConfig::disabled(),
             true,
@@ -4356,7 +4356,7 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             fast_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -4559,7 +4559,7 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             fast_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -4749,7 +4749,7 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             fast_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -4917,7 +4917,7 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             fast_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -5081,7 +5081,7 @@ mod tests {
             filter_override: Some(FilterArchetype::GaussHiresLp),
             ..UpsamplerPolicy::default()
         };
-        let lp_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let lp_pipeline = AudioPipeline::with_convolution_config_full_tail(
             lp_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -5156,7 +5156,7 @@ mod tests {
             filter_override: Some(FilterArchetype::ShortLp),
             ..UpsamplerPolicy::default()
         };
-        let short_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let short_pipeline = AudioPipeline::with_convolution_config_full_tail(
             short_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -5223,7 +5223,7 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             fast_policy,
             ConvolutionConfig::disabled(),
             true,
@@ -5331,7 +5331,7 @@ mod tests {
         // 2. F-B2: Inject quantize error during EOF flush -> MUST log warning, emit TrackEnd,
         //    and suppress YAML learn-on-play (`wrote_yaml == false`)!
         //    Use `ShortLp` so `flush_unity_f64()` produces a non-empty filter tail block at EOF.
-        let lp_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let lp_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::ShortLp),
                 ..UpsamplerPolicy::default()
@@ -5411,7 +5411,7 @@ mod tests {
             db_root.clone(),
         );
         // ShortLp at 44.1 -> 352.8 kHz produces a non-empty filter flush tail if flushed!
-        let lp_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let lp_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::ShortLp),
                 ..UpsamplerPolicy::default()
@@ -5966,7 +5966,8 @@ mod tests {
                 filter_override: Some(FilterArchetype::SimpleTest),
                 ..UpsamplerPolicy::default()
             };
-            let pipeline = AudioPipeline::with_rew_config_full_tail(policy, rew_cfg, true).unwrap();
+            let pipeline =
+                AudioPipeline::with_convolution_config_full_tail(policy, rew_cfg, true).unwrap();
 
             let buf = BoundedBlockStreamBuffer::with_limits(
                 ULTIMATE_MAX_BUFFERED_FRAMES,
@@ -6126,7 +6127,7 @@ mod tests {
         let track_path = db_root.join("t4_track.flac");
         fs::write(&track_path, b"t4-audio-fixture").unwrap();
 
-        let fast_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let fast_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: None,
                 max_taps: 16_384,
@@ -6301,7 +6302,7 @@ mod tests {
             file: Some(ir_path),
             ..ConvolutionConfig::default()
         };
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::SimpleTest),
                 ..UpsamplerPolicy::default()
@@ -6509,7 +6510,7 @@ mod tests {
         );
         // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
         ult.e3_scan_deadline = Duration::from_secs(30);
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -6675,7 +6676,7 @@ mod tests {
         let ir = peaking_eq_ir(352_800, 1_000.0, 2.0, 6.0, 4_096);
         write_stereo_f32_wav(&ir_path, 352_800, &ir, &ir);
 
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::SimpleTest),
                 ..UpsamplerPolicy::default()
@@ -6842,7 +6843,7 @@ mod tests {
             }) as Box<dyn AudioBlockSource + Send>)
         }));
 
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -6991,7 +6992,7 @@ mod tests {
         );
         // Avoid flaking past the 2 s production E3 deadline under contended CI runners.
         ult.e3_scan_deadline = Duration::from_secs(30);
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -7113,7 +7114,7 @@ mod tests {
         );
         // Avoid starving the below-normal E3 worker past the 2 s production deadline under CI load.
         ult.e3_scan_deadline = Duration::from_secs(30);
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -7210,9 +7211,12 @@ mod tests {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()
         };
-        let pipeline =
-            AudioPipeline::with_rew_config_full_tail(policy, ConvolutionConfig::disabled(), true)
-                .unwrap();
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
+            policy,
+            ConvolutionConfig::disabled(),
+            true,
+        )
+        .unwrap();
         let spec = audiophile_player_core::format::StreamSpec {
             sample_rate_hz: 44_100,
             bits_per_sample: 16,
@@ -7311,7 +7315,7 @@ mod tests {
         let ir = peaking_eq_ir(352_800, 1_000.0, 2.0, 6.0, 4_096);
         write_stereo_f32_wav(&ir_path, 352_800, &ir, &ir);
 
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::SimpleTest),
                 ..UpsamplerPolicy::default()
@@ -8013,7 +8017,7 @@ mod tests {
             },
             db_root.clone(),
         );
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -8140,7 +8144,7 @@ mod tests {
             },
             db_root.clone(),
         );
-        let null_pipeline = AudioPipeline::with_rew_config_full_tail(
+        let null_pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::Null),
                 ..UpsamplerPolicy::default()
@@ -8226,7 +8230,7 @@ mod tests {
             },
             db_root.clone(),
         );
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::ShortMp),
                 ..UpsamplerPolicy::default()
@@ -8384,7 +8388,7 @@ mod tests {
             },
             db_root.clone(),
         );
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 filter_override: Some(FilterArchetype::GaussLongLp),
                 ..UpsamplerPolicy::default()
@@ -8492,7 +8496,7 @@ mod tests {
             },
             db_root.clone(),
         );
-        let pipeline = AudioPipeline::with_rew_config_full_tail(
+        let pipeline = AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy::default(),
             ConvolutionConfig::disabled(),
             true,

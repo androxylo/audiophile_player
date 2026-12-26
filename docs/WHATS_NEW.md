@@ -4,6 +4,13 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## Unreleased
+
+- **Web GUI DSP math & telemetry (`status.dsp`):** Always displays the exact upsampling algorithm/ratio/`f64` rate, noise-shaper order/attenuation, convolution IR, headroom formula (`G = G_up + S`, `M_hat`, `m_q`, `tp8x-64`), Ultimate Mode decision metrics, math-first glossary, and exact CLI algorithm dropdown labels.
+- **Standalone self-setup & embedded notices:** Added `audiophile-player setup`, `doctor --fix`, `uninstall [--purge] [--keep-exe]`, and `licenses` (embedded third-party Rust crate notices).
+- **Packaging & diagnostics hardening:** Unified `InstallKind` detection (added `Bootstrap`, `Chocolatey`, marker-file checks for Scoop/Cargo/machine-scope winget), fixed winget upgrade command (`--id androxylo.AudiophilePlayer --exact`), fixed firewall `doctor` check (`Inbound` + `Block` override + final resolved paths), linked VCRuntime statically for `cargo install` (`static_vcruntime`), added optional Inno Setup `addtopath` task (`MinVersion=10.0.19045`, `ArchitecturesAllowed=x64os`), switched release zips to POSIX forward slashes, upgraded winget manifest templates to schema `1.28.0`, and added gated `publish-packages` CI automation.
+- **Brand cleanup & notices:** Renamed driver zip to `ADVANCED-exclusive-capture-driver-v*-win-x64.zip`, `rew-fft-f64` → `conv-fft-f64`, mode label `"Exclusive Stream (Live capture)"`, Web UI labels (`Convolution`, `Desktop app exclusive capture`), persisted YAML key `ir_filter_hash` (still reads all legacy aliases), `source_kind` (`#[deprecated] pub mod tidal`), `with_convolution_config*` (`#[deprecated] with_rew_config*`), `upnp-av` keyword, removed `<dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC>` and `xmlns:dlna` from UPnP MediaRenderer description XML (standard UPnP AV 1.0 renderer), and added trademark notices across README, CLI footer, and Web UI footer.
+
 ## v0.7.1 — Cross-Platform Crate Publish Fix
 
 **For listeners:** Identical playback, Web UI, and Windows installer features to v0.7.0, with a small packaging fix so all 11 crates publish cleanly to crates.io (`cargo install audiophile-player --locked`).

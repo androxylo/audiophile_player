@@ -30,9 +30,13 @@ This guide covers releasing `audiophile_player`, maintaining Minisign 2.x releas
    - `build-and-test` (static-CRT check, Inno Setup build, silent install/upgrade/uninstall smoke test with `/NORELAUNCH`, version-less `latest` copies, `SHA256SUMS`).
    - `publish-release` (build provenance attestations, pinned Minisign 2.0.1 signing & verification against embedded pubkey, draft-then-publish release).
    - `publish-crates` (OIDC publish of all 11 crates in dependency order).
-3. **Update package managers (after stable tag is published):**
-   - **Scoop:** Update `version`, `hash` (from `SHA256SUMS`), and confirm `extract_dir` in `packaging/scoop/audiophile-player.json` and mirror to your Scoop bucket.
-   - **winget:** Fill `PackageVersion`, `InstallerUrl`, and `InstallerSha256` (from `SHA256SUMS`) in `packaging/winget/androxylo.AudiophilePlayer*.yaml` and submit to `microsoft/winget-pkgs` (e.g. `wingetcreate submit`).
+3. **Package managers (automated after first submission):**
+   - `publish-packages` in `.github/workflows/release.yml` automatically updates `androxylo/scoop-bucket` and submits a `microsoft/winget-pkgs` PR via `komac` once repository variable `ENABLE_PACKAGE_PUBLISH=true` and environment `packaging` secrets (`SCOOP_BUCKET_TOKEN`, `WINGET_PAT`) are configured.
+   - **First-time manual setup:**
+     1. Submit `audiophile-player-setup-vX.Y.Z-win-x64.exe` to Microsoft WDSI (<https://www.microsoft.com/wdsi/filesubmission>) to minimize Defender false positives (any AV flag fails winget validation).
+     2. Create `androxylo/scoop-bucket` from Scoop's BucketTemplate with `bucket/audiophile-player.json`.
+     3. Run `komac new` / `wingetcreate new` to submit the initial PR to `microsoft/winget-pkgs` (expect 2–3 weeks moderator review).
+   - Never hand-edit hashes into `packaging/` templates before tagging; see [packaging/README.md](../packaging/README.md).
 4. **Bump `roomfir` (when releasing a new minor/major AP version):**
    - Update `audiophile-player-*` versions in `roomfir/Cargo.toml`, run `cargo update`, test, and tag `roomfir`.
 

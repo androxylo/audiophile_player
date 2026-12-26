@@ -379,7 +379,7 @@ fn apply_peak_field(
         "output_rate_hz" => entry.key.output_rate_hz = parse_u32(val, line_no)?,
         "deemphasis" => entry.key.deemphasis = parse_bool(val, line_no)?,
         "hf_noise_filter" => entry.key.hf_noise_filter = parse_bool(val, line_no)?,
-        "rew_filter_hash" | "rew_filter_sha256" => {
+        "ir_filter_hash" | "rew_filter_hash" | "rew_filter_sha256" => {
             entry.key.rew_filter_hash = parse_yaml_string(val)?
         }
         "peak_dbfs" => entry.peak_dbfs = parse_f64(val, line_no)?,

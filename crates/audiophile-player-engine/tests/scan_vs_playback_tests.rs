@@ -156,7 +156,7 @@ fn l3_scan_and_ultimate_playback_agree_and_cli_filter_preserves_suggested() {
         root.join("no_choices.yaml"),
         FilterMode::Suggested,
     );
-    let pipeline = AudioPipeline::with_rew_config_full_tail(
+    let pipeline = AudioPipeline::with_convolution_config_full_tail(
         shared_policy,
         ConvolutionConfig::disabled(),
         true,
@@ -273,7 +273,7 @@ fn l3_scan_and_ultimate_playback_agree_and_cli_filter_preserves_suggested() {
     // --- 4. Downsampled playback key (176.4 kHz) must NEVER collide with 8fS scanner key (352.8 kHz) ---
     let ds_caps =
         DacOutputCapabilities::from_supported_rates(&[(176_400, DacWireFormat::Int32)], None);
-    let ds_pipeline = AudioPipeline::with_rew_config_full_tail(
+    let ds_pipeline = AudioPipeline::with_convolution_config_full_tail(
         shared_policy,
         ConvolutionConfig::disabled(),
         true,
@@ -391,7 +391,7 @@ fn l3_e2_prescan_agrees_with_scan_and_playback_including_overrides_and_downsampl
         root.join("no_choices.yaml"),
         FilterMode::Auto,
     );
-    let pipeline_8fs = AudioPipeline::with_rew_config_full_tail(
+    let pipeline_8fs = AudioPipeline::with_convolution_config_full_tail(
         shared_policy,
         ConvolutionConfig::disabled(),
         true,
@@ -499,7 +499,7 @@ fn l3_e2_prescan_agrees_with_scan_and_playback_including_overrides_and_downsampl
     // 5. Downsampled `< 8fS` DAC (176.4 kHz): E2 computes and caches the exact 176.4 kHz key!
     let ds_caps =
         DacOutputCapabilities::from_supported_rates(&[(176_400, DacWireFormat::Int32)], None);
-    let pipeline_ds = AudioPipeline::with_rew_config_full_tail(
+    let pipeline_ds = AudioPipeline::with_convolution_config_full_tail(
         shared_policy,
         ConvolutionConfig::disabled(),
         true,
@@ -582,7 +582,7 @@ fn t13_e2_prescan_throughput_guard_and_cancel_writes_no_partial_yaml() {
         FilterMode::Auto,
     );
     let pipeline = Arc::new(
-        AudioPipeline::with_rew_config_full_tail(
+        AudioPipeline::with_convolution_config_full_tail(
             UpsamplerPolicy {
                 max_taps: 65_536,
                 ..UpsamplerPolicy::default()

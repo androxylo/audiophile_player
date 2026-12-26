@@ -1,6 +1,6 @@
 {
   "version": "0.7.1",
-  "description": "Bit-perfect Windows FLAC music player with pure 64-bit float 8fS upsampling, REW room correction, Web UI, and UPnP renderer.",
+  "description": "Bit-perfect Windows FLAC music player with pure 64-bit float 8fS upsampling, convolution room correction (user-supplied FIR filters), Web UI, and UPnP renderer.",
   "homepage": "https://github.com/androxylo/audiophile_player",
   "license": "GPL-3.0-or-later",
   "architecture": {
@@ -18,6 +18,13 @@
       "--tray"
     ]
   ],
+  "pre_uninstall": [
+    "$exe = Join-Path $dir 'audiophile-player.exe'",
+    "if (Test-Path -LiteralPath $exe) {",
+    "  & $exe stop --when now *> $null",
+    "  if ($cmd -eq 'uninstall') { & $exe --tray-autostart off *> $null }",
+    "}"
+  ],
   "checkver": "github",
   "autoupdate": {
     "architecture": {
@@ -31,7 +38,8 @@
     }
   },
   "notes": [
-    "Scoop does not create a Windows Firewall rule automatically. If phone UPnP apps cannot discover the player, run:",
-    "  netsh advfirewall firewall add rule name=\"Audiophile Player\" dir=in action=allow program=\"$dir\\audiophile-player.exe\" profile=private enable=yes"
+    "Quit the tray (or run 'audiophile-player stop') before 'scoop update' - Scoop refuses to update a running app.",
+    "For phone UPnP apps, allow the player through Windows Firewall (Private networks only):",
+    "  audiophile-player setup --firewall=yes   # elevates once and resolves the real exe path"
   ]
 }

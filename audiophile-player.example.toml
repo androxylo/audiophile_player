@@ -72,7 +72,7 @@
 
 [ultimate]
 # Showcase "best possible quality" playback mode (30 s bounded look-ahead, per-track
-# content analysis H/A/L/B, full-tail REW convolution, exact-M fixed whole-track gain,
+# content analysis H/A/L/B, full-tail stereo convolution, exact-M fixed whole-track gain,
 # mega-tap local filters, and learn-on-play YAML caching).
 # Default is false (normal mode stays unchanged); can also be enabled via `--ultimate`.
 # Note: streaming sources (UPnP/Tidal) never buffer beyond 30 s, never use mega-tap

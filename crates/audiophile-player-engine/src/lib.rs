@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod prefetch;
 pub mod scanner;
+pub mod setup;
 pub mod signals;
 pub mod tray;
 pub mod ultimate;
@@ -82,8 +83,29 @@ pub fn run_cli_main() -> ExitCode {
         }
         RunMode::Doctor {
             config_path,
+            fix,
             as_json,
-        } => finish_cli(diag::run_doctor_cli(config_path.as_deref(), as_json)),
+        } => {
+            if fix {
+                finish_cli(setup::run_doctor_fix(config_path.as_deref(), as_json))
+            } else {
+                finish_cli(diag::run_doctor_cli(config_path.as_deref(), as_json))
+            }
+        }
+        RunMode::Setup { opts, config_path } => {
+            finish_cli(setup::run_setup_cli(opts, config_path.as_deref()))
+        }
+        RunMode::FirewallHelper {
+            exe,
+            rule_name,
+            remove_only,
+            handoff,
+        } => {
+            let code = setup::run_firewall_helper(&exe, &rule_name, remove_only, &handoff);
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        RunMode::Uninstall(opts) => finish_cli(setup::run_uninstall_cli(opts)),
+        RunMode::Licenses { as_json } => finish_cli(setup::run_licenses_cli(as_json)),
         RunMode::Devices {
             output_transport,
             as_json,
@@ -185,11 +207,60 @@ pub fn run_cli_main() -> ExitCode {
                     ultimate_override,
                     tray: _,
                 } => {
-                    let startup_argv = tray::effective_startup_argv(&raw_argv, is_tray_launch);
-                    if is_tray_launch {
-                        let upd_launch = update_launch.clone();
-                        tray::run_tray_host(controller, move |ready_tx, _notifier| {
-                            engine::run_random_music_player_for_tray(
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (
+                            config_path,
+                            music_dir,
+                            device_filter,
+                            output_transport,
+                            max_rate_hz,
+                            optimization,
+                            optimization_explicit,
+                            http_port,
+                            upsampler_policy,
+                            quantizer_override,
+                            rew_override,
+                            upnp_override,
+                            capture_disabled,
+                            trace_wavert,
+                            ultimate_override,
+                        );
+                        Err(CliError::usage(
+                            "audiophile-player playback requires Windows 10 (22H2) or Windows 11 x64",
+                            "offline commands (`scan`, `filters`, `doctor`, `help`, `licenses`, `mcp`) work on all platforms",
+                        ))
+                    }
+                    #[cfg(windows)]
+                    {
+                        let startup_argv = tray::effective_startup_argv(&raw_argv, is_tray_launch);
+                        if is_tray_launch {
+                            let upd_launch = update_launch.clone();
+                            tray::run_tray_host(controller, move |ready_tx, _notifier| {
+                                engine::run_random_music_player_for_tray(
+                                    config_path,
+                                    music_dir,
+                                    device_filter,
+                                    output_transport,
+                                    max_rate_hz,
+                                    optimization,
+                                    optimization_explicit,
+                                    http_port,
+                                    upsampler_policy,
+                                    quantizer_override,
+                                    rew_override,
+                                    upnp_override,
+                                    capture_disabled,
+                                    trace_wavert,
+                                    ultimate_override,
+                                    startup_argv,
+                                    controller,
+                                    ready_tx,
+                                    upd_launch,
+                                )
+                            })
+                        } else {
+                            engine::run_random_music_player_with_update(
                                 config_path,
                                 music_dir,
                                 device_filter,
@@ -207,31 +278,9 @@ pub fn run_cli_main() -> ExitCode {
                                 ultimate_override,
                                 startup_argv,
                                 controller,
-                                ready_tx,
-                                upd_launch,
+                                update_launch,
                             )
-                        })
-                    } else {
-                        engine::run_random_music_player_with_update(
-                            config_path,
-                            music_dir,
-                            device_filter,
-                            output_transport,
-                            max_rate_hz,
-                            optimization,
-                            optimization_explicit,
-                            http_port,
-                            upsampler_policy,
-                            quantizer_override,
-                            rew_override,
-                            upnp_override,
-                            capture_disabled,
-                            trace_wavert,
-                            ultimate_override,
-                            startup_argv,
-                            controller,
-                            update_launch,
-                        )
+                        }
                     }
                 }
                 RunMode::Scan {

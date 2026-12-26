@@ -1084,26 +1084,45 @@ impl AudioPipeline {
         *self.dac_caps.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Construct a pipeline with configured REW stereo convolution (`ConvolutionConfig`) + null delay.
+    /// Construct a pipeline with configured stereo room convolution (`ConvolutionConfig`) + null delay.
+    pub fn with_convolution_config(
+        upsampler_policy: UpsamplerPolicy,
+        conv_config: ConvolutionConfig,
+    ) -> Result<Self, String> {
+        Self::with_convolution_config_full_tail(upsampler_policy, conv_config, false)
+    }
+
+    /// Construct a pipeline with configured stereo room convolution and optional `U7` lossless
+    /// full-tail mode (Ultimate Mode sets `full_tail = true` so IR tails are never truncated).
+    pub fn with_convolution_config_full_tail(
+        upsampler_policy: UpsamplerPolicy,
+        conv_config: ConvolutionConfig,
+        full_tail: bool,
+    ) -> Result<Self, String> {
+        Self::with_factories(
+            upsampler_policy,
+            Box::new(RewConvolverFactory::new(conv_config).with_full_tail(full_tail)),
+            Box::new(NullChannelDelayerFactory),
+        )
+    }
+
+    /// Legacy alias for [`Self::with_convolution_config`].
+    #[deprecated(since = "0.7.2", note = "renamed to with_convolution_config")]
     pub fn with_rew_config(
         upsampler_policy: UpsamplerPolicy,
         rew_config: ConvolutionConfig,
     ) -> Result<Self, String> {
-        Self::with_rew_config_full_tail(upsampler_policy, rew_config, false)
+        Self::with_convolution_config(upsampler_policy, rew_config)
     }
 
-    /// Construct a pipeline with configured REW stereo convolution and optional `U7` lossless
-    /// full-tail mode (Ultimate Mode sets `full_tail = true` so REW tails are never truncated).
+    /// Legacy alias for [`Self::with_convolution_config_full_tail`].
+    #[deprecated(since = "0.7.2", note = "renamed to with_convolution_config_full_tail")]
     pub fn with_rew_config_full_tail(
         upsampler_policy: UpsamplerPolicy,
         rew_config: ConvolutionConfig,
         full_tail: bool,
     ) -> Result<Self, String> {
-        Self::with_factories(
-            upsampler_policy,
-            Box::new(RewConvolverFactory::new(rew_config).with_full_tail(full_tail)),
-            Box::new(NullChannelDelayerFactory),
-        )
+        Self::with_convolution_config_full_tail(upsampler_policy, rew_config, full_tail)
     }
 
     /// Expose the active [`UpsamplerPolicy`] for Ultimate Mode selection.

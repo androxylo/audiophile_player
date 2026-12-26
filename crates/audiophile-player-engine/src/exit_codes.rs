@@ -19,6 +19,7 @@ pub const EXIT_USAGE_ERROR: u8 = 2;
 pub const EXIT_DEVICE_ERROR: u8 = 3;
 pub const EXIT_CONFIG_ERROR: u8 = 4;
 pub const EXIT_INSTANCE_STATE: u8 = 5;
+pub const EXIT_ELEVATION_DECLINED: u8 = 6;
 
 /// Single source of truth for documented CLI exit codes (Review #9 Q15).
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +73,13 @@ pub const EXIT_CODE_SPECS: &[ExitCodeSpec] = &[
         json_slug: "instance_already_or_not_running",
         summary_tag: "instance-state",
         markdown_meaning: "Process lifecycle state conflict (already running on start, or not running on stop/status)",
+    },
+    ExitCodeSpec {
+        code: EXIT_ELEVATION_DECLINED,
+        code_str: "6",
+        json_slug: "elevation_declined",
+        summary_tag: "uac-declined",
+        markdown_meaning: "Administrator elevation (UAC) was declined for an optional system action",
     },
 ];
 

@@ -491,7 +491,7 @@ fn auto_discovery_picks_newest_rate_matched_stereo_wav_and_ignores_mono_helpers(
 
     let factory = RewConvolverFactory::new(ConvolutionConfig::auto_dir(tmp.clone()));
     let c384 = factory.create_for_rate(384_000).unwrap();
-    assert_eq!(c384.name(), "rew-fft-f64");
+    assert_eq!(c384.name(), "conv-fft-f64");
     assert!(c384.description().contains("new_384.wav"));
 
     let c192 = factory.create_for_rate(192_000).unwrap();
@@ -544,7 +544,7 @@ fn rew_boost_is_unnormalized_at_load_scaled_only_by_excess_and_runs_before_noise
         false,
     );
 
-    let pipeline_a = AudioPipeline::with_rew_config(
+    let pipeline_a = AudioPipeline::with_convolution_config(
         UpsamplerPolicy {
             filter_override: Some(FilterArchetype::Null),
             shaper_override: Some(NoiseShaperProfile::Bypass),
@@ -570,7 +570,7 @@ fn rew_boost_is_unnormalized_at_load_scaled_only_by_excess_and_runs_before_noise
             false,
         )
         .unwrap();
-    assert_eq!(processed_a.report.convolver_name, "rew-fft-f64");
+    assert_eq!(processed_a.report.convolver_name, "conv-fft-f64");
     assert_eq!(processed_a.report.headroom.mode, HeadroomMode::ZeroDb);
     assert_eq!(processed_a.report.headroom.convolution_scale_db, 0.0);
     // Because convolution modified the f64 stream BEFORE final quantization, shaper cannot bypass.
@@ -621,7 +621,7 @@ fn rew_boost_is_unnormalized_at_load_scaled_only_by_excess_and_runs_before_noise
 
     // On untagged (unknown peak: P=0, A_isp=3, G_up=-3, G_c=+6.02 -> excess=+6.02 dB):
     // convolution output scales by -6.02 dB (0.5x), preserving 2:1 L/R balance and staying below FS!
-    let pipeline_b = AudioPipeline::with_rew_config(
+    let pipeline_b = AudioPipeline::with_convolution_config(
         UpsamplerPolicy {
             filter_override: Some(FilterArchetype::Null),
             shaper_override: Some(NoiseShaperProfile::Bypass),
@@ -694,12 +694,12 @@ fn single_file_rate_mismatch_falls_through_to_dir_and_then_null_with_warning() {
 
     // 384 kHz matches `file` directly.
     let c384 = factory.create_for_rate(384_000).unwrap();
-    assert_eq!(c384.name(), "rew-fft-f64");
+    assert_eq!(c384.name(), "conv-fft-f64");
     assert!(c384.description().contains("single_384.wav"));
 
     // 352.8 kHz does NOT match `file` -> logs notice and falls through to `dir`!
     let c352 = factory.create_for_rate(352_800).unwrap();
-    assert_eq!(c352.name(), "rew-fft-f64");
+    assert_eq!(c352.name(), "conv-fft-f64");
     assert!(c352.description().contains("room_352.wav"));
 
     // 192 kHz matches neither `file` nor `dir` -> falls back to NullConvolver with warning!
@@ -1120,7 +1120,7 @@ fn gapless_tail_is_preserved_at_end_of_queue_and_across_rate_change() {
     write_wav_f32(&ir_352, 352_800, 2, &ir_samples, false);
     write_wav_f32(&ir_384, 384_000, 2, &ir_samples, false);
 
-    let pipeline = AudioPipeline::with_rew_config(
+    let pipeline = AudioPipeline::with_convolution_config(
         UpsamplerPolicy::default(),
         ConvolutionConfig::auto_dir(tmp.clone()),
     )
@@ -1260,7 +1260,7 @@ fn all_pass_ir_treats_l1_as_diagnostic_only_under_decided_headroom_policy() {
     assert_eq!(ir_a1.content_hash, ir_a2.content_hash);
     assert_ne!(ir_a1.content_hash, ir_b.content_hash);
 
-    let pipeline = AudioPipeline::with_rew_config(
+    let pipeline = AudioPipeline::with_convolution_config(
         UpsamplerPolicy {
             filter_override: Some(FilterArchetype::Null),
             ..UpsamplerPolicy::default()

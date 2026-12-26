@@ -182,11 +182,28 @@ pub enum RunMode {
     },
     /// Inspect, validate, edit, relink, or migrate the filter database (`audiophile-player filters ...`).
     Filters(FiltersCommand),
-    /// Run system/DAC/config health diagnostics (`audiophile-player doctor [--json]`).
+    /// Run system/DAC/config health diagnostics (`audiophile-player doctor [--fix] [--json]`).
     Doctor {
         config_path: Option<PathBuf>,
+        fix: bool,
         as_json: bool,
     },
+    /// Configure Start Menu shortcut, autostart, and Private-only firewall rule for a lone exe.
+    Setup {
+        opts: crate::setup::SetupOptions,
+        config_path: Option<PathBuf>,
+    },
+    /// Internal elevated helper creating or deleting the Private-only firewall rule.
+    FirewallHelper {
+        exe: PathBuf,
+        rule_name: String,
+        remove_only: bool,
+        handoff: PathBuf,
+    },
+    /// Remove shortcuts, autostart, firewall rule, and optionally data/binary.
+    Uninstall(crate::setup::UninstallOptions),
+    /// Print embedded third-party Rust crate license notices.
+    Licenses { as_json: bool },
     /// Enumerate WDM-KS or WASAPI Exclusive render devices and probe 8fS support (`audiophile-player devices [--output wdm-ks|wasapi] [--names | --json]`).
     Devices {
         output_transport: Option<OutputTransport>,
@@ -364,6 +381,18 @@ where
         Some("doctor") => {
             iter.next();
             return parse_doctor_args(iter);
+        }
+        Some("setup") => {
+            iter.next();
+            return parse_setup_args(iter);
+        }
+        Some("uninstall") => {
+            iter.next();
+            return parse_uninstall_args(iter);
+        }
+        Some("licenses") => {
+            iter.next();
+            return parse_licenses_args(iter);
         }
         Some("devices") => {
             iter.next();
@@ -847,11 +876,13 @@ where
     I: Iterator<Item = OsString>,
 {
     let mut config_path = None;
+    let mut fix = false;
     let mut as_json = false;
     while let Some(raw) = iter.next() {
         let arg = require_utf8_arg("doctor", raw)?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("doctor".to_string()))),
+            "--fix" => fix = true,
             "--json" => as_json = true,
             "--config" => {
                 let val = iter
@@ -864,8 +895,109 @@ where
     }
     Ok(RunMode::Doctor {
         config_path,
+        fix,
         as_json,
     })
+}
+
+fn parse_bool_toggle(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "yes" | "on" | "true" | "1" => Ok(true),
+        "no" | "off" | "false" | "0" => Ok(false),
+        other => Err(format!(
+            "invalid value '{other}' for {flag}; expected yes|no or on|off"
+        )),
+    }
+}
+
+fn parse_setup_args<I>(mut iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut opts = crate::setup::SetupOptions::default();
+    let mut config_path = None;
+    let mut helper_mode: Option<bool> = None;
+    let mut helper_exe: Option<PathBuf> = None;
+    let mut helper_rule: Option<String> = None;
+    let mut helper_handoff: Option<PathBuf> = None;
+    while let Some(raw) = iter.next() {
+        let arg = require_utf8_arg("setup", raw)?;
+        if let Some(v) = arg.strip_prefix("--shortcut=") {
+            opts.shortcut = Some(parse_bool_toggle("--shortcut", v)?);
+        } else if let Some(v) = arg.strip_prefix("--autostart=") {
+            opts.autostart = Some(parse_bool_toggle("--autostart", v)?);
+        } else if let Some(v) = arg.strip_prefix("--firewall=") {
+            opts.firewall = Some(parse_bool_toggle("--firewall", v)?);
+        } else {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    return Ok(RunMode::Help(HelpMode::Detail("setup".to_string())));
+                }
+                "--shortcut" => opts.shortcut = Some(true),
+                "--autostart" => opts.autostart = Some(true),
+                "--firewall" => opts.firewall = Some(true),
+                "--yes" | "-y" => opts.yes = true,
+                "--json" => opts.as_json = true,
+                "--config" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--config requires a TOML config file path".to_string())?;
+                    config_path = Some(PathBuf::from(val));
+                }
+                "--firewall-helper" => helper_mode = Some(false),
+                "--firewall-remove-helper" => helper_mode = Some(true),
+                "--exe" => helper_exe = Some(take_opt_path("--exe", &mut iter)?),
+                "--rule-name" => helper_rule = Some(take_opt_str("--rule-name", &mut iter)?),
+                "--handoff" => helper_handoff = Some(take_opt_path("--handoff", &mut iter)?),
+                other => return Err(format!("unknown setup option '{other}'")),
+            }
+        }
+    }
+    if let Some(remove_only) = helper_mode {
+        return Ok(RunMode::FirewallHelper {
+            exe: helper_exe.ok_or_else(|| "--exe is required for firewall helper".to_string())?,
+            rule_name: helper_rule.unwrap_or_else(|| "Audiophile Player (portable)".to_string()),
+            remove_only,
+            handoff: helper_handoff
+                .ok_or_else(|| "--handoff is required for firewall helper".to_string())?,
+        });
+    }
+    Ok(RunMode::Setup { opts, config_path })
+}
+
+fn parse_uninstall_args<I>(iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut opts = crate::setup::UninstallOptions::default();
+    for raw in iter {
+        let arg = require_utf8_arg("uninstall", raw)?;
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("uninstall".to_string()))),
+            "--purge" => opts.purge = true,
+            "--keep-exe" => opts.keep_exe = true,
+            "--yes" | "-y" => opts.yes = true,
+            "--json" => opts.as_json = true,
+            other => return Err(format!("unknown uninstall option '{other}'")),
+        }
+    }
+    Ok(RunMode::Uninstall(opts))
+}
+
+fn parse_licenses_args<I>(iter: I) -> Result<RunMode, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut as_json = false;
+    for raw in iter {
+        let arg = require_utf8_arg("licenses", raw)?;
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(RunMode::Help(HelpMode::Detail("licenses".to_string()))),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown licenses option '{other}'")),
+        }
+    }
+    Ok(RunMode::Licenses { as_json })
 }
 
 fn parse_devices_args<I>(mut iter: I) -> Result<RunMode, String>
@@ -1052,6 +1184,10 @@ pub fn validate_play_argv(flags: &[String]) -> Result<(), String> {
                 RunMode::Scan { .. } => "scan",
                 RunMode::Filters(_) => "filters",
                 RunMode::Doctor { .. } => "doctor",
+                RunMode::Setup { .. } => "setup",
+                RunMode::FirewallHelper { .. } => "setup --firewall-helper",
+                RunMode::Uninstall(_) => "uninstall",
+                RunMode::Licenses { .. } => "licenses",
                 RunMode::Devices { .. } => "devices",
                 RunMode::Config(_) => "config",
                 RunMode::Status { .. } => "status",

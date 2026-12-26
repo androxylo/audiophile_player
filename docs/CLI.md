@@ -15,7 +15,10 @@
 | `scan` | `audiophile-player scan [FOLDER\|ROOT] [OPTIONS]` | Offline parallel, incremental FLAC library scanner (Schema-3 filterdb) |
 | `filters` | `audiophile-player filters <show\|diff\|set\|check\|relink\|migrate> [ARGS]` | Inspect, edit, validate, relink, or migrate filter choices (my-filters.yaml Schema 2, filterdb Schema 3) |
 | `help` | `audiophile-player help [<OPTION\|COMMAND>] [--json \| --markdown]` | Show grouped summary help, option/command detail, JSON spec, or Markdown docs |
-| `doctor` | `audiophile-player doctor [--config <PATH>] [--json]` | Check OS, toolchain, DAC 8fS support, config, music folder, ports, and driver status |
+| `doctor` | `audiophile-player doctor [--fix] [--config <PATH>] [--json]` | Check OS, toolchain, DAC 8fS support, config, music folder, ports, firewall, and driver status |
+| `setup` | `audiophile-player setup [--shortcut[=yes\|no]] [--autostart[=on\|off]] [--firewall[=yes\|no]] [--yes] [--json]` | Idempotent per-user setup for a standalone executable (shortcut, autostart, firewall) |
+| `uninstall` | `audiophile-player uninstall [--purge] [--keep-exe] [--yes] [--json]` | Stop player and remove shortcuts, autostart, firewall rule (and optionally data/exe) |
+| `licenses` | `audiophile-player licenses [--json]` | Print embedded third-party Rust crate license notices |
 | `devices` | `audiophile-player devices [--output wasapi\|wasapi-push\|wdm-ks \| --kernel] [--names \| --json]` | List Windows WASAPI Exclusive (default) or WDM-KS audio render devices and probe 8fS support |
 | `config` | `audiophile-player config <show\|set\|unset> [ARGS]` | Inspect effective configuration or edit config.toml safely with .bak backup |
 | `status` | `audiophile-player status [--json]` | Query the running player instance via run.json and /api/v1/status |
@@ -47,9 +50,9 @@
 | `--filter NAME` | `player.filter` | `auto` | play, scan, restart | restart | Force upsampling filter globally (or 'auto') |
 | `--shaper NAME` | `quantizer.shaper` | `auto` | play, restart | restart | Force 4fS/8fS noise shaper: auto \| bypass \| tpdf \| ns-gentle-2 \| ns-sharp-5 \| ns-smooth-15 \| ns-wide-9 |
 | `--max-taps N` | `player.max_taps` | `4000000` | play, restart | restart | Upsampling filter tap ceiling (1..=4000000) |
-| `--conv-dir PATH` | `convolution.dir` | — | play, scan, restart | restart | REW stereo WAV folder (auto-picks newest 352.8 / 384 kHz WAV) |
-| `--conv-file PATH` | `convolution.file` | — | play, scan, restart | restart | Explicit 2-channel REW stereo WAV file |
-| `--no-conv` | — | `false` | play, scan, restart | restart | Disable REW stereo room convolution (bypass) |
+| `--conv-dir PATH` | `convolution.dir` | — | play, scan, restart | restart | Stereo convolution WAV folder (auto-picks newest 352.8 / 384 kHz WAV) |
+| `--conv-file PATH` | `convolution.file` | — | play, scan, restart | restart | Explicit 2-channel stereo convolution IR WAV file |
+| `--no-conv` | — | `false` | play, scan, restart | restart | Disable stereo room convolution (bypass) |
 
 ### Ultimate Mode & Filter Database
 
@@ -134,3 +137,4 @@ Other `config.toml` entries that are tables or legacy settings:
 | `3` | Audio device / hardware error (missing DAC, unsupported 8fS, DAC busy) |
 | `4` | Configuration file error (`config.toml` syntax or validation) |
 | `5` | Process lifecycle state conflict (already running on start, or not running on stop/status) |
+| `6` | Administrator elevation (UAC) was declined for an optional system action |

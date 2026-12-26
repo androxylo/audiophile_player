@@ -173,7 +173,7 @@
             <ol id="signal-path" class="signal-path">
               <li><span class="sp-label">Source</span><span id="sp-src" class="sp-value mono">—</span></li>
               <li><span class="sp-label">Upsampler (f64)</span><span id="sp-proc" class="sp-value mono">—</span><span id="sp-proc-math" class="sp-sub mono" hidden></span></li>
-              <li id="sp-stage3-row"><span class="sp-label">REW · Delay · Rate</span><span id="sp-stage3" class="sp-value mono">—</span></li>
+              <li id="sp-stage3-row"><span class="sp-label">Conv · Delay · Rate</span><span id="sp-stage3" class="sp-value mono">—</span></li>
               <li id="sp-quant-row"><span class="sp-label">Noise shaper</span><span id="sp-quant" class="sp-value mono">—</span><span id="sp-quant-math" class="sp-sub mono" hidden></span></li>
               <li><span class="sp-label">DAC output</span><span id="sp-out" class="sp-value mono">—</span></li>
             </ol>
@@ -335,8 +335,8 @@
               <p class="sfield-msg" id="m-upnp_name" aria-live="polite"></p>
             </div>
             <div class="sfield" data-field="capture_enabled">
-              <label class="switch-row"><input id="f-capture_enabled" name="capture_enabled" type="checkbox" aria-describedby="h-capture_enabled"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Tidal desktop app streaming <span class="apply-tag" data-apply-for="capture_enabled"></span></span></label>
-              <p class="sfield-help" id="h-capture_enabled">Plays the Tidal desktop app through this player. Needs the optional driver; harmless when it isn’t installed.</p>
+              <label class="switch-row"><input id="f-capture_enabled" name="capture_enabled" type="checkbox" aria-describedby="h-capture_enabled"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Desktop app exclusive capture <span class="apply-tag" data-apply-for="capture_enabled"></span></span></label>
+              <p class="sfield-help" id="h-capture_enabled">Plays audio from a desktop streaming app (e.g. TIDAL) through this player. Needs the optional capture driver; harmless when not installed.</p>
             </div>
           </article>
 
@@ -441,6 +441,7 @@
       <button type="button" class="tab-btn" data-view="settings"><svg class="ico"><use href="#i-gear"/></svg><span>Settings</span></button>
       <button type="button" class="tab-btn" data-view="about"><svg class="ico"><use href="#i-info"/></svg><span>Help</span></button>
     </nav>
+    <footer class="tm-notice">Third-party product names are trademarks of their respective owners and are used for compatibility only. Audiophile Player is not affiliated with or endorsed by them.</footer>
   </div>
 
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>

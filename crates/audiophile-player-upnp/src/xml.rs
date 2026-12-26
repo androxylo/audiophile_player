@@ -448,7 +448,7 @@ pub fn render_device_description_xml(udn: &str, friendly_name: &str, dac_name: &
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">\n\
+<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\n\
   <specVersion>\n\
     <major>1</major>\n\
     <minor>0</minor>\n\
@@ -464,7 +464,6 @@ pub fn render_device_description_xml(udn: &str, friendly_name: &str, dac_name: &
     <modelURL>https://github.com/androxylo/audiophile_player</modelURL>\n\
     <serialNumber>AP-WDMKS-01</serialNumber>\n\
     <UDN>{udn_esc}</UDN>\n\
-    <dlna:X_DLNADOC xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">DMR-1.50</dlna:X_DLNADOC>\n\
     <iconList>\n\
 {icon_list_xml}\
     </iconList>\n\

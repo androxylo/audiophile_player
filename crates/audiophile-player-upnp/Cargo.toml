@@ -12,7 +12,7 @@ homepage.workspace = true
 # --- crates.io metadata (managed) ---
 description = "Pure-Rust UPnP AV MediaRenderer (SSDP, AVTransport, ConnectionManager, RenderingControl, GENA eventing) used by Audiophile Player"
 readme = "README.md"
-keywords = ["upnp", "dlna", "media-renderer", "ssdp", "audio"]
+keywords = ["upnp", "upnp-av", "media-renderer", "ssdp", "audio"]
 categories = ["multimedia::audio", "network-programming"]
 rust-version.workspace = true
 include = ["/src/**", "/assets/**", "/build.rs", "/docs/**", "/fixtures/**", "/README.md", "/LICENSE"]

@@ -48,9 +48,10 @@ AppSupportURL=https://github.com/androxylo/audiophile_player/issues
 DefaultDirName={autopf}\Audiophile Player
 DefaultGroupName=Audiophile Player
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.19041
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.19045
+ChangesEnvironment=yes
 OutputDir=..\dist
 OutputBaseFilename=audiophile-player-setup-v{#AppVer}-win-x64
 SetupIconFile={#Stage}\assets\audiophile-player.ico
@@ -83,6 +84,10 @@ Source: "{#Stage}\docs\*"; DestDir: "{app}\docs"; Flags: recursesubdirs
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: autostart;   Description: "Start with Windows"; Flags: unchecked
+Name: addtopath;   Description: "Add audiophile-player to system PATH (command line / headless use)"
+
+[Registry]
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
 
 [Icons]
 Name: "{autoprograms}\Audiophile Player"; Filename: "{app}\audiophile-player.exe"; Parameters: "--tray"
@@ -745,4 +750,45 @@ begin
     Result := ExpandConstant('{param:AUTOSTART|0}') = '1'
   else
     Result := WizardIsTaskSelected('autostart');
+end;
+
+function NeedsAddPath(Dir: String): Boolean;
+var
+  OrigPath: String;
+begin
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', OrigPath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
+procedure RemoveDirFromSystemPath(const Dir: String);
+var
+  OrigPath, Target, UpperPath, UpperTarget, NewPath: String;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', OrigPath) then
+    Exit;
+  Target := RemoveBackslashUnlessRoot(Trim(Dir));
+  if Target = '' then
+    Exit;
+  UpperPath := ';' + Uppercase(OrigPath) + ';';
+  UpperTarget := ';' + Uppercase(Target) + ';';
+  P := Pos(UpperTarget, UpperPath);
+  if P = 0 then
+    Exit;
+  NewPath := Copy(OrigPath, 1, P - 1) + Copy(OrigPath, P + Length(Target) + 1, MaxInt);
+  while (Length(NewPath) > 0) and (NewPath[1] = ';') do
+    Delete(NewPath, 1, 1);
+  while (Length(NewPath) > 0) and (NewPath[Length(NewPath)] = ';') do
+    Delete(NewPath, Length(NewPath), 1);
+  RegWriteExpandStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', NewPath);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveDirFromSystemPath(ExpandConstant('{app}'));
 end;

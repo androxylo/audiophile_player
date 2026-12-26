@@ -102,7 +102,7 @@ Many people won't run an unsigned `.exe` from a stranger, and they're right not 
 | WinGet installing rustup, cloning, compiling, creating shortcuts | No |
 | Prebuilt install (`-Binary`) | **No admin prompt at all** |
 | The player itself | No: it runs as your normal user |
-| The opt-in Tidal driver | Yes, and it's a separate, manual step ([details](GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in)). The installer and the AI tools never touch it |
+| The opt-in Tidal driver | Yes, and it's a separate, manual step ([details](GETTING_STARTED.md#desktop-app-exclusive-capture-opt-in)). The installer and the AI tools never touch it |
 
 If all three tools are already installed, a source install shows **no** admin prompt.
 
@@ -193,7 +193,7 @@ $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.c
 (or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1 -Binary` if you downloaded it as in A2).
 
 The installer then:
-1. Asks GitHub for the latest release (or the tag given with `-Ref v0.1.0`).
+1. Asks GitHub for the latest release (or the tag given with `-Ref vX.Y.Z`).
 2. Downloads the app-only archive `audiophile-player-vX.Y.Z-win-x64.zip` (zero kernel `.sys` files) and `SHA256SUMS`, and **refuses to continue if the SHA-256 doesn't match** (exit 40).
 3. If the GitHub CLI (`gh`) is installed and signed in (`gh auth login`), also verifies the **build attestation**, proving the zip was built by this repository's CI from a public tag. If `gh` isn't installed or isn't signed in, it warns and relies on the SHA-256 check. Install `gh` with `winget install GitHub.cli` (then `gh auth login`) to enable the extra check.
 4. Unpacks into `%LOCALAPPDATA%\AudiophilePlayer\bin\vX.Y.Z\` (and updates the stable copy in `%LOCALAPPDATA%\AudiophilePlayer\`), next to any older version, creates the shortcuts and runs `doctor`.
@@ -204,18 +204,18 @@ The installer then:
 2. Check the hash. The two values must be identical:
    ```powershell
    cd $HOME\Downloads
-   (Get-FileHash .\audiophile-player-v0.1.0-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+   (Get-FileHash .\audiophile-player-vX.Y.Z-win-x64.zip -Algorithm SHA256).Hash.ToLower()
    Get-Content .\SHA256SUMS
    ```
 3. Optional but recommended: verify where it was built:
    ```powershell
-   gh attestation verify .\audiophile-player-v0.1.0-win-x64.zip -R androxylo/audiophile_player
+   gh attestation verify .\audiophile-player-vX.Y.Z-win-x64.zip -R androxylo/audiophile_player
    ```
    It must report a successful verification for `androxylo/audiophile_player`. Anything else: delete the zip.
 4. Unpack its contents into `%LOCALAPPDATA%\AudiophilePlayer` (stripping the single top-level folder inside the zip), clear the "downloaded from the internet" flag, and create the shortcuts:
    ```powershell
    $d = "$env:LOCALAPPDATA\AudiophilePlayer"
-   Expand-Archive .\audiophile-player-v0.1.0-win-x64.zip -DestinationPath "$env:TEMP\ap-unpack" -Force
+   Expand-Archive .\audiophile-player-vX.Y.Z-win-x64.zip -DestinationPath "$env:TEMP\ap-unpack" -Force
    $inner = Get-ChildItem "$env:TEMP\ap-unpack" -Directory | Select-Object -First 1
    New-Item -ItemType Directory -Force -Path $d | Out-Null
    Copy-Item -Recurse -Force "$($inner.FullName)\*" $d
@@ -301,7 +301,7 @@ audiophile-player doctor
 | `music_dir` | Your music folder exists and contains `.flac` files | `audiophile-player config set music_dir "D:\Music"` |
 | `dac` | A usable DAC is found, and which rates it accepts | `audiophile-player devices`, then `config set device "…"` |
 | `http_port` | A free local port for the web page (8085–8199) | `config set port 8090` |
-| `capture_driver` | Whether the opt-in Tidal driver is installed (report only) | Nothing, unless you want Tidal ([details](GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in)) |
+| `capture_driver` | Whether the opt-in Tidal driver is installed (report only) | Nothing, unless you want Tidal ([details](GETTING_STARTED.md#desktop-app-exclusive-capture-opt-in)) |
 
 ### 3. Choose your DAC: `devices`
 
@@ -689,7 +689,8 @@ These are the files the repository ships:
 |---|---|
 | **Windows Setup** | Click **Update now** in the Web UI banner when notified (Minisign 2.x verified; approves UAC once and keeps your settings), run `audiophile-player update --install`, or download and run the new Setup exe directly (no manual `stop` needed) |
 | **Portable zip** (writable folder) | Click **Update now** in the Web UI banner (swaps the binary atomically with automatic rollback), or download and unpack the new zip |
-| **winget / Scoop / cargo-binstall** | Run the command shown in the Web UI banner: `winget upgrade androxylo.AudiophilePlayer`, `scoop update audiophile-player`, or `cargo binstall audiophile-player` |
+| **cargo-binstall** | `cargo binstall audiophile-player` |
+| **winget / Scoop** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` or `scoop update audiophile-player` |
 | A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
 | A5 (crates.io) | `cargo install audiophile-player --locked --force` |
@@ -739,8 +740,8 @@ Your music folder was never touched.
 | Installer exit **40** | Prebuilt: no release with a zip, or the **SHA-256 / attestation check failed**. Don't work around a failed check: wait for a fixed release or build from source (drop `-Binary`) |
 | Installer exit **50** | The installed program is missing or won't start. Antivirus quarantine is the usual cause: check its log, restore and allow `audiophile-player.exe`, then run again |
 | "running scripts is disabled on this system" | Execution policy. Use the one-liner (`irm … \| iex`), or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1`, which only affects that one command |
-| SmartScreen: "Windows protected your PC" | Unsigned release binary or Setup installer. Verify the checksum / Minisign signature ([SECURITY.md](../SECURITY.md)), then click **More info → Run anyway** (for a zip, run `Get-ChildItem <folder> -Recurse \| Unblock-File`). Source builds never show this |
-| Windows 11 Smart App Control blocks Setup or exe | Smart App Control (on by default on clean Win 11 22H2+ installs) blocks unsigned executables with no "Run anyway" button. Use the [source build](#a1-one-line-recommended) or `cargo install audiophile-player --locked` |
+| SmartScreen: "Windows protected your PC" | Unsigned release binary or Setup installer. Verify the checksum / Minisign 2.x signature ([SECURITY.md](../SECURITY.md)), then click **More info → Run anyway** (for a zip, run `Get-ChildItem <folder> -Recurse \| Unblock-File`). |
+| Windows 11 Smart App Control blocks Setup or exe | When Smart App Control is set to **On**, Windows blocks unsigned executables with no "Run anyway" button (including executables compiled from source). See [Windows warnings (unsigned app)](../README.md#windows-warnings-unsigned-app). |
 | "Exclusive mode is disabled" / DAC fails to open exclusively | In Windows **Sound settings → More sound settings → Playback → your DAC → Properties → Advanced**, enable **"Allow applications to take exclusive control of this device"** |
 | `audiophile-player` is "not recognized" | Setup installs to `C:\Program Files\Audiophile Player\audiophile-player.exe` (and bootstrap to `%LOCALAPPDATA%\AudiophilePlayer\audiophile-player.exe`) without editing `PATH`. Use the Web UI **Settings** page for everyday changes, call the full path, or see [First run step 1](#1-make-the-command-easy-to-type-once) |
 | `doctor`: `dac` error, "No USB/WDM-KS audio DAC detected" | DAC off, cable, or driver. Turn it on, reconnect, install the maker's driver if it needs one, then `audiophile-player devices` |
@@ -789,7 +790,7 @@ The player, the scanner and the MCP tools never write into your music folder. `A
 <details>
 <summary><b>How do I get Tidal through it?</b></summary>
 
-With the separate, opt-in kernel driver. It needs Windows 11 22H2+, Test Mode and Secure Boot off, so read the [trade-offs](GETTING_STARTED.md#tidal-desktop-exclusive-mode-opt-in) first. Local FLAC and UPnP don't need it.
+With the separate, opt-in kernel driver. It needs Windows 11 22H2+, Test Mode and Secure Boot off, so read the [trade-offs](GETTING_STARTED.md#desktop-app-exclusive-capture-opt-in) first. Local FLAC and UPnP don't need it.
 </details>
 
 [🏠 Home](../README.md) · Next: [🧭 Getting Started →](GETTING_STARTED.md)

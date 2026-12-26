@@ -135,7 +135,8 @@
     "Play Sequential": "Playing in order",
     "Play File": "Playing one track",
     "UPnP Renderer": "Playing from another app (network)",
-    "Exclusive Stream (Tidal / Live)": "Playing from Tidal / another app",
+    "Exclusive Stream (Live capture)": "Playing from a desktop app",
+    "Exclusive Stream (Tidal / Live)": "Playing from a desktop app",
   };
   function fmtSignedDb(v, digits) {
     const n = finiteNum(v);
@@ -208,10 +209,10 @@
 
   // ---------------------------------------------------------------- DSP math & architecture glossary
   const HELP = {
-    signal: ["f64 DSP signal chain", "Pipeline order: FLAC decode → polyphase upsampler (locked to 8fS: 352.8 / 384 kHz in IEEE 754 f64) → optional 50/15 µs de-emphasis → REW stereo FFT convolution (≤ 4M taps/ch, unnormalized) → channel delay → optional linear-phase Kaiser downsampler (< 8fS DACs) → single error-feedback quantizer. Zero intermediate f32 or integer rounding; fixed gain G ≤ 0 dB is applied strictly linearly."],
+    signal: ["f64 DSP signal chain", "Pipeline order: FLAC decode → polyphase upsampler (locked to 8fS: 352.8 / 384 kHz in IEEE 754 f64) → optional 50/15 µs de-emphasis → stereo FFT room convolution (≤ 4M taps/ch, unnormalized) → channel delay → optional linear-phase Kaiser downsampler (< 8fS DACs) → single error-feedback quantizer. Zero intermediate f32 or integer rounding; fixed gain G ≤ 0 dB is applied strictly linearly."],
     filter: ["Polyphase FIR upsampler metrics", "Linear-phase prototypes use odd length N so DC group delay is exact: gd = (N − 1) / (2·fs_out). Per-phase taps = ceil(N / ratio). Gaussian designs trade time-domain ringing against transition steepness (−0.01 dB edge to −300 dB at fs_in/2). Minimum-phase (cepstral fold) moves energy post-transient (zero pre-ring). Intermediate-phase splits energy between the two. Apodizing steepens before Nyquist to attenuate ADC/SRC pre-ringing already baked into the master. L1 = max_p Σ|h[p,k]| is diagnostic worst-case impulse sum (not program gain)."],
     shaper: ["Error-feedback noise shaping math", "Clean-room Levinson–Durbin minimum-phase FIR filters bound to output rate (separate frozen tables for 8fS 352.8/384 kHz and 4fS 176.4/192 kHz; never cross-reused). At 384 kHz, 0–20 kHz in-band noise vs flat TPDF: ns-gentle-2 (−14.6 dB, +6 dB pk), ns-wide-9 (−40.6 dB to 40 kHz, +18 dB pk), ns-smooth-15 (−51.5 dB, +15 dB pk), ns-sharp-5 (−58.7 dB, +20 dB pk). Quantization error e[n] = q[n] − v[n] is computed BEFORE clamping so saturation cannot destabilize the feedback loop. At ≤ 96 kHz, ultrasonic room is insufficient so shaped profiles fall back to flat TPDF. Lower-order shapers minimize sample-to-sample code activity (better for NOS R-2R major-carry glitch energy)."],
-    peak: ["Headroom & true-peak formula", "Strict non-boosting gain G = G_up + S ≤ 0 dB (zero dynamic compression). G_up ∈ {0 dB, −3 dB} is binary: 0 dB if source true peak ≤ −3.00 dBFS, else −3 dB. Excess attenuation S = min(0, −(M_hat + G_up + m_q + 1.0 dB)), where M_hat = max(M30, TP + A_tp + A_up(plan) + max(G_c, 0)) using exact cached whole-track peak M when available, G_c = max|H_rew(f)|, A_tp = meter ISP error bound, A_up = filter overshoot bound, and m_q = (1.5·Σ|c_k| + 1.5) LSB quantizer margin. Local peaks use the 64-tap/phase Kaiser 8× gated meter (tp8x-64, ≤ 0.1 dB error). Precedence: exact-M > scan-tp > cached-tp > tag-tp > tag-sp > unknown (−3 dB fail-safe)."],
+    peak: ["Headroom & true-peak formula", "Strict non-boosting gain G = G_up + S ≤ 0 dB (zero dynamic compression). G_up ∈ {0 dB, −3 dB} is binary: 0 dB if source true peak ≤ −3.00 dBFS, else −3 dB. Excess attenuation S = min(0, −(M_hat + G_up + m_q + 1.0 dB)), where M_hat = max(M30, TP + A_tp + A_up(plan) + max(G_c, 0)) using exact cached whole-track peak M when available, G_c = max|H_conv(f)|, A_tp = meter ISP error bound, A_up = filter overshoot bound, and m_q = (1.5·Σ|c_k| + 1.5) LSB quantizer margin. Local peaks use the 64-tap/phase Kaiser 8× gated meter (tp8x-64, ≤ 0.1 dB error). Precedence: exact-M > scan-tp > cached-tp > tag-tp > tag-sp > unknown (−3 dB fail-safe)."],
     ultimate: ["Ultimate Mode analysis & rules", "30 s look-ahead window (W2) renders once at unity gain in f64 before outputting audio. Detectors: H (bandwidth cliff ≈ 20 kHz / fake hi-res sets effective Nyquist), A (pre-ringing onsets near Nyquist → gauss-apod-4m), L (≥ −10 LUFS + clipped runs → gauss-apod-4m), X (ultrasonic noise shelf > 35–40 kHz), B (effective bit depth in container). Local tracks also run a parallel tp8x-64 whole-file scan (2 s deadline after W2; finishes in background on slow storage). Evidence order: user override (my-filters.yaml / AP_* tags) > cache > file header > W30 > ordinary tags > defaults. Streams (UPnP/ACX) strictly cap look-ahead at 30 s and keep the −3 dB fail-safe."],
     dac_bits: ["Quantizer resolution vs wire container", "TPDF/shaped quantization targets b ∈ {16, 18, 20, 24} bits (levels = 2^(b−1)), shifted into the top bits of the negotiated wire container (Int32 → 24-in-32 → packed Int24 → Int16). At 16 bits, ns-gentle-2 moves in-band noise from ≈ −106 dBFS (flat TPDF) to ≈ −121 dBFS at 8fS. Resolution is capped at the container width so the DAC never truncates undithered LSBs."],
     max_rate: ["Output rate cap & < 8fS downsampler", "Internal processing always locks to 8fS (352.8 / 384 kHz) in f64. If the DAC (or --max-rate) limits output below 8fS, the final stage inserts a linear-phase odd-length Kaiser decimator (÷2, ÷4, ÷8; passband ±0.01 dB, aliasing ≤ −190 dB) or exact L/M rational polyphase converter for cross-family devices, before the single quantizer. Same clock family is always preferred (44.1k → 176.4k, not 192k)."],
@@ -224,7 +225,7 @@
     quality: ["Source PCM classification", "CD: 16-bit / 44.1 or 48 kHz. Hi-Res: > 16-bit or > 48 kHz container (note: Detector H in Ultimate Mode flags fake hi-res with a spectral cliff around 20 kHz and treats real Nyquist as 22.05 / 24 kHz)."],
     volume: ["Zero digital volume attenuation", "No interactive gain slider exists anywhere in the engine or UI. The only scaling applied is mandatory non-boosting headroom G = G_up + S ≤ 0 dB to avoid inter-sample or convolution clipping. Control playback loudness strictly in the analog domain (DAC / preamp / amp)."],
     upnp: ["UPnP AV MediaRenderer", "Exposes a Private-network lossless AVTransport endpoint for external control points (BubbleUPnP, foobar2000). Gapless NextURI transitions share the same 8fS f64 state carryover when the rate family matches."],
-    capture: ["Exclusive ACX virtual capture", "Optional kernel ACX 1.1 virtual render endpoint (\\\\.\\ApExclusiveAudio) that routes Tidal Desktop Exclusive output directly into the 8fS f64 DSP pipeline without touching the Windows mixer."],
+    capture: ["Exclusive ACX virtual capture", "Optional kernel ACX 1.1 virtual render endpoint (\\\\.\\ApExclusiveAudio) that routes exclusive desktop-app output (e.g. TIDAL desktop app) directly into the 8fS f64 DSP pipeline without touching the Windows mixer."],
     waiting: ["Wait-and-retry endpoint state", "When the selected DAC or music folder is absent/unplugged, the host remains alive in the tray and polls (plus listens to WM_DEVICECHANGE / IMMNotificationClient), automatically restarting the DSP chain on reconnect."],
     update: ["Minisign 2.x (SLH-DSA) verified updates", "Daily HTTPS GET to GitHub Releases using If-None-Match (zero telemetry). SHA256SUMS is verified offline via compiled-in dual SLH-DSA public keys (minisign-verify), trusted-comment binding, anti-rollback version check, and BCrypt SHA-256 asset hashing before execution."],
   };
@@ -764,7 +765,7 @@
 
     if (dsp) {
       const s3 = [];
-      s3.push(dsp.convolver_active ? `REW: ${dsp.convolver}` : "REW: bypass");
+      s3.push(dsp.convolver_active ? `Convolution: ${dsp.convolver}` : "Convolution: bypass");
       if (dsp.deemphasis) s3.push(`De-emph: ${dsp.deemphasis_name}`);
       if (dsp.delay && dsp.delay !== "null-delay") s3.push(`Delay: ${dsp.delay}`);
       else s3.push("Delay: none");
@@ -921,7 +922,7 @@
       if (o.dac_bits) quantSub.push(`target dac_bits: ${o.dac_bits}`);
       if (ult) quantSub.push(`m_q = ${Number(ult.quantizer_margin_db || 0).toFixed(5)} dB`);
 
-      const convVal = dsp ? (dsp.convolver_active ? "REW active" : "REW bypass") : "—";
+      const convVal = dsp ? (dsp.convolver_active ? "Convolution active" : "Convolution bypass") : "—";
       const convSub = dsp
         ? [dsp.convolver, dsp.deemphasis ? `de-emph: ${dsp.deemphasis_name}` : "de-emph: off", `delay: ${dsp.delay}`]
         : ["Active track convolution, de-emphasis & delay shown during playback."];
@@ -1211,7 +1212,7 @@
     output: { label: "Connection type", kind: "select", apply: "restart" },
     upnp_enabled: { label: "Network playback (UPnP)", kind: "bool", apply: "network" },
     upnp_name: { label: "Player name on your network", kind: "text", apply: "network" },
-    capture_enabled: { label: "Tidal desktop app streaming", kind: "bool", apply: "restart" },
+    capture_enabled: { label: "Desktop app exclusive capture", kind: "bool", apply: "restart" },
     autostart: { label: "Start with Windows", kind: "bool", apply: "instant" },
     update_check: { label: "Check for updates", kind: "bool", apply: "instant" },
   };
@@ -2095,7 +2096,7 @@
           : { phase: "linear", num_taps: filter === "sinc-steep-4m" ? 1048561 : 524289, taps_per_phase: filter === "sinc-steep-4m" ? 131071 : 65537, length_ms: filter === "sinc-steep-4m" ? 2972.11 : 1486.08, group_delay_ms: filter === "sinc-steep-4m" ? 1486.05 : 743.04, passband_edge_hz: 22030, level_at_20khz_db: 0.0, stopband_edge_hz: f.rate / 2, stopband_db: filter === "sinc-steep-4m" ? -200 : -300, l1_norm: filter === "sinc-steep-4m" ? 6.719 : 5.787, l1_norm_db: filter === "sinc-steep-4m" ? 16.55 : 15.25 },
         deemphasis: false,
         deemphasis_name: "none",
-        convolver: `rew-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB)${sScale < 0 ? ` [scale ${sScale.toFixed(2)} dB]` : ""}`,
+        convolver: `conv-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB)${sScale < 0 ? ` [scale ${sScale.toFixed(2)} dB]` : ""}`,
         convolver_active: true,
         delay: "null-delay",
         downsampler: "bypass",
@@ -2129,7 +2130,7 @@
           warnings: [],
         },
       };
-      s.current_format = `[ultimate: cached] ${f.bits}/${f.rate} Hz -> ${out} Hz f64 (${filter}, ${gUp} dB, rew-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB), null-delay, ${f.dur.toFixed(1)} s) | WASAPI Exclusive Int32`;
+      s.current_format = `[ultimate: cached] ${f.bits}/${f.rate} Hz -> ${out} Hz f64 (${filter}, ${gUp} dB, conv-fft-f64(ir_${out}.f64.wav, 524288t, +${convGain.toFixed(2)} dB), null-delay, ${f.dur.toFixed(1)} s) | WASAPI Exclusive Int32`;
       s.current_decision = `mode=[ultimate: cached] rule=${s.dsp.ultimate.winning_rule} fired=[${s.dsp.ultimate.fired_rules.join(",") || "none"}] M=${s.dsp.ultimate.cached_m_dbfs.toFixed(2)}dBFS(cached) peak_source=exact-M G=${totalG.toFixed(3)}dB m_q=0.00000dB speed=58.7xRT`;
       s.peak = { dbfs: pk, live_dbfs: -12.0, source: "exact-M" };
       s.current_peak = `${pk.toFixed(2)} dBFS (exact-M) · Live DAC: -12.00 dBFS`; s.peak_source = "exact-M";

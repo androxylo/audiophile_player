@@ -461,9 +461,10 @@ fn l5_ultimate_gapless_equals_continuous_with_negative_gain_rew_and_downsampler(
 
     for &out_rate in &[352_800_u32, 176_400_u32] {
         let dac_caps = build_dac_caps(DacWireFormat::Int32, Some(out_rate));
-        let pipeline = AudioPipeline::with_rew_config_full_tail(policy, rew_cfg.clone(), true)
-            .unwrap()
-            .with_dac_capabilities(dac_caps);
+        let pipeline =
+            AudioPipeline::with_convolution_config_full_tail(policy, rew_cfg.clone(), true)
+                .unwrap()
+                .with_dac_capabilities(dac_caps);
         let plan = audiophile_player_dsp::selector::UpsamplerPicker::new(policy)
             .unwrap()
             .select(&TrackSourceInfo::from_stream_spec(spec));
@@ -924,7 +925,8 @@ fn l9_determinism_same_seed_and_parallel_vs_sequential() {
         file: Some(tmp_ir.clone()),
         ..ConvolutionConfig::default()
     };
-    let pipeline = AudioPipeline::with_rew_config_full_tail(policy, conv_cfg, true).unwrap();
+    let pipeline =
+        AudioPipeline::with_convolution_config_full_tail(policy, conv_cfg, true).unwrap();
 
     let run_wire = |seed: u64| -> Vec<u8> {
         let mut s = pipeline

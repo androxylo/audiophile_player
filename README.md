@@ -2,65 +2,55 @@
 
 **Home** · [Quick Start](docs/QUICK_START.md) · [Getting Started](docs/GETTING_STARTED.md) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [CLI](docs/CLI.md) · [What's new](docs/WHATS_NEW.md)
 
-[![crates.io](https://img.shields.io/crates/v/audiophile-player.svg)](https://crates.io/crates/audiophile-player) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-555) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1f6feb)
+[![crates.io](https://img.shields.io/crates/v/audiophile-player.svg)](https://crates.io/crates/audiophile-player) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-555) ![Platform](https://img.shields.io/badge/platform-Windows%2010%2022H2%20%2F%2011%20x64-1f6feb)
 
-**Plays your FLAC library through your USB DAC, bit-perfect.** Control it from your browser on the same PC (system tray + local Web UI with full Settings) or from your phone's UPnP app. Every track is processed in 64-bit float at 8fS (352.8 / 384 kHz) with long filters, optional REW room correction, and a single noise-shaped quantizer, then sent to your DAC in WASAPI Exclusive mode (or opt-in WDM-KS Kernel Streaming).
+**Bit-perfect FLAC player for Windows with pure 64-bit float 8fS (352.8 / 384 kHz) upsampling, long polyphase FIR filters, optional stereo room convolution, and a single noise-shaped quantizer.** Sits in the system tray with a strictly local browser Web UI (`127.0.0.1` only) and a Private-network UPnP AV renderer for phone apps such as BubbleUPnP.
 
-There is no volume knob (use your DAC or amplifier), no EQ beyond your REW filter, and the Windows mixer is never in the path.
+There is no digital volume control (use your DAC or amplifier), no EQ beyond your supplied convolution IR, and the Windows mixer is never in the path.
 
-**Who it's for:** music lovers who want a free, set-and-forget bit-perfect player on Windows, and enthusiasts who think in terms of poly-sinc, apodizing, and noise shapers (HQPlayer users will feel at home). You don't need to be a programmer.
+![Audiophile Player Web UI — Now Playing with exact upsampler, noise shaper, and headroom math](docs/img/web-ui-now-playing.png)
 
-> [!TIP]
-> Audiophile Player is free and open source. If you like it, you can support development at [github.com/sponsors/androxylo](https://github.com/sponsors/androxylo).
+## Install
 
-## Killer features
+Requires **Windows 10 (22H2) or Windows 11, 64-bit (x64)** and a USB DAC.
 
-- Pure `f64` 8fS pipeline with a single quantizer; filters are designed in double-double precision.
-- Four clean-room noise shapers up to order 15.
-- REW room convolution up to 4M taps, applied after upsampling (UPOLS).
-- Ultimate Mode: per-track filter selection with a 30 s look-ahead and exact known-peak headroom (gated 8x true-peak scan).
-- Zero-mixer output: event-driven WASAPI Exclusive, push fallback, or direct WDM-KS WaveRT.
-- Built-in pure-Rust UPnP AV renderer with gapless playback and GENA events.
-- Stdio MCP server (25 tools) that never opens the DAC itself, with a safety allowlist and an audit log.
-- Machine-introspectable CLI (`help --json`, `doctor --json`) with stable exit codes.
-- Opt-in Tidal Desktop Exclusive capture through a Rust ACX virtual driver.
-- Independent loopback null-test verification suite (`audiophile-player-verify`).
+**[⬇ Download Audiophile Player Setup (win-x64)](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe)** — adds a Start-menu entry and tray icon, configures a **Private-only** Windows Firewall rule, puts `audiophile-player` optionally on `PATH`, and performs daily Minisign-verified update checks. Never bundles the opt-in kernel driver.
 
-## Get started
+Prefer no installer? Download the **[portable zip](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-win-x64.zip)**, unzip to a writable folder, and run `audiophile-player.exe`. See [Running without the installer](#running-without-the-installer).
 
-Windows 10/11 x64 and a USB DAC.
+> Release binaries are **not Authenticode-signed**. See [Windows warnings (unsigned app)](#windows-warnings-unsigned-app) and [Verifying downloads](#verifying-downloads).
 
-### Download for Windows
+<details><summary><b>Package managers and building from source</b></summary>
 
-**[Download Audiophile Player Setup (Windows 10/11 x64)](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe)** — installs to `Program Files`, adds a tray icon, Start Menu shortcut, and **Private-only** firewall rule, with automatic daily Minisign-verified updates. Never includes the opt-in kernel driver.
-
-> Unsigned for now: if Windows SmartScreen says *"Windows protected your PC"*, verify the release checksum ([SECURITY.md](SECURITY.md)) and click **More info → Run anyway**. On clean Windows 11 22H2+ PCs with **Smart App Control** enabled, unsigned installers may be blocked without a Run-anyway button — use the source build below instead.
-
-Companion tools (same author):
-
-| Tool | Direct download (Windows x64) | Package / Cargo |
+| Channel | Command | Status |
 |---|---|---|
-| **Audiophile Player** | [audiophile-player-setup-win-x64.exe](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-setup-win-x64.exe) | `winget install androxylo.AudiophilePlayer` · `scoop install audiophile-player` · `cargo binstall audiophile-player` *(once submitted)* |
-| **RoomFIR** *(room correction & crossover CLI)* | [roomfir-win-x64.zip](https://github.com/androxylo/roomfir/releases/latest/download/roomfir-win-x64.zip) | `cargo binstall roomfir` · `cargo install roomfir --locked` |
-| **MQA Detector** *(read-only FLAC quality scanner)* | [mqa-detector-win-x64.zip](https://github.com/androxylo/mqa_detector/releases/latest/download/mqa-detector-win-x64.zip) | `cargo binstall mqa-detector` · `cargo install mqa-detector --locked` |
+| `cargo-binstall` (prebuilt, win-x64) | `cargo binstall audiophile-player` | Available |
+| crates.io (build from source) | `cargo install audiophile-player --locked` (Rust 1.88+, MSVC Build Tools) | Available |
+| Source bootstrap (one line) | `$s = Join-Path $env:TEMP 'ap-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s` | Available |
+| Portable bootstrap (no compiler) | Same command with `-Binary` | Available |
+| winget | `winget install --id androxylo.AudiophilePlayer -e` | Coming soon |
+| Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Coming soon |
 
-<details>
-<summary><b>Advanced / no-Setup / source build (supported permanently)</b></summary>
-
-| Way in | You do | Good for |
-|---|---|---|
-| **Build from source** | Paste the PowerShell line below, approve the admin prompt(s), wait 10–30 min | Transparent build on your PC from readable source (also works with Smart App Control ON) |
-| **Portable / prebuilt zip** | Run the script with `-Binary`, or download [audiophile-player-win-x64.zip](https://github.com/androxylo/audiophile_player/releases/latest/download/audiophile-player-win-x64.zip) | No Setup exe, no compiler, no admin prompt |
-| **Ask a free AI** | Install a free AI agent (Antigravity CLI or VS Code + Copilot Free), then type *"Install and set up https://github.com/androxylo/audiophile_player on this PC"* | People who'd rather ask than type; the AI can also control the player via MCP |
-| **crates.io** | `cargo install audiophile-player --locked` | Rust 1.88+ with MSVC Build Tools ("Desktop development with C++") |
-
-```powershell
-$s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s
-```
-
+All installation paths and trade-offs: [Quick Start](docs/QUICK_START.md).
 </details>
 
-Then click **Audiophile Player** in the Start Menu (tray icon + browser Web UI with built-in Settings), or run `audiophile-player` if installed via Cargo. Details for every path: **[Quick Start](docs/QUICK_START.md)**. For AI agents (Claude Code, VS Code, any MCP client), see [Control it from an AI agent](docs/QUICK_START.md#fast-track-register-the-server-with-your-agent).
+**After installing:** open **Audiophile Player** from the Start Menu. The tray icon appears, the local Web UI opens, and you can select your music folder and USB DAC under **Settings**.
+
+> [!TIP]
+> Audiophile Player is free and open source. If you find it useful, you can support development at [github.com/sponsors/androxylo](https://github.com/sponsors/androxylo).
+
+## For enthusiasts
+
+- Pure `f64` 8fS pipeline with a single quantizer; filters are designed in double-double precision.
+- Four clean-room error-feedback noise shapers up to order 15 (`ns-gentle-2`, `ns-sharp-5`, `ns-wide-9`, `ns-smooth-15`), evaluated from 384 kHz Levinson–Durbin AR design tables.
+- Stereo room convolution up to 4M taps/ch via partitioned FFT (UPOLS), applied strictly after upsampling.
+- Ultimate Mode: 30 s look-ahead per-track filter selection (`H`/`A`/`L`/`B` detectors + `tp8x-64` true peak) and exact post-chain whole-track headroom (`G = G_up + S <= 0 dB`).
+- Zero-mixer output: event-driven WASAPI Exclusive (default), push fallback, or opt-in direct WDM-KS WaveRT (`--output wdm-ks` / `--kernel`).
+- Built-in pure-Rust UPnP AV renderer with gapless playback and GENA eventing (remote sources only; SSRF-blocked against local host IPs).
+- Stdio MCP server (25 tools) that never opens the DAC itself, with a safety allowlist and audit log.
+- Machine-introspectable CLI (`help --json`, `doctor --json`, `setup`, `uninstall`, `licenses`) with stable exit codes.
+- Opt-in exclusive capture of a desktop streaming app (for example the TIDAL desktop app) via a separate Rust ACX virtual driver.
+- Independent loopback null-test verification suite (`audiophile-player-verify`).
 
 ---
 
@@ -68,15 +58,15 @@ Then click **Audiophile Player** in the Start Menu (tray icon + browser Web UI w
 
 ```mermaid
 flowchart LR
-    SRC["🎵 FLAC file, UPnP,<br/>or Tidal Exclusive<br/>44.1 … 384 kHz"]:::src
-    UP["⬆️ Upsampling<br/>to 8fS<br/>Gaussian / sinc / apodizing<br/>up to 4M taps"]:::dsp
+    SRC["🎵 FLAC file, UPnP,<br/>or exclusive capture<br/>44.1 … 384 kHz"]:::src
+    UP["⬆️ Upsampling<br/>to 8fS (f64)<br/>Gaussian / sinc / apodizing<br/>up to 4M taps"]:::dsp
     DE["De-emphasis<br/>50/15 µs<br/><i>only when flagged</i>"]:::opt
-    REW["🏠 REW room<br/>convolution<br/>up to 4M-tap IR"]:::dsp
+    RC["🏠 Room correction<br/>convolution<br/>up to 4M-tap IR"]:::dsp
     DS["⬇️ Downsampling<br/>to your DAC's rate<br/><i>only for DACs below 8fS</i>"]:::opt
     Q["🎚️ One quantizer<br/>TPDF + noise shaping<br/>16 / 18 / 20 / 24 bit"]:::q
     DAC["🔊 Your DAC<br/>WASAPI Exclusive (default)<br/>or WDM-KS (opt-in) · 44.1 … 384 kHz"]:::dac
 
-    SRC --> UP --> DE --> REW --> DS --> Q --> DAC
+    SRC --> UP --> DE --> RC --> DS --> Q --> DAC
 
     classDef src fill:#fff3bf,stroke:#f08c00,color:#000
     classDef dsp fill:#d0ebff,stroke:#1c7ed6,color:#000
@@ -85,11 +75,9 @@ flowchart LR
     classDef dac fill:#d3f9d8,stroke:#2f9e44,color:#000
 ```
 
-- Everything between the source and the DAC runs in **f64**. The DAC sees exactly **one** rounding step in the whole chain: the final dithered, noise-shaped quantization.
-- **Upsampling always comes before room correction**, so your REW filter works at the full 8fS rate and covers the whole spectrum.
-- **On a 352.8 / 384 kHz DAC there is no downsampling at all.** On a slower DAC, the whole chain still runs at 8fS. Only the very last stage, right before the quantizer, converts down to the highest rate the DAC accepts. [How that works →](docs/SOUND_ENGINE.md#lower-rate-dacs-below-8fs)
-
----
+- Everything between decode and quantization runs in **IEEE 754 `f64`** — exactly **one** rounding step in the entire chain (the final dithered, noise-shaped quantizer).
+- **Upsampling always precedes room correction**, so convolution runs at locked 8fS (352.8 / 384 kHz).
+- **On a 352.8 / 384 kHz DAC there is no downsampling stage.** Lower-rate DACs still run the full DSP chain at 8fS, with one final linear-phase Kaiser downsampler immediately before quantization. [How that works →](docs/SOUND_ENGINE.md#lower-rate-dacs-below-8fs)
 
 ## Two ways to play
 
@@ -99,33 +87,80 @@ flowchart LR
 | Detects fake hi-res, pre-ringing, loud & clipped masters | — | yes |
 | Uses your per-album / per-track filter choices (`my-filters.yaml`) | — | yes |
 | Headroom | −3 dB or 0 dB, from peak tags | One exact gain per track, measured after the full chain |
-| Start-up | Instant | The first 30 s are rendered before the first sample plays |
+| Start-up | Instant | First 30 s rendered before the first sample plays |
 
 **[How Ultimate Mode thinks →](docs/ULTIMATE_MODE.md)**
 
 ---
 
+## Running without the installer
+
+`audiophile-player.exe` is self-contained: the Web UI, filters, MCP docs, and third-party crate license notices (`audiophile-player licenses`) are compiled in. Keep it in a writable folder (e.g. `%LOCALAPPDATA%\Programs\Audiophile Player\`) so in-app updates can swap it in place.
+
+| What | Where |
+|---|---|
+| Settings | `%APPDATA%\audiophile-player\config.toml` (written on first save; `--config <file>` overrides) |
+| Library analysis & filter choices | `%APPDATA%\audiophile-player\` (`trackdb\`, `filterdb\`, `my-filters.yaml`) |
+| Logs, runtime state, setup record, updates | `%LOCALAPPDATA%\audiophile-player\` (`logs\player.log`, `run.json`, `setup.json`, `mcp-audit.log`, `updates\`) |
+| Start with Windows | `HKCU\…\CurrentVersion\Run\AudiophilePlayer` |
+
+> A file named `audiophile-player.toml` in the current working directory overrides `%APPDATA%`. Run `audiophile-player doctor` to see which config file is active.
+
+**Optional standalone setup:**
+- `audiophile-player setup` — idempotent per-user setup: Start-menu shortcut, optional Start with Windows, and Private-only inbound Windows Firewall rule (elevates via UAC only for the firewall step).
+- `audiophile-player doctor --fix` — applies fixable diagnostics (shortcut and firewall rule).
+- `audiophile-player licenses` — displays all embedded third-party Rust crate license texts.
+- AI agents (MCP): `claude mcp add audiophile-player -- "<full path>\audiophile-player.exe" mcp` (always use the full exe path in GUI clients).
+
+## Uninstall
+
+| Installed with | Remove the program | Optional user data |
+|---|---|---|
+| Setup | Settings → Apps → Audiophile Player → Uninstall (also removes shortcut, autostart, firewall rule, PATH entry) | `%APPDATA%\audiophile-player`, `%LOCALAPPDATA%\audiophile-player` |
+| Portable / copied exe | `audiophile-player uninstall` (add `--purge` to delete user data too) | deleted by `--purge` |
+| winget | `winget uninstall --id androxylo.AudiophilePlayer -e` | same two folders |
+| Scoop | `scoop uninstall audiophile-player` (`pre_uninstall` stops the tray and clears autostart) | same two folders |
+| cargo / binstall | `audiophile-player uninstall --keep-exe`, then `cargo uninstall audiophile-player` | same two folders |
+| `bootstrap.ps1` | `bootstrap.ps1 -Uninstall` ([details](docs/QUICK_START.md#uninstalling)) | same two folders |
+
+## Windows warnings (unsigned app)
+
+Release binaries are **not Authenticode code-signed** (see [Verifying downloads](#verifying-downloads)).
+
+- **"Windows protected your PC" (SmartScreen):** verify the release signature/hash first, then click **More info → Run anyway**. This prompt usually appears only for browser downloads; `cargo binstall`, winget, and Scoop generally avoid Mark-of-the-Web.
+- **Blocked zip contents:** right-click the zip → Properties → **Unblock** before extracting, or run `Unblock-File .\audiophile-player-vX.Y.Z-win-x64.zip`.
+- **Smart App Control (Windows 11):** when set to **On**, Windows blocks unsigned executables outright with no per-app bypass. A source build produces unsigned executables as well. To run unsigned software, Smart App Control must be turned off in Windows Security → App & browser control → Smart App Control.
+- **Antivirus false positive:** verify against `SHA256SUMS`, then report it at <https://www.microsoft.com/wdsi/filesubmission> and open a GitHub issue.
+
+## Verifying downloads
+
+Each release ships `SHA256SUMS` and `SHA256SUMS.minisig` (post-quantum **SLH-DSA**, requires **minisign 2.x**). See full instructions and embedded rotation keys in [SECURITY.md](SECURITY.md#verifying-downloads).
+
 ## Status and limits
 
-- **Works today:** local FLAC (random or sequential, gapless); UPnP renderer; Tidal Desktop Exclusive via the opt-in ACX driver; normal and Ultimate modes; REW convolution; offline library scan; local web page; DACs from 44.1 to 384 kHz; diagnostics; AI control over stdio MCP.
-- **Output:** WASAPI Exclusive (default), WASAPI Push fallback, opt-in WDM-KS WaveRT: `--output wasapi|wasapi-push|wdm-ks`. `--kernel` is an alias of `--output wdm-ks`.
-- **Filter data:** the machine filter database is Schema 3; your own choices live in `my-filters.yaml` (Schema 2).
-- **Planned:** per-channel delay. An HTTP transport for MCP is deferred until someone asks.
-- **Not supported, by design:** Windows shared mode, volume control, DSP effects. Windows 10/11 x64 is the only supported runtime: the code compiles on macOS, but `doctor` reports the OS as unsupported.
-- **Prebuilt binaries** come with some release tags only and can lag behind the source.
-- **Reference DAC:** Schiit Gungnir 2 (Unison USB, NOS, 352.8 / 384 kHz). Lower-rate DACs hear the 8fS chain through one extra, very clean, conversion step.
-- **Ultimate mode is CPU-hungry.** 4M-tap filters start slowly on a modest PC; a [library scan](docs/GETTING_STARTED.md#scan-your-library-optional) fixes that for later plays.
+- **Works today:** local FLAC (random or sequential, gapless); UPnP AV renderer; exclusive capture of desktop streaming apps via the opt-in ACX driver; Normal and Ultimate modes; stereo room convolution; offline library scan; local Web UI with exact DSP telemetry; DACs from 44.1 to 384 kHz; `setup` / `doctor --fix` / `uninstall` / `licenses`; stdio MCP (25 tools).
+- **Output:** WASAPI Exclusive (default), WASAPI Push fallback, opt-in WDM-KS WaveRT (`--output wasapi|wasapi-push|wdm-ks`; `--kernel` aliases `--output wdm-ks`).
+- **Filter data:** machine filter database Schema 3; user overrides `my-filters.yaml` (Schema 2).
+- **Not supported, by design:** Windows shared mode, digital volume control, EQ/effects beyond supplied room-correction IR. Runtime audio playback is Windows 10 (22H2) / 11 x64 only (non-Windows builds support offline `scan`, `filters`, `doctor`, `licenses`, `help`, and `mcp`).
+- **Developed and tested with:** Schiit Gungnir 2 (Unison USB, NOS, 352.8 / 384 kHz). Lower-rate DACs receive the locked 8fS pipeline through one final linear-phase Kaiser downsampler.
+- **CPU note:** Ultimate Mode with 4M-tap filters starts slowly on modest CPUs; an offline [library scan](docs/GETTING_STARTED.md#scan-your-library-optional) caches post-chain peaks for instant startup.
 
 ## Documentation
 
-[Quick Start](docs/QUICK_START.md) (install, first run, AI/MCP, troubleshooting) · [Getting Started](docs/GETTING_STARTED.md) (config, REW, library scan, UPnP, Tidal) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) (generated from the code) · [What's new](docs/WHATS_NEW.md) · [Security & Signing](SECURITY.md) · [Releasing](docs/RELEASING.md) · [AGENTS.md](AGENTS.md) (runbook for AI assistants) · [Productization](docs/PRODUCTIZATION.md) (HTTP API review, web UI roadmap, open questions)
+[Quick Start](docs/QUICK_START.md) · [Getting Started](docs/GETTING_STARTED.md) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) · [What's new](docs/WHATS_NEW.md) · [Security & Signing](SECURITY.md)
+
+For AI assistants: [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt). Maintainers: [docs/RELEASING.md](docs/RELEASING.md) · [packaging/README.md](packaging/README.md).
+
+Companion tools for advanced users: [roomfir](https://github.com/androxylo/roomfir) (room-correction FIR & crossover designer) · [mqa_detector](https://github.com/androxylo/mqa_detector) (read-only FLAC library quality auditor).
 
 ## Community
 
-Discussion threads for **Audiophile Player** and its companion room-correction tool **[roomfir](https://github.com/androxylo/roomfir)** (`cargo install roomfir`):
-
 - **Super Best Audio Friends:** [Opensource Audiophile Player](https://www.superbestaudiofriends.org/index.php?threads/opensource-audiophile-player.15837/)
 - **Head-Fi:** [Free Audiophile Player](https://www.head-fi.org/threads/free-audiophile-player-%E2%80%94-headless-windows-wdm-ks-player-pure-f64-8fs-up-to-4m-taps-upnp.982084/)
+
+## Trademarks
+
+Room EQ Wizard (REW), MQA, TIDAL, foobar2000, BubbleUPnP, miniDSP, UMIK-1, Schiit, Gungnir, Equalizer APO, Inno Setup, Microsoft, and Windows are trademarks or registered trademarks of their respective owners. They are used here only to describe compatibility or interoperability. This project is independent and is not affiliated with, sponsored by, or endorsed by any of these owners.
 
 ## License
 

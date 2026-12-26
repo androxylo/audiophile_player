@@ -10,32 +10,31 @@ This file is the authoritative runbook for AI assistants helping a user install,
 4. **Confirm before killing playback:** Use `audiophile-player restart --when after-track` (the default) when applying new settings while music is playing; only pass `--when now` or `stop --when now` if the user asks to interrupt the current track immediately.
 5. **UAC transparency:** You cannot click Windows UAC elevation prompts. Tell the user clearly before running any step (like `winget` installing VS Build Tools) that may pop a UAC prompt.
 
-## First-Time Installation Flow (Windows 10/11 x64)
+## First-Time Installation Flow (Windows 10 22H2 / 11 x64)
 
-1. **Default — build from source** (transparent, verifiable):
+1. **Default — verified pre-built binary** (no compiler toolchain, no admin prompt):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -NonInteractive
+   $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Binary
    ```
-   Or if starting without a local clone:
+   (Or download `audiophile-player-setup-win-x64.exe` for the interactive Setup installer.)
+2. **From crates.io / cargo-binstall:**
    ```powershell
-   $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -NonInteractive
-   ```
-2. **From crates.io** (user already has Rust 1.88+, the MSVC toolchain and Visual Studio Build Tools with "Desktop development with C++"; no clone needed, no admin prompt):
-   ```powershell
+   cargo binstall audiophile-player
+   # or build from source (Rust 1.88+, MSVC Build Tools):
    cargo install audiophile-player --locked
    audiophile-player doctor --json
    ```
-   The binary lands in `%USERPROFILE%\.cargo\bin` (usually already on `PATH`). This path creates no shortcuts and does not install the Tidal driver. Optional: `cargo install audiophile-player-verify --locked` (installs `audiophile-player-null`, the loopback verifier). The `verify` Cargo feature of the `audiophile-player` crate only adds hardware-free test hooks for that tool; it is not needed to play.
-3. **Opt-in fast path — verified pre-built binary** (no compiler toolchain needed):
+   The binary lands in `%USERPROFILE%\.cargo\bin` (usually already on `PATH`). Run `audiophile-player setup` to add a Start Menu shortcut and Private-only firewall rule. Optional: `cargo install audiophile-player-verify --locked` (installs `audiophile-player-null`, the loopback verifier).
+3. **Opt-in — build from source** (transparent, verifiable, 10–30 min):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -Binary -NonInteractive
+   powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -NonInteractive
    ```
 4. **Verify the environment immediately** using machine-readable JSON:
    ```powershell
    audiophile-player doctor --json
    audiophile-player devices --json
    ```
-5. **Configure DAC, music folder, and optional REW room correction**:
+5. **Configure DAC, music folder, and optional convolution room correction**:
    - Inspect discovered DACs from `devices --json`; prefer a DAC where `supports_8fs` is `true` (`rate_352800` and `rate_384000` both `"supported"`). DACs limited to `< 352.8 / 384 kHz` (`supports_any_rate: true`) are also supported automatically via last-stage pure-`f64` downsampling from the locked 8fS pipeline.
    - Persist defaults via:
      ```powershell
@@ -80,7 +79,7 @@ This file is the authoritative runbook for AI assistants helping a user install,
 ## Key Documentation
 
 - `docs/QUICK_START.md` — installation (one-line source build, AI agent, prebuilt, crates.io), first run, MCP control, troubleshooting
-- `docs/GETTING_STARTED.md` — everyday use, config file, web page, REW convolution, library scan, UPnP, opt-in Tidal driver
+- `docs/GETTING_STARTED.md` — everyday use, config file, web page, stereo convolution, library scan, UPnP, opt-in exclusive-capture driver
 - `docs/ULTIMATE_MODE.md` — 30 s look-ahead, detectors, exact headroom, filter database (Schema 3) and `my-filters.yaml` (Schema 2)
 - `docs/SOUND_ENGINE.md` — upsampling filters, noise shapers, DAC bit depth, lower-rate DACs, WDM-KS pipeline
 - `docs/FILTER_PREFERENCES.md` — community listening notes and filter preset comparisons

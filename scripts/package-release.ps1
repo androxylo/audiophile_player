@@ -7,7 +7,7 @@
 #       audiophile-player.exe, audiophile-player.example.toml, README.md, LICENSE,
 #       THIRD-PARTY-LICENSES.txt, docs\, assets\, scripts\ (zero kernel .sys files)
 #   - Standalone opt-in driver zip (-DriverOnly):
-#       dist\ADVANCED-tidal-kernel-driver-v<ver>-win-x64.zip (+ .sha256)
+#       dist\ADVANCED-exclusive-capture-driver-v<ver>-win-x64.zip (+ .sha256)
 #       ap_exclusive_audio.sys (UNSIGNED), ap_exclusive_audio.inf, ap_exclusive_audio.cat (UNSIGNED),
 #       SHA256SUMS, LICENSE, NOTICE, README.md,
 #       install-driver.ps1 (embedded SHA-256 sums), update-driver.ps1, uninstall-driver.ps1
@@ -47,7 +47,7 @@ $distDir   = Join-Path $repoRoot "dist"
 $driverOut = Join-Path $distDir "driver-unsigned"
 
 $bundleName = if ($DriverOnly) {
-    "ADVANCED-tidal-kernel-driver-v$version-win-x64"
+    "ADVANCED-exclusive-capture-driver-v$version-win-x64"
 } else {
     "audiophile-player-v$version-win-x64"
 }
@@ -299,7 +299,24 @@ if (-not $WithoutDriver) {
 
 Write-Host "`n=== 5. Creating $zipPath ===" -ForegroundColor Cyan
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+# Write POSIX forward-slash zip entries deterministically on both Windows PowerShell 5.1 and pwsh.
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipStream = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem -Recurse -File -LiteralPath $stageDir | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($stageDir.Length + 1).Replace('\', '/')
+        $entryName = "$bundleName/$rel"
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $zipStream,
+            $_.FullName,
+            $entryName,
+            [System.IO.Compression.CompressionLevel]::Optimal
+        )
+    }
+} finally {
+    $zipStream.Dispose()
+}
 $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
 "$hash  $bundleName.zip" | Set-Content -Encoding ASCII -NoNewline $shaPath
 

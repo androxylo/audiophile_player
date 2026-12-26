@@ -853,7 +853,7 @@ impl AlbumAnalysisFile {
                 s.push_str("    post_chain_peaks:\n");
                 for p in finite_peaks {
                     s.push_str(&format!(
-                        "      - {{ upsampler: {}, f_eff_hz: {}, out_hz: {}, deemph: {}, hf_noise: {}, rew: {}, peak_dbfs: {:.10} }}\n",
+                        "      - {{ upsampler: {}, f_eff_hz: {}, out_hz: {}, deemph: {}, hf_noise: {}, ir_filter_hash: {}, peak_dbfs: {:.10} }}\n",
                         yaml_quote(&p.key.upsampler),
                         p.key.f_eff_hz,
                         p.key.output_rate_hz,
@@ -1119,7 +1119,7 @@ impl AlbumAnalysisFile {
                             "hf_noise" | "hf_noise_filter" => {
                                 p.key.hf_noise_filter = parse_bool(&fv, line_no)?
                             }
-                            "rew" | "rew_filter_hash" => {
+                            "ir_filter_hash" | "rew" | "rew_filter_hash" | "rew_filter_sha256" => {
                                 p.key.rew_filter_hash = parse_yaml_string(&fv)?
                             }
                             "peak_dbfs" => p.peak_dbfs = parse_f64(&fv, line_no)?,

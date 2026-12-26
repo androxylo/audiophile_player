@@ -273,11 +273,86 @@ fn version_install_kind_and_url_allowlist_rules() {
     );
     assert_eq!(
         InstallKind::Winget.update_command(),
-        Some("winget upgrade audiophile-player")
+        Some("winget upgrade --id androxylo.AudiophilePlayer --exact")
+    );
+    assert_eq!(
+        InstallKind::Chocolatey.update_command(),
+        Some("choco upgrade audiophile-player")
     );
     assert_eq!(
         InstallKind::Cargo.update_command(),
         Some("cargo binstall audiophile-player")
+    );
+
+    // Marker-based detection: custom Scoop, custom CARGO_HOME, machine-scope winget, Bootstrap, Chocolatey.
+    assert_eq!(
+        super::detect_install_kind_with_markers(
+            Some(Path::new(
+                r"D:\MyScoop\apps\ap-custom\0.7.1\audiophile-player.exe"
+            )),
+            Some(setup_loc),
+            Some(lad),
+            Some(up),
+            None,
+            |p| matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("install.json" | "manifest.json")
+            ),
+        ),
+        InstallKind::Scoop
+    );
+    assert_eq!(
+        super::detect_install_kind_with_markers(
+            Some(Path::new(r"D:\RustHome\bin\audiophile-player.exe")),
+            Some(setup_loc),
+            Some(lad),
+            Some(up),
+            None,
+            |p| p == Path::new(r"D:\RustHome\.crates2.json"),
+        ),
+        InstallKind::Cargo
+    );
+    assert_eq!(
+        super::detect_install_kind_with_markers(
+            Some(Path::new(
+                r"C:\Program Files\WinGet\Packages\androxylo.AudiophilePlayer\audiophile-player.exe"
+            )),
+            Some(setup_loc),
+            Some(lad),
+            Some(up),
+            None,
+            |_| false,
+        ),
+        InstallKind::Winget
+    );
+    assert_eq!(
+        super::detect_install_kind_with_markers(
+            Some(Path::new(
+                r"C:\Users\u\AppData\Local\AudiophilePlayer\bin\v0.7.1\audiophile-player.exe"
+            )),
+            Some(setup_loc),
+            Some(lad),
+            Some(up),
+            None,
+            |p| p == Path::new(r"C:\Users\u\AppData\Local\AudiophilePlayer\install-receipt.yaml"),
+        ),
+        InstallKind::Bootstrap
+    );
+    assert_eq!(
+        super::detect_install_kind_with_markers(
+            Some(Path::new(
+                r"C:\Program Files\Audiophile Player\audiophile-player.exe"
+            )),
+            Some(setup_loc),
+            Some(lad),
+            Some(up),
+            Some(Path::new(r"C:\ProgramData\chocolatey")),
+            |p| p
+                == Path::new(
+                    r"C:\ProgramData\chocolatey\lib\audiophile-player\audiophile-player.nupkg"
+                ),
+        ),
+        InstallKind::Chocolatey
     );
     assert_eq!(InstallKind::Setup.update_command(), None);
     assert_eq!(InstallKind::Portable.update_command(), None);

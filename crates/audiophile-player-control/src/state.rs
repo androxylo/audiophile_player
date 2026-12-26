@@ -123,7 +123,7 @@ impl PlayModeLabel {
             Self::Sequential => "Play Sequential",
             Self::SingleFile => "Play File",
             Self::UpnpRenderer => "UPnP Renderer",
-            Self::StreamCapture => "Exclusive Stream (Tidal / Live)",
+            Self::StreamCapture => "Exclusive Stream (Live capture)",
             Self::Paused => "Paused (DAC released)",
         }
     }

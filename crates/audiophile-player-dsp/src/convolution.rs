@@ -161,7 +161,7 @@ pub trait StereoConvolver: Send {
         None
     }
 
-    /// Human-readable description (e.g., active REW WAV filename & tap count) for logs/UI.
+    /// Human-readable description (e.g., active convolution IR WAV filename & tap count) for logs/UI.
     fn description(&self) -> String {
         self.name().to_string()
     }
@@ -469,7 +469,7 @@ pub fn probe_wav_header(path: &Path) -> Result<WavHeaderInfo, String> {
 
     if data_bytes > MAX_IR_DATA_BYTES {
         return Err(format!(
-            "REW WAV '{}' data payload ({data_bytes} bytes) exceeds maximum supported limit ({MAX_IR_DATA_BYTES} bytes / {MAX_IR_TAPS} taps)",
+            "convolution IR WAV '{}' data payload ({data_bytes} bytes) exceeds maximum supported limit ({MAX_IR_DATA_BYTES} bytes / {MAX_IR_TAPS} taps)",
             path.display()
         ));
     }
@@ -479,7 +479,7 @@ pub fn probe_wav_header(path: &Path) -> Result<WavHeaderInfo, String> {
     let num_frames_u64 = data_bytes / frame_bytes;
     if num_frames_u64 > MAX_IR_TAPS as u64 {
         return Err(format!(
-            "REW WAV '{}' length ({num_frames_u64} taps) exceeds maximum supported IR length ({MAX_IR_TAPS} taps)",
+            "convolution IR WAV '{}' length ({num_frames_u64} taps) exceeds maximum supported IR length ({MAX_IR_TAPS} taps)",
             path.display()
         ));
     }
@@ -501,17 +501,20 @@ pub fn load_stereo_wav(path: &Path) -> Result<StereoImpulseWav, String> {
     let info = probe_wav_header(path)?;
     if info.channels != 2 {
         return Err(format!(
-            "REW convolution requires a 2-channel stereo WAV, got {} channels in '{}'",
+            "convolution IR WAV requires a 2-channel stereo WAV, got {} channels in '{}'",
             info.channels,
             path.display()
         ));
     }
     if info.num_frames == 0 {
-        return Err(format!("REW WAV '{}' contains 0 frames", path.display()));
+        return Err(format!(
+            "convolution IR WAV '{}' contains 0 frames",
+            path.display()
+        ));
     }
     if info.num_frames > MAX_IR_TAPS || info.data_bytes > MAX_IR_DATA_BYTES {
         return Err(format!(
-            "REW WAV '{}' exceeds maximum supported IR length ({MAX_IR_TAPS} taps)",
+            "convolution IR WAV '{}' exceeds maximum supported IR length ({MAX_IR_TAPS} taps)",
             path.display()
         ));
     }
@@ -865,7 +868,30 @@ pub fn measure_stereo_ir_gains(left: &[f64], right: &[f64]) -> Result<StereoIrGa
     })
 }
 
-/// Candidate REW stereo WAV found during folder auto-discovery.
+/// Candidate stereo IR WAV found during folder auto-discovery.
+pub type DiscoveredIrFilter = DiscoveredRewFilter;
+/// Skipped stereo IR WAV entry with diagnostic reason.
+pub type SkippedIrWav = SkippedRewWav;
+/// Convolver factory loading stereo FIR convolution WAV files.
+pub type IrConvolverFactory = RewConvolverFactory;
+
+/// Discover the newest matching stereo convolution IR WAV in `dir` with skipped diagnostics.
+pub fn discover_latest_ir_wav_with_diagnostics(
+    dir: &Path,
+    expected_rate_hz: u32,
+) -> Result<(Option<DiscoveredIrFilter>, Vec<SkippedIrWav>), String> {
+    discover_latest_rew_wav_with_diagnostics(dir, expected_rate_hz)
+}
+
+/// Discover the newest matching stereo convolution IR WAV in `dir`.
+pub fn discover_latest_ir_wav(
+    dir: &Path,
+    expected_rate_hz: u32,
+) -> Result<Option<DiscoveredIrFilter>, String> {
+    discover_latest_rew_wav(dir, expected_rate_hz)
+}
+
+/// Candidate stereo IR WAV found during folder auto-discovery (legacy alias).
 #[derive(Debug, Clone)]
 pub struct DiscoveredRewFilter {
     pub path: PathBuf,
@@ -1767,19 +1793,19 @@ impl PartitionedStereoConvolver {
 
 impl StereoConvolver for PartitionedStereoConvolver {
     fn name(&self) -> &'static str {
-        "rew-fft-f64"
+        "conv-fft-f64"
     }
 
     fn description(&self) -> String {
         if self.output_scale < 1.0 - 1e-9 && self.output_scale > 0.0 {
             let scale_db = 20.0 * self.output_scale.log10();
             format!(
-                "rew-fft-f64({}, {}t, +{:.2} dB, scale {:.2} dB)",
+                "conv-fft-f64({}, {}t, +{:.2} dB, scale {:.2} dB)",
                 self.ir.label, self.ir.total_taps, self.ir.max_boost_db, scale_db
             )
         } else {
             format!(
-                "rew-fft-f64({}, {}t, +{:.2} dB)",
+                "conv-fft-f64({}, {}t, +{:.2} dB)",
                 self.ir.label, self.ir.total_taps, self.ir.max_boost_db
             )
         }
@@ -2097,7 +2123,7 @@ impl RewConvolverFactory {
     ) -> Result<Box<dyn StereoConvolver>, String> {
         let meta = fs::metadata(path).map_err(|e| {
             format!(
-                "configured REW WAV '{}' not accessible: {e}",
+                "configured convolution IR WAV '{}' not accessible: {e}",
                 path.display()
             )
         })?;
@@ -2137,7 +2163,7 @@ impl RewConvolverFactory {
             let wav = load_stereo_wav(path)?;
             if wav.sample_rate_hz != rate_hz {
                 return Err(format!(
-                    "REW WAV '{}' is {} Hz, expected {} Hz",
+                    "convolution IR WAV '{}' is {} Hz, expected {} Hz",
                     path.display(),
                     wav.sample_rate_hz,
                     rate_hz
