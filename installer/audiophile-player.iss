@@ -234,6 +234,38 @@ begin
   Result := RunTempExeCaptureWithCode(Args, Lines, ExitCode);
 end;
 
+function DetectOriginalUserProfile: String;
+var
+  OutFile: String;
+  ResultCode: Integer;
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  OutFile := ExpandConstant('{tmp}\ap-userprofile.out');
+  DeleteFile(OutFile);
+  try
+    if ExecAsOriginalUser(
+      ExpandConstant('{cmd}'),
+      '/D /C echo %USERPROFILE%> "' + OutFile + '"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) then
+    begin
+      if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
+      begin
+        if GetArrayLength(Lines) > 0 then
+          Result := Trim(Lines[0]);
+      end;
+    end;
+  except
+  end;
+  DeleteFile(OutFile);
+  if (Result = '') or (Result = '%USERPROFILE%') then
+    Result := GetEnv('USERPROFILE');
+end;
+
 function DetectOriginalUserMusicDir: String;
 var
   OutFile: String;
@@ -264,8 +296,6 @@ begin
   except
   end;
   DeleteFile(OutFile);
-  if Result = '' then
-    Result := Trim(ExpandConstant('{usermusic}'));
   if Result = '' then
     Result := AddBackslash(DetectOriginalUserProfile) + 'Music';
 end;
@@ -317,38 +347,6 @@ begin
     end;
   except
   end;
-end;
-
-function DetectOriginalUserProfile: String;
-var
-  OutFile: String;
-  ResultCode: Integer;
-  Lines: TArrayOfString;
-begin
-  Result := '';
-  OutFile := ExpandConstant('{tmp}\ap-userprofile.out');
-  DeleteFile(OutFile);
-  try
-    if ExecAsOriginalUser(
-      ExpandConstant('{cmd}'),
-      '/D /C echo %USERPROFILE%> "' + OutFile + '"',
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ResultCode
-    ) then
-    begin
-      if (ResultCode = 0) and FileExists(OutFile) and LoadStringsFromFile(OutFile, Lines) then
-      begin
-        if GetArrayLength(Lines) > 0 then
-          Result := Trim(Lines[0]);
-      end;
-    end;
-  except
-  end;
-  DeleteFile(OutFile);
-  if (Result = '') or (Result = '%USERPROFILE%') then
-    Result := GetEnv('USERPROFILE');
 end;
 
 function JsonConfigEntryValue(const Lines: TArrayOfString; const EntryKey: String): String;
