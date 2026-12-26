@@ -21,7 +21,7 @@ This guide covers releasing `audiophile_player`, maintaining Minisign 2.x releas
 `roomfir` depends on `audiophile-player-{core,dsp,output-win,capture,verify}` from crates.io:
 
 1. **Bump & release `audiophile_player`:**
-   - Update `[workspace.package].version` and `[workspace.dependencies]` versions in root `Cargo.toml`.
+   - Update `[workspace.package].version` and `[workspace.dependencies]` versions in root `Cargo.toml`, plus `drivers/ap-exclusive-acx/Cargo.toml` & `Cargo.lock` (verify with `cargo metadata --manifest-path drivers/ap-exclusive-acx/Cargo.toml --locked`).
    - Move `Unreleased` notes to `## vX.Y.Z` in `docs/WHATS_NEW.md` (keep the 2-sentence **"For listeners"** summary at the top).
    - Verify locally: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --release --workspace --locked`, and `cdp-check.js`.
    - Commit, push `main`, wait for CI green.
