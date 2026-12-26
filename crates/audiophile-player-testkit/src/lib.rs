@@ -192,6 +192,13 @@ fn walk_sorted(
         if out.len() >= cap {
             break;
         }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && (name.starts_with('.')
+                || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+                || name.eq_ignore_ascii_case("System Volume Information"))
+        {
+            continue;
+        }
         // Never follow symlinks or directory junctions.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;

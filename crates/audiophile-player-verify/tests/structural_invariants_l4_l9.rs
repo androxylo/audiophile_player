@@ -70,10 +70,26 @@ fn load_corpus_or_fixture_excerpt(
                 );
                 let take = ((f64::from(decoded.spec.sample_rate_hz) * seconds) as usize)
                     .min(decoded.audio.left.len());
+                let peak_in = |s: usize| {
+                    decoded.audio.left[s..s + take]
+                        .iter()
+                        .chain(&decoded.audio.right[s..s + take])
+                        .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+                };
+                let mut start = 0usize;
+                if peak_in(0) < 1e-3 && decoded.audio.left.len() > take * 2 {
+                    let mid = (decoded.audio.left.len() - take) / 2;
+                    if peak_in(mid) >= 1e-3 {
+                        start = mid;
+                    }
+                }
+                if peak_in(start) < 1e-6 {
+                    continue;
+                }
                 return (
                     decoded.spec,
-                    decoded.audio.left[..take].to_vec(),
-                    decoded.audio.right[..take].to_vec(),
+                    decoded.audio.left[start..start + take].to_vec(),
+                    decoded.audio.right[start..start + take].to_vec(),
                     seed,
                 );
             }
@@ -262,7 +278,7 @@ fn l5_gapless_equals_continuous_with_downsampler_integer_and_rational() {
         (44_100, 48_000, 19_333),  // 352.8k -> 48k (rational cross-family D10!)
     ];
 
-    for &(src_rate, out_rate, split_frame) in cases {
+    for &(src_rate, out_rate, raw_split_frame) in cases {
         let spec = StreamSpec {
             sample_rate_hz: src_rate,
             bits_per_sample: 24,
@@ -272,10 +288,14 @@ fn l5_gapless_equals_continuous_with_downsampler_integer_and_rational() {
             fix_l.len()
         } else {
             // 1.0 s rich multi-tone signal at 44.1 kHz
-            let len = 44_100;
-            assert!(split_frame < len);
-            len
+            44_100
         };
+        let split_frame = if src_rate == 96_000 {
+            ((raw_split_frame as u64 * n as u64) / 96_000).clamp(1, (n - 1) as u64) as usize
+        } else {
+            raw_split_frame
+        };
+        assert!(split_frame < n);
         let (src_l, src_r): (Vec<f64>, Vec<f64>) = if src_rate == 96_000 {
             (fix_l[..n].to_vec(), fix_r[..n].to_vec())
         } else {
@@ -715,8 +735,14 @@ fn l6_seam_after_30s_lookahead_equals_single_session() {
 #[test]
 fn l7_linearity_and_time_invariance_on_real_fixture() {
     let (spec, left, right, _seed) = load_corpus_or_fixture_excerpt("l7_linearity", 0.75);
+    // DR-1 restricts GaussHiresLp to Hi-Res (>= 88.2 kHz); use ShortLp for 1x corpus tracks.
+    let archetype = if spec.sample_rate_hz >= 88_200 {
+        FilterArchetype::GaussHiresLp
+    } else {
+        FilterArchetype::ShortLp
+    };
     let policy = UpsamplerPolicy {
-        filter_override: Some(FilterArchetype::GaussHiresLp),
+        filter_override: Some(archetype),
         ..UpsamplerPolicy::default()
     };
     let pipeline = AudioPipeline::new(policy).unwrap();
@@ -879,7 +905,12 @@ fn l9_determinism_same_seed_and_parallel_vs_sequential() {
     ir[0] = 0.85;
     ir[137] = 0.10;
     ir[4_096] = -0.04;
-    write_stereo_f32_wav(&tmp_ir, 384_000, &ir, &ir);
+    let target_rate = if spec.sample_rate_hz.is_multiple_of(44_100) {
+        352_800
+    } else {
+        384_000
+    };
+    write_stereo_f32_wav(&tmp_ir, target_rate, &ir, &ir);
 
     let policy = UpsamplerPolicy {
         filter_override: Some(FilterArchetype::ExtSharpLp),
