@@ -2,88 +2,468 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0d0f14">
   <title>Audiophile Player</title>
-  <link rel="stylesheet" href="/app.css">
-  <script type="module" src="/app.js"></script>
+  <link rel="icon" href="data:,">
+  <!-- "./" URLs resolve to /app.css and /app.js when served at "/", and also work from file:// (demo).
+       Classic deferred script (not type=module) so ?demo=1 also works from file://. -->
+  <link rel="stylesheet" href="./app.css">
+  <script src="./app.js" defer></script>
 </head>
 <body>
-  <header class="app-header">
-    <div class="title-group">
-      <h1>Audiophile Player</h1>
-      <span id="backend-label" class="subtitle">Zero Mixer</span>
+  <!-- Icon sprite (inline SVG is not affected by the img-src CSP). -->
+  <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4.2" height="14" rx="1.2"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 6.2v11.6a.9.9 0 0 0 1.4.74L15 12.74a.9.9 0 0 0 0-1.48L6.4 5.46A.9.9 0 0 0 5 6.2z"/><rect x="16.5" y="5" width="2.6" height="14" rx="1"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 6.2v11.6a.9.9 0 0 1-1.4.74L9 12.74a.9.9 0 0 1 0-1.48l8.6-5.8A.9.9 0 0 1 19 6.2z"/><rect x="4.9" y="5" width="2.6" height="14" rx="1"/></symbol>
+    <symbol id="i-shuffle" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M16 4h4v4M4 20 20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/></symbol>
+    <symbol id="i-inorder" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.6c.6 0 1.2.25 1.6.7L12 6h6.5A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 17.5V6.3a1 1 0 0 1 .76-.97l9-2.25A1 1 0 0 1 20 4.05V15.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="6.5" cy="17.5" r="2.8"/><circle cx="17.5" cy="15.5" r="2.8"/></symbol>
+    <symbol id="i-now" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2.6"/></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 4v16M10 4v16M15 5l4 14.5"/></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5"/></symbol>
+    <symbol id="i-device" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="14" r="3"/><circle cx="12" cy="7.3" r="1.2"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4M12 16.8h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.8 19.5h18.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4.5M12 17h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.8v2.6M12 18.6v2.6M21.2 12h-2.6M5.4 12H2.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8M18.5 18.5l-1.8-1.8M7.3 7.3 5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0zM12 16.5V21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="app">
+    <aside class="sidebar" aria-label="Main">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Audiophile<br>Player</span>
+      </div>
+      <nav class="side-nav" aria-label="Sections">
+        <button type="button" class="nav-btn" data-view="now"><svg class="ico"><use href="#i-now"/></svg><span>Now Playing</span></button>
+        <button type="button" class="nav-btn" data-view="library"><svg class="ico"><use href="#i-library"/></svg><span>Library</span></button>
+        <button type="button" class="nav-btn" data-view="sound"><svg class="ico"><use href="#i-sound"/></svg><span>Sound</span></button>
+        <button type="button" class="nav-btn" data-view="settings"><svg class="ico"><use href="#i-gear"/></svg><span>Settings</span><span class="nav-dot" data-update-dot hidden aria-label="Update available"></span></button>
+        <button type="button" class="nav-btn" data-view="about"><svg class="ico"><use href="#i-info"/></svg><span>About &amp; Help</span></button>
+      </nav>
+      <div class="side-foot">
+        <span class="conn-pill" data-conn="connecting"><span class="dot" aria-hidden="true"></span><span class="conn-text">Connecting…</span></span>
+      </div>
+    </aside>
+
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">Audiophile Player</span></div>
+      <span class="conn-pill" data-conn="connecting"><span class="dot" aria-hidden="true"></span><span class="conn-text">Connecting…</span></span>
+    </header>
+
+    <main id="main" class="main" tabindex="-1">
+      <div id="demo-ribbon" class="demo-ribbon" hidden>
+        <p>Preview mode — sample music, nothing is really playing. Features marked <span class="tag">Preview</span> need a server update.</p>
+        <label class="demo-switch">Try a situation:
+          <select id="demo-state">
+            <option value="normal">Everything normal</option>
+            <option value="waiting_for_dac">DAC off at startup (waiting)</option>
+            <option value="dac_lost">DAC unplugged while playing</option>
+            <option value="music_folder_missing">Music drive not connected</option>
+            <option value="update_available">Update available</option>
+            <option value="update_failed">Update that fails verification</option>
+            <option value="update_pkgmgr">Update (installed with Scoop)</option>
+            <option value="update_portable">Update (portable / headless copy)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="banner" class="banner" role="alert" hidden>
+        <svg class="ico" aria-hidden="true"><use href="#i-alert"/></svg>
+        <div class="banner-body">
+          <p id="banner-title" class="banner-title"></p>
+          <p id="banner-text" class="banner-text"></p>
+        </div>
+        <button id="banner-action" type="button" class="btn btn-sm" hidden></button>
+        <button id="banner-close" type="button" class="icon-btn" aria-label="Dismiss message"><svg class="ico"><use href="#i-close"/></svg></button>
+      </div>
+
+      <!-- Update banner (driven by status.update; hidden when the server has no updater). -->
+      <div id="update-banner" class="banner" data-tone="info" role="region" aria-labelledby="upd-title" hidden>
+        <svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>
+        <div class="banner-body">
+          <p id="upd-title" class="banner-title"></p>
+          <p id="upd-text" class="banner-text"></p>
+          <div id="upd-progress" class="pbar" role="progressbar" aria-labelledby="upd-title" aria-valuemin="0" aria-valuemax="100" hidden><span id="upd-fill"></span></div>
+          <p id="upd-cmd" class="cmd-line" hidden><code id="upd-cmd-text"></code><button id="upd-copy" type="button" class="btn btn-sm"><svg class="ico"><use href="#i-copy"/></svg><span>Copy</span></button></p>
+          <div class="banner-actions">
+            <button id="upd-primary" type="button" class="btn btn-sm primary" hidden></button>
+            <button id="upd-notes" type="button" class="btn btn-sm" hidden>What’s new</button>
+            <a id="upd-manual" class="btn btn-sm" href="https://github.com/androxylo/audiophile_player/releases/latest" target="_blank" rel="noopener noreferrer" hidden>Download manually</a>
+            <button id="upd-later" type="button" class="btn btn-sm" hidden>Later</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Engine state banner for sections other than Now Playing (waiting for DAC, restarting, …). -->
+      <div id="engine-banner" class="banner" data-tone="warn" role="status" hidden>
+        <svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg>
+        <div class="banner-body"><p id="engine-banner-title" class="banner-title"></p><p id="engine-banner-text" class="banner-text"></p></div>
+        <button id="engine-banner-btn" type="button" class="btn btn-sm">Details</button>
+      </div>
+
+      <!-- ============ NOW PLAYING ============ -->
+      <section id="view-now" class="view view-now" aria-labelledby="np-title" hidden>
+        <article id="engine-panel" class="card engine-panel" data-state="running" aria-labelledby="engine-title" hidden>
+          <div class="engine-visual" aria-hidden="true"><svg class="ico"><use href="#i-plug"/></svg><span class="engine-ring"></span></div>
+          <div class="engine-body">
+            <h2 id="engine-title" class="engine-title"></h2>
+            <p id="engine-text" class="engine-text"></p>
+            <p id="engine-meta" class="muted small" aria-live="off"></p>
+            <div class="row-actions">
+              <button id="engine-retry" type="button" class="btn primary"><svg class="ico"><use href="#i-refresh"/></svg><span>Check now</span></button>
+              <button id="engine-settings" type="button" class="btn"><svg class="ico"><use href="#i-gear"/></svg><span id="engine-settings-label">Choose another DAC</span></button>
+              <button type="button" class="help-btn" data-help="waiting"><svg class="ico"><use href="#i-help"/></svg><span>Why is it waiting?</span></button>
+            </div>
+          </div>
+        </article>
+        <div id="np-hero" class="np-hero">
+          <div id="np-art" class="art art-lg" aria-hidden="true">
+            <img id="np-art-img" alt="" hidden>
+            <span class="art-initials"></span>
+            <span class="art-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          </div>
+          <div class="np-info">
+            <span id="np-state" class="state-chip" data-state="idle">Idle</span>
+            <h1 id="np-title" class="np-title">Nothing playing</h1>
+            <p id="np-sub" class="np-sub">Pick something in your Library, or press Shuffle.</p>
+            <ul id="np-chips" class="chips" aria-label="Sound quality"></ul>
+
+            <div id="np-progress" class="progress" hidden>
+              <input id="seek" class="seek" type="range" min="0" max="100" step="1" value="0" aria-label="Position in track">
+              <div class="times"><span id="t-elapsed">0:00</span><span id="t-remaining">0:00</span></div>
+            </div>
+
+            <div class="transport" role="group" aria-label="Playback controls">
+              <button id="btn-prev" type="button" class="round-btn" aria-label="Previous track" title="Previous (P)"><svg class="ico"><use href="#i-prev"/></svg></button>
+              <button id="btn-play" type="button" class="round-btn play-btn" aria-label="Play" title="Play / Pause (Space)"><svg class="ico"><use href="#i-play"/></svg></button>
+              <button id="btn-next" type="button" class="round-btn" aria-label="Next track" title="Next (N)"><svg class="ico"><use href="#i-next"/></svg></button>
+            </div>
+
+            <div class="quick-start" role="group" aria-label="Start music">
+              <button id="btn-shuffle-active" type="button" class="btn"><svg class="ico"><use href="#i-shuffle"/></svg><span>Shuffle <span class="qs-folder">my music</span></span></button>
+              <button id="btn-order-active" type="button" class="btn"><svg class="ico"><use href="#i-inorder"/></svg><span>Play in order</span></button>
+            </div>
+            <div id="np-help" class="np-help">
+              <button type="button" class="help-btn" data-help="released"><svg class="ico"><use href="#i-help"/></svg><span>What happens when I pause?</span></button>
+            </div>
+            <p id="np-restart" class="notice" hidden>New settings will apply when this track ends.</p>
+          </div>
+        </div>
+
+        <div id="np-cards" class="grid-2">
+          <article class="card" aria-labelledby="path-h">
+            <header class="card-head"><h2 id="path-h">Sound path</h2><button type="button" class="help-btn" data-help="signal" aria-label="What does the sound path mean?"><svg class="ico"><use href="#i-help"/></svg><span>What does this mean?</span></button></header>
+            <ol id="signal-path" class="signal-path">
+              <li><span class="sp-label">Your file</span><span id="sp-src" class="sp-value">—</span></li>
+              <li><span class="sp-label">Processing</span><span id="sp-proc" class="sp-value">—</span></li>
+              <li><span class="sp-label">Sent to your DAC</span><span id="sp-out" class="sp-value">—</span></li>
+            </ol>
+          </article>
+
+          <article class="card" aria-labelledby="level-h">
+            <header class="card-head"><h2 id="level-h">Loudness headroom</h2><button type="button" class="help-btn" data-help="peak" aria-label="What does loudness headroom mean?"><svg class="ico"><use href="#i-help"/></svg><span>What does this mean?</span></button></header>
+            <div class="meter" aria-hidden="true"><div id="meter-fill" class="meter-fill"></div><div class="meter-scale"><span>-30 dB</span><span>-20</span><span>-10</span><span>0 dB</span></div></div>
+            <p id="level-text" class="muted">Shown while music is playing.</p>
+          </article>
+        </div>
+
+        <article id="queue-card" class="card" aria-labelledby="queue-h" hidden>
+          <header class="card-head"><h2 id="queue-h">Up next <span class="tag" data-preview hidden>Preview</span></h2><span id="queue-meta" class="muted small"></span></header>
+          <ol id="queue-list" class="track-list"></ol>
+        </article>
+      </section>
+
+      <!-- ============ LIBRARY ============ -->
+      <section id="view-library" class="view" aria-labelledby="lib-h" hidden>
+        <header class="view-head">
+          <h1 id="lib-h">Library</h1>
+          <div class="view-actions">
+            <button id="btn-lib-shuffle" type="button" class="btn primary"><svg class="ico"><use href="#i-shuffle"/></svg><span>Shuffle</span></button>
+            <button id="btn-lib-order" type="button" class="btn"><svg class="ico"><use href="#i-inorder"/></svg><span>Play in order</span></button>
+          </div>
+        </header>
+        <nav id="crumbs" class="crumbs" aria-label="Folder path"></nav>
+        <div class="search">
+          <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="lib-filter" type="search" placeholder="Filter this folder…" aria-label="Filter folders and tracks in this folder" autocomplete="off" spellcheck="false">
+        </div>
+        <p id="lib-summary" class="muted small" aria-live="polite"></p>
+        <div id="lib-state" class="empty" hidden>
+          <svg class="ico empty-ico" aria-hidden="true"><use href="#i-folder"/></svg>
+          <p id="lib-state-title" class="empty-title"></p>
+          <p id="lib-state-text" class="muted"></p>
+          <button id="lib-state-btn" type="button" class="btn" hidden></button>
+        </div>
+        <ul id="lib-list" class="lib-list" aria-labelledby="lib-h"></ul>
+        <button id="lib-more" type="button" class="btn btn-block" hidden>Show more</button>
+      </section>
+
+      <!-- ============ SOUND ============ -->
+      <section id="view-sound" class="view" aria-labelledby="sound-h" hidden>
+        <header class="view-head"><h1 id="sound-h">Sound</h1></header>
+        <p class="lead">How the player prepares your music before it reaches your DAC. The defaults are chosen automatically for each track — most people never need to change them.</p>
+        <div id="sound-grid" class="setting-grid"></div>
+        <p class="row-actions"><button id="btn-sound-settings" type="button" class="btn"><svg class="ico"><use href="#i-gear"/></svg><span>Change sound options in Settings</span></button></p>
+        <details class="card details">
+          <summary>Technical details for the current track</summary>
+          <dl class="kv"><dt>Decoder report</dt><dd id="tech-format" class="mono">—</dd><dt>Filter decision</dt><dd id="tech-decision" class="mono">—</dd><dt>Peak</dt><dd id="tech-peak" class="mono">—</dd><dt>Peak source</dt><dd id="tech-peak-src" class="mono">—</dd></dl>
+        </details>
+      </section>
+
+      <!-- ============ SETTINGS ============ -->
+      <section id="view-settings" class="view" aria-labelledby="set-h" hidden>
+        <header class="view-head"><h1 id="set-h">Settings</h1></header>
+        <p class="lead">Changes are saved on this PC. Some of them restart playback for a few seconds, and you’re asked first when that’s the case.</p>
+
+        <div class="grid-2">
+          <article class="card" aria-labelledby="dac-h">
+            <header class="card-head"><h2 id="dac-h">Your DAC now</h2><button type="button" class="help-btn" data-help="dac" aria-label="What is a DAC?"><svg class="ico"><use href="#i-help"/></svg><span>What is this?</span></button></header>
+            <p id="dac-name" class="big-value">—</p>
+            <p id="dac-access" class="muted"></p>
+            <dl id="dac-kv" class="kv"></dl>
+          </article>
+          <article class="card" aria-labelledby="health-h">
+            <header class="card-head"><h2 id="health-h">Playback health</h2><button type="button" class="help-btn" data-help="dropouts" aria-label="What does playback health mean?"><svg class="ico"><use href="#i-help"/></svg><span>What does this mean?</span></button></header>
+            <div id="health" class="health" data-level="unknown">
+              <span class="health-ico" aria-hidden="true"></span>
+              <div><p id="health-title" class="health-title">No report yet</p><p id="health-text" class="muted">A report appears after the first track finishes.</p></div>
+            </div>
+            <dl id="health-kv" class="kv"></dl>
+          </article>
+        </div>
+
+        <div id="settings-unavailable" class="empty" hidden>
+          <svg class="ico empty-ico" aria-hidden="true"><use href="#i-gear"/></svg>
+          <p class="empty-title">Settings can’t be changed from this page yet</p>
+          <p class="muted">This version of the player doesn’t support it. Update the player, or use “audiophile-player config set” in a terminal.</p>
+        </div>
+
+        <form id="settings-form" class="settings-form" novalidate hidden>
+          <div id="settings-errors" class="banner" role="alert" tabindex="-1" hidden>
+            <svg class="ico" aria-hidden="true"><use href="#i-alert"/></svg>
+            <div class="banner-body"><p class="banner-title">Please check the highlighted settings</p><ul id="settings-errors-list" class="err-list"></ul></div>
+          </div>
+          <p id="settings-locked-note" class="notice" hidden></p>
+
+          <article class="card" aria-labelledby="set-music-h">
+            <header class="card-head"><h2 id="set-music-h">Music <span class="tag" data-preview hidden>Preview</span></h2></header>
+            <div class="sfield" data-field="music_dir">
+              <label class="sfield-label" for="f-music_dir">Music folder <span class="apply-tag" data-apply-for="music_dir"></span></label>
+              <p class="sfield-help" id="h-music_dir">The folder with your FLAC files. Subfolders are included. Example: D:\Music</p>
+              <div class="input-row">
+                <input id="f-music_dir" name="music_dir" type="text" autocomplete="off" spellcheck="false" aria-describedby="h-music_dir m-music_dir" required>
+                <button id="btn-browse" type="button" class="btn"><svg class="ico"><use href="#i-folder"/></svg><span>Browse…</span></button>
+              </div>
+              <p class="sfield-msg" id="m-music_dir" aria-live="polite"></p>
+            </div>
+          </article>
+
+          <article class="card" aria-labelledby="set-dac-h">
+            <header class="card-head"><h2 id="set-dac-h">DAC (sound output) <span class="tag" data-preview hidden>Preview</span></h2>
+              <button id="btn-dev-refresh" type="button" class="btn btn-sm"><svg class="ico"><use href="#i-refresh"/></svg><span>Look again</span></button></header>
+            <fieldset class="sfield" data-field="device" aria-describedby="h-device m-device">
+              <legend class="sfield-label">Which DAC should the player use? <span class="apply-tag" data-apply-for="device"></span></legend>
+              <p class="sfield-help" id="h-device">Pick “Automatic” unless the player keeps choosing the wrong device. Devices that are switched off show as “Not connected”.</p>
+              <div id="f-device" class="radio-list"></div>
+              <p class="sfield-msg" id="m-device" aria-live="polite"></p>
+            </fieldset>
+          </article>
+
+          <article class="card" aria-labelledby="set-sound-h">
+            <header class="card-head"><h2 id="set-sound-h">Sound <span class="tag" data-preview hidden>Preview</span></h2></header>
+            <div class="sfield" data-field="ultimate">
+              <label class="switch-row"><input id="f-ultimate" name="ultimate" type="checkbox" aria-describedby="h-ultimate"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Ultimate mode <span class="apply-tag" data-apply-for="ultimate"></span></span></label>
+              <p class="sfield-help" id="h-ultimate">Measures each track ahead of time for the cleanest result. Uses more processor power; a track may take a moment longer to start.</p>
+            </div>
+            <div class="sfield" data-field="max_rate">
+              <label class="sfield-label" for="f-max_rate">Highest sample rate <span class="apply-tag" data-apply-for="max_rate"></span></label>
+              <p class="sfield-help" id="h-max_rate">“Automatic” sends the highest rate your DAC accepts. Lower it only if your DAC clicks or drops out at high rates.</p>
+              <select id="f-max_rate" name="max_rate" aria-describedby="h-max_rate"></select>
+            </div>
+            <details class="adv">
+              <summary>Advanced sound options</summary>
+              <div class="form-grid">
+                <div class="sfield" data-field="filter"><label class="sfield-label" for="f-filter">Upsampling filter <span class="apply-tag" data-apply-for="filter"></span></label><select id="f-filter" name="filter"></select></div>
+                <div class="sfield" data-field="shaper"><label class="sfield-label" for="f-shaper">Noise shaping <span class="apply-tag" data-apply-for="shaper"></span></label><select id="f-shaper" name="shaper"></select></div>
+                <div class="sfield" data-field="dac_bits"><label class="sfield-label" for="f-dac_bits">DAC bit depth <span class="apply-tag" data-apply-for="dac_bits"></span></label><select id="f-dac_bits" name="dac_bits"></select></div>
+                <div class="sfield" data-field="opt"><label class="sfield-label" for="f-opt">Performance profile <span class="apply-tag" data-apply-for="opt"></span></label><select id="f-opt" name="opt"></select></div>
+                <div class="sfield" data-field="output"><label class="sfield-label" for="f-output">Connection type <span class="apply-tag" data-apply-for="output"></span></label><select id="f-output" name="output"></select></div>
+              </div>
+              <p class="sfield-help">“Automatic” is the best choice for almost everyone. Use “What’s this?” on the Sound page to learn what each one does.</p>
+            </details>
+          </article>
+
+          <article class="card" aria-labelledby="set-net-h">
+            <header class="card-head"><h2 id="set-net-h">Other apps <span class="tag" data-preview hidden>Preview</span></h2><button type="button" class="help-btn" data-help="upnp" aria-label="What is network playback?"><svg class="ico"><use href="#i-help"/></svg><span>What’s this?</span></button></header>
+            <div class="sfield" data-field="upnp_enabled">
+              <label class="switch-row"><input id="f-upnp_enabled" name="upnp_enabled" type="checkbox" aria-describedby="h-upnp_enabled"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Network playback (UPnP) <span class="apply-tag" data-apply-for="upnp_enabled"></span></span></label>
+              <p class="sfield-help" id="h-upnp_enabled">Lets apps such as BubbleUPnP (Tidal) or foobar2000 on another computer send music to this player.</p>
+            </div>
+            <div class="sfield" data-field="upnp_name">
+              <label class="sfield-label" for="f-upnp_name">Player name on your network <span class="apply-tag" data-apply-for="upnp_name"></span></label>
+              <p class="sfield-help" id="h-upnp_name">The name you pick in BubbleUPnP or foobar2000. 1 to 64 characters.</p>
+              <input id="f-upnp_name" name="upnp_name" type="text" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="h-upnp_name m-upnp_name" required>
+              <p class="sfield-msg" id="m-upnp_name" aria-live="polite"></p>
+            </div>
+            <div class="sfield" data-field="capture_enabled">
+              <label class="switch-row"><input id="f-capture_enabled" name="capture_enabled" type="checkbox" aria-describedby="h-capture_enabled"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Tidal desktop app streaming <span class="apply-tag" data-apply-for="capture_enabled"></span></span></label>
+              <p class="sfield-help" id="h-capture_enabled">Plays the Tidal desktop app through this player. Needs the optional driver; harmless when it isn’t installed.</p>
+            </div>
+          </article>
+
+          <article class="card" aria-labelledby="set-start-h">
+            <header class="card-head"><h2 id="set-start-h">Startup and updates <span class="tag" data-preview hidden>Preview</span></h2></header>
+            <div class="sfield" data-field="autostart">
+              <label class="switch-row"><input id="f-autostart" name="autostart" type="checkbox" aria-describedby="h-autostart"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Start with Windows <span class="apply-tag" data-apply-for="autostart"></span></span></label>
+              <p class="sfield-help" id="h-autostart">Starts the player when you sign in, opens this page and starts playing.</p>
+            </div>
+            <div class="sfield" data-field="update_check">
+              <label class="switch-row"><input id="f-update_check" name="update_check" type="checkbox" aria-describedby="h-update_check"><span class="switch" aria-hidden="true"></span><span class="sfield-label">Check for updates once a day <span class="apply-tag" data-apply-for="update_check"></span></span></label>
+              <p class="sfield-help" id="h-update_check">Asks GitHub whether a new version exists. Nothing about you or your music is sent.</p>
+            </div>
+            <div class="upd-row">
+              <p id="upd-status" class="muted small" aria-live="polite"></p>
+              <button id="btn-upd-check" type="button" class="btn btn-sm"><svg class="ico"><use href="#i-refresh"/></svg><span>Check now</span></button>
+            </div>
+          </article>
+
+          <div id="settings-bar" class="apply-bar" role="region" aria-label="Unsaved settings" hidden>
+            <p id="settings-bar-text" class="apply-text"></p>
+            <div class="apply-actions">
+              <button id="btn-settings-discard" type="button" class="btn">Discard</button>
+              <button id="btn-settings-apply" type="submit" class="btn primary">Apply changes</button>
+            </div>
+          </div>
+        </form>
+
+        <article class="card" aria-labelledby="look-h">
+          <header class="card-head"><h2 id="look-h">Appearance</h2><span class="muted small">This browser only</span></header>
+          <div class="field">
+            <span class="field-label" id="theme-l">Theme</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="theme-l">
+              <button type="button" role="radio" data-theme-choice="auto">Automatic</button>
+              <button type="button" role="radio" data-theme-choice="light">Light</button>
+              <button type="button" role="radio" data-theme-choice="dark">Dark</button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label" id="accent-l">Accent colour</span>
+            <div class="swatches" role="radiogroup" aria-labelledby="accent-l">
+              <button type="button" role="radio" class="swatch" data-accent-choice="violet" aria-label="Violet"></button>
+              <button type="button" role="radio" class="swatch" data-accent-choice="ocean" aria-label="Ocean blue"></button>
+              <button type="button" role="radio" class="swatch" data-accent-choice="emerald" aria-label="Emerald green"></button>
+              <button type="button" role="radio" class="swatch" data-accent-choice="sunset" aria-label="Sunset orange"></button>
+              <button type="button" role="radio" class="swatch" data-accent-choice="rose" aria-label="Rose pink"></button>
+            </div>
+          </div>
+          <label class="switch-row"><input id="opt-tech" type="checkbox"><span class="switch" aria-hidden="true"></span><span>Show technical numbers (for enthusiasts)</span></label>
+        </article>
+      </section>
+
+      <!-- ============ ABOUT & HELP ============ -->
+      <section id="view-about" class="view" aria-labelledby="about-h" hidden>
+        <header class="view-head"><h1 id="about-h">About &amp; Help</h1></header>
+        <div class="grid-2">
+          <article class="card" aria-labelledby="ver-h">
+            <header class="card-head"><h2 id="ver-h">This player</h2></header>
+            <dl id="about-kv" class="kv"></dl>
+            <div class="row-actions">
+              <button id="btn-copy-diag" type="button" class="btn"><svg class="ico"><use href="#i-copy"/></svg><span>Copy diagnostics</span></button>
+              <a class="btn" href="https://github.com/androxylo/audiophile_player" target="_blank" rel="noopener noreferrer">User manual</a>
+            </div>
+          </article>
+          <article class="card" aria-labelledby="keys-h">
+            <header class="card-head"><h2 id="keys-h">Keyboard shortcuts</h2></header>
+            <dl class="kv keys">
+              <dt><kbd>Space</kbd></dt><dd>Play / pause</dd>
+              <dt><kbd>N</kbd> / <kbd>P</kbd></dt><dd>Next / previous track</dd>
+              <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Back / forward 10 seconds (Now Playing)</dd>
+              <dt><kbd>/</kbd></dt><dd>Filter the library</dd>
+              <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>Switch section</dd>
+            </dl>
+          </article>
+        </div>
+        <article class="card" aria-labelledby="glossary-h">
+          <header class="card-head"><h2 id="glossary-h">Words you may see</h2></header>
+          <div id="glossary" class="glossary"></div>
+        </article>
+        <article class="card" aria-labelledby="log-h">
+          <header class="card-head"><h2 id="log-h">Recent activity</h2><span class="muted small">Newest last</span></header>
+          <ol id="activity" class="activity"></ol>
+        </article>
+      </section>
+    </main>
+
+    <!-- Mini player (shown on every section except Now Playing). -->
+    <div id="mini" class="mini" hidden>
+      <button id="mini-open" type="button" class="mini-open" aria-label="Open Now Playing">
+        <span id="mini-art" class="art art-sm" aria-hidden="true"><span class="art-initials"></span></span>
+        <span class="mini-text"><span id="mini-title" class="mini-title">Nothing playing</span><span id="mini-sub" class="mini-sub"></span></span>
+      </button>
+      <div id="mini-bar" class="mini-bar" aria-hidden="true"><span id="mini-fill"></span></div>
+      <button id="mini-play" type="button" class="round-btn sm" aria-label="Play"><svg class="ico"><use href="#i-play"/></svg></button>
+      <button id="mini-next" type="button" class="round-btn sm ghost" aria-label="Next track"><svg class="ico"><use href="#i-next"/></svg></button>
     </div>
-    <a class="manual-link" href="https://github.com/androxylo/audiophile_player" target="_blank" rel="noopener noreferrer">Manual (GitHub)</a>
-  </header>
 
-  <main class="layout">
-    <div id="error-banner" class="error-banner" role="alert" hidden>
-      <span id="error-message"></span>
-      <button id="error-dismiss" type="button" class="btn-ghost" aria-label="Dismiss error">Dismiss</button>
-    </div>
+    <nav class="tabbar" aria-label="Sections">
+      <button type="button" class="tab-btn" data-view="now"><svg class="ico"><use href="#i-now"/></svg><span>Playing</span></button>
+      <button type="button" class="tab-btn" data-view="library"><svg class="ico"><use href="#i-library"/></svg><span>Library</span></button>
+      <button type="button" class="tab-btn" data-view="sound"><svg class="ico"><use href="#i-sound"/></svg><span>Sound</span></button>
+      <button type="button" class="tab-btn" data-view="settings"><svg class="ico"><use href="#i-gear"/></svg><span>Settings</span></button>
+      <button type="button" class="tab-btn" data-view="about"><svg class="ico"><use href="#i-info"/></svg><span>Help</span></button>
+    </nav>
+  </div>
 
-    <section class="card now-playing-card" aria-label="Now Playing">
-      <div class="now-playing-body" aria-live="polite" aria-atomic="true">
-        <div class="track-header">
-          <p id="track-title" class="track-title">Idle — DAC released</p>
-          <span id="status-badge" class="badge paused">Paused (DAC released)</span>
-        </div>
-        <p id="track-format" class="meta-line">DAC available to other exclusive players.</p>
-        <div id="progress-row" class="progress-row" hidden>
-          <input id="seek-slider" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek position">
-          <div class="progress-times mono">
-            <span id="time-elapsed">0:00</span>
-            <span id="time-duration">—</span>
-          </div>
-        </div>
-        <div class="meta-grid">
-          <div class="meta-item">
-            <span class="meta-label">DAC</span>
-            <span id="dac-name" class="meta-value">—</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">Mode</span>
-            <span id="mode-name" class="meta-value">Paused (DAC released)</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">Peak</span>
-            <span id="track-peak" class="meta-value mono">—</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-label">Peak Source</span>
-            <span id="peak-source" class="meta-value mono">—</span>
-          </div>
-        </div>
-        <p id="decision-report" class="decision mono" hidden></p>
-      </div>
-      <div class="transport" role="group" aria-label="Playback transport">
-        <button id="btn-play-random" type="button" class="btn primary">Play Folder (Random)</button>
-        <button id="btn-play-sequential" type="button" class="btn primary">Play Folder (In Order)</button>
-        <button id="btn-previous" type="button" class="btn">Previous</button>
-        <button id="btn-pause-resume" type="button" class="btn resume">Resume</button>
-        <button id="btn-next" type="button" class="btn">Next</button>
-      </div>
-      <p id="status-line" class="status-line">Connecting…</p>
-    </section>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <div id="sr-announce" class="sr-only" aria-live="polite"></div>
 
-    <section class="card browser-card" aria-labelledby="browser-heading">
-      <div class="section-head">
-        <h2 id="browser-heading">Library Folders</h2>
-        <button id="btn-play-folder" type="button" class="btn btn-sm primary">Play this folder</button>
-      </div>
-      <nav id="breadcrumbs" class="breadcrumbs" aria-label="Folder breadcrumb"></nav>
-      <p id="current-dir-display" class="dir-display mono"></p>
-      <div id="browser-error" class="inline-error" role="status" hidden></div>
-      <ul id="browser-list" class="browser-list" aria-label="Folders and FLAC files"></ul>
-    </section>
+  <dialog id="help-dialog" class="help-dialog" aria-labelledby="help-title">
+    <form method="dialog">
+      <header class="card-head"><h2 id="help-title">Help</h2><button type="submit" class="icon-btn" aria-label="Close"><svg class="ico"><use href="#i-close"/></svg></button></header>
+      <div id="help-body" class="help-body"></div>
+      <div class="form-actions"><button type="submit" class="btn primary">Got it</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog" class="help-dialog" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <header class="card-head"><h2 id="confirm-title"></h2></header>
+      <div id="confirm-body" class="help-body"></div>
+      <div id="confirm-actions" class="form-actions"></div>
+    </form>
+  </dialog>
 
-    <section class="card log-card" aria-labelledby="log-heading">
-      <div class="section-head">
-        <h2 id="log-heading">Recent Actions</h2>
-        <span class="subtitle">Latest 50</span>
+  <dialog id="folder-dialog" class="help-dialog folder-dialog" aria-labelledby="fp-title">
+    <form method="dialog">
+      <header class="card-head"><h2 id="fp-title">Choose your music folder</h2><button type="submit" value="cancel" class="icon-btn" aria-label="Close"><svg class="ico"><use href="#i-close"/></svg></button></header>
+      <div id="fp-roots" class="fp-roots" role="group" aria-label="Drives and common folders"></div>
+      <div class="fp-head">
+        <button id="fp-up" type="button" class="icon-btn" aria-label="Up one folder"><svg class="ico"><use href="#i-up"/></svg></button>
+        <p id="fp-path" class="fp-path mono"></p>
       </div>
-      <pre id="action-log" class="action-log"></pre>
-    </section>
-  </main>
+      <ul id="fp-list" class="fp-list" aria-label="Folders"></ul>
+      <p id="fp-status" class="muted small" aria-live="polite"></p>
+      <div class="form-actions">
+        <button id="fp-choose" type="button" class="btn primary">Use this folder</button>
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
