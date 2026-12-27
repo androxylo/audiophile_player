@@ -24,12 +24,15 @@ Prefer no installer? Download the **[portable zip](https://github.com/androxylo/
 
 | Channel | Command | Status |
 |---|---|---|
+| One-line install (prebuilt, per-user, no admin) | `irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 \| iex` | Available |
+| Build from source instead | `& ([scriptblock]::Create((irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1))) -Source` | Available |
 | `cargo-binstall` (prebuilt, win-x64) | `cargo binstall audiophile-player` | Available |
 | crates.io (build from source) | `cargo install audiophile-player --locked` (Rust 1.88+, MSVC Build Tools) | Available |
-| Source bootstrap (one line) | `$s = Join-Path $env:TEMP 'ap-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s` | Available |
-| Portable bootstrap (no compiler) | Same command with `-Binary` | Available |
 | winget | `winget install --id androxylo.AudiophilePlayer -e` | Coming soon |
 | Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Available |
+
+> **What the one-liner runs.** `irm … | iex` executes the `bootstrap.ps1` attached to the latest GitHub Release over HTTPS. That file is built by CI, never hand-edited after publishing, listed in the Minisign-signed `SHA256SUMS`, and covered by a GitHub build-provenance attestation. It installs to `%LOCALAPPDATA%\AudiophilePlayer` without admin rights, verifies the zip's SHA-256 before extracting (plus its Minisign 2.x signature if `minisign` 2.x is installed), and apart from a Start Menu shortcut only touches system state if you pass `-Firewall`. The SHA-256 file comes from the same release, so it proves integrity, not authorship—pass `-RequireSignature` or `-RequireAttestation` for authenticity. To read it first:
+> `irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile bootstrap.ps1; notepad bootstrap.ps1; gh attestation verify bootstrap.ps1 -R androxylo/audiophile_player; powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1`
 
 All installation paths and trade-offs: [Quick Start](docs/QUICK_START.md).
 </details>

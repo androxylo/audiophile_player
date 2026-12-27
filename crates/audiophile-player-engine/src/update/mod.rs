@@ -114,9 +114,7 @@ impl InstallKind {
             Self::Scoop => Some("scoop update audiophile-player"),
             Self::Winget => Some("winget upgrade --id androxylo.AudiophilePlayer --exact"),
             Self::Chocolatey => Some("choco upgrade audiophile-player"),
-            Self::Bootstrap => {
-                Some("powershell -ExecutionPolicy Bypass -File bootstrap.ps1 -Binary")
-            }
+            Self::Bootstrap => Some("powershell -ExecutionPolicy Bypass -File bootstrap.ps1"),
             Self::Cargo => Some("cargo binstall audiophile-player"),
             Self::Setup | Self::Portable => None,
         }

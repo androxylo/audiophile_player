@@ -2,7 +2,7 @@
 
 > Headless Windows 64-bit float 8fS (352.8/384 kHz) upsampling audio player with convolution room correction, noise-shaped quantization, WASAPI Exclusive (default) or WDM-KS output, UPnP renderer, and built-in stdio MCP server. Windows 10 (22H2) / 11 x64 runtime (offline CLI/MCP works everywhere).
 
-Install: Setup exe from GitHub Releases (recommended) or `bootstrap.ps1 -Binary` / `cargo binstall audiophile-player` / `cargo install audiophile-player --locked` (Rust 1.88+, MSVC toolchain). See [README.md#install](README.md#install) and [AGENTS.md](AGENTS.md).
+Install: Setup exe from GitHub Releases (recommended) or `bootstrap.ps1` (prebuilt default; `-Source` builds from source) / `cargo binstall audiophile-player` / `cargo install audiophile-player --locked` (Rust 1.88+, MSVC toolchain). See [README.md#install](README.md#install) and [AGENTS.md](AGENTS.md).
 
 ## Packages
 - [audiophile-player on crates.io](https://crates.io/crates/audiophile-player) ([docs.rs](https://docs.rs/audiophile-player)): the player binary

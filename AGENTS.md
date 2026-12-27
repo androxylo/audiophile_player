@@ -14,7 +14,9 @@ This file is the authoritative runbook for AI assistants helping a user install,
 
 1. **Default — verified pre-built binary** (no compiler toolchain, no admin prompt):
    ```powershell
-   $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Binary
+   irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 | iex
+   # or download and execute explicitly:
+   $s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s
    ```
    (Or download `audiophile-player-setup-win-x64.exe` for the interactive Setup installer.)
 2. **From crates.io / cargo-binstall:**
@@ -27,7 +29,7 @@ This file is the authoritative runbook for AI assistants helping a user install,
    The binary lands in `%USERPROFILE%\.cargo\bin` (usually already on `PATH`). Run `audiophile-player setup` to add a Start Menu shortcut and Private-only firewall rule. Optional: `cargo install audiophile-player-verify --locked` (installs `audiophile-player-null`, the loopback verifier).
 3. **Opt-in — build from source** (transparent, verifiable, 10–30 min):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -NonInteractive
+   powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -Source -NonInteractive
    ```
 4. **Verify the environment immediately** using machine-readable JSON:
    ```powershell

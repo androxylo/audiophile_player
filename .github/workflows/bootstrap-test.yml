@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/*.ps1'
+      - 'tests/bootstrap/*.ps1'
       - 'drivers/ap-exclusive-acx/scripts/*.ps1'
       - '.config/configuration.winget'
       - '.vsconfig'
@@ -20,6 +21,7 @@ on:
   pull_request:
     paths:
       - 'scripts/*.ps1'
+      - 'tests/bootstrap/*.ps1'
       - 'drivers/ap-exclusive-acx/scripts/*.ps1'
       - '.config/configuration.winget'
       - '.vsconfig'
@@ -65,6 +67,56 @@ jobs:
           }
           powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -NonInteractive
           if ($LASTEXITCODE -ne 0) { throw "bootstrap.ps1 -WhatIf failed with $LASTEXITCODE" }
+
+      - name: Bootstrap mode matrix (-WhatIf, both PowerShell editions)
+        shell: pwsh
+        run: |
+          foreach ($host_ in @('powershell', 'pwsh')) {
+            $out = & $host_ -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -NonInteractive 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch 'release zip') { throw "$host_ default is not binary mode:`n$out" }
+            $out = & $host_ -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -NonInteractive -Source 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch 'cargo build') { throw "$host_ -Source is not source mode:`n$out" }
+            $out = & $host_ -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -NonInteractive -Binary 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch 'default and can be omitted') { throw "$host_ -Binary alias broken:`n$out" }
+            & $host_ -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -Source -Binary *> $null
+            if ($LASTEXITCODE -ne 10) { throw "$host_ -Source -Binary should exit 10, got $LASTEXITCODE" }
+          }
+
+      - name: iex mode never kills the host
+        shell: pwsh
+        run: |
+          foreach ($host_ in @('powershell', 'pwsh')) {
+            $cmd = '& ([scriptblock]::Create((Get-Content -Raw scripts\bootstrap.ps1))) -Source -Binary; Write-Output (''HOST-ALIVE code='' + $LASTEXITCODE)'
+            $out = & $host_ -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | Out-String
+            if ($out -notmatch 'HOST-ALIVE code=10') { throw "$host_ iex trailer broken:`n$out" }
+          }
+
+      - name: Pester - bootstrap verification & fallback tests
+        shell: pwsh
+        run: |
+          $pester = Get-Module -ListAvailable Pester | Where-Object { $_.Version.Major -ge 5 } | Select-Object -First 1
+          if (-not $pester) {
+            Install-Module Pester -MinimumVersion 5.0.0 -Force -Scope CurrentUser -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.0.0 -Force
+          Invoke-Pester -Path tests/bootstrap -CI
+
+      - name: Real binary install + uninstall from latest published release (network)
+        shell: powershell
+        env:
+          AP_NO_UPDATE_CHECK: '1'
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'ap-bs'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -Dir $dir -NonInteractive -SkipAttestation
+          if ($LASTEXITCODE -ne 0) { throw "binary install failed: $LASTEXITCODE" }
+          $receipt = Get-Content -Raw (Join-Path $dir 'install-receipt.yaml')
+          if ($receipt -notmatch "install_kind: 'binary'") { throw "receipt not binary:`n$receipt" }
+          & (Join-Path $dir 'audiophile-player.exe') --version --json | ConvertFrom-Json | Out-Null
+          $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Audiophile Player.lnk'
+          if (-not (Test-Path $lnk)) { throw 'Start Menu shortcut missing' }
+          if (Get-NetFirewallRule -DisplayName 'Audiophile Player (bootstrap)' -ErrorAction SilentlyContinue) { throw 'firewall rule created without -Firewall' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -Dir $dir -Uninstall
+          if ((Test-Path $dir) -or (Test-Path $lnk)) { throw 'uninstall left files behind' }
 
       - name: Build release binary and run drift-guard + workspace tests
         shell: pwsh

@@ -8,14 +8,14 @@ This page takes you from a bare Windows PC to music playing, and then shows how 
 flowchart TB
     START(["🖥️ Windows 10 (22H2) / 11 x64<br/>+ USB DAC"]):::s
     START --> SETUP["⭐ Setup exe (recommended)<br/>Start menu · tray · firewall"]:::ok
-    START --> A1["1️⃣ Path A · paste one line<br/>(builds from source)"]:::a
+    START --> A1["1️⃣ Path A · paste one line<br/>(verified prebuilt, no admin)"]:::a
     START --> B["2️⃣ Path B · ask a free AI agent"]:::b
-    START --> A3["3️⃣ Path A3 · prebuilt binary<br/>(SHA-256 + attestation)"]:::w
+    START --> A3["3️⃣ Path A3 · build from source<br/>(bootstrap -Source)"]:::w
     START --> A5["📦 Path A5 · cargo install<br/>(crates.io, needs Rust)"]:::a
     A5 --> DOC
     B -->|"the agent runs the<br/>same installer"| BS
-    A1 --> BS["scripts/bootstrap.ps1"]:::s
-    A3 -->|"bootstrap -Binary<br/>or manual zip"| BS
+    A1 -->|"bootstrap (default)"| BS["scripts/bootstrap.ps1"]:::s
+    A3 -->|"bootstrap -Source<br/>or manual zip"| BS
     BS --> DOC["🩺 doctor"]:::s
     DOC --> CFG["⚙️ first run<br/>pick DAC · music folder"]:::s
     CFG --> RUN["▶️ playing<br/>icon · web page · UPnP"]:::ok
@@ -51,7 +51,7 @@ Starting with **v0.6.0**, releases ship `audiophile-player-setup-vX.Y.Z-win-x64.
    - **Uninstall:** Settings → Apps → Audiophile Player (or the Start Menu uninstaller). Your music folder, `%APPDATA%\audiophile-player`, and `%LOCALAPPDATA%\audiophile-player` are kept.
 
 > [!NOTE]
-> Prefer **no Setup exe**? The portable zip, `bootstrap.ps1` source build / `-Binary` path, and `cargo install audiophile-player --locked` below remain supported permanently.
+> Prefer **no Setup exe**? The portable zip, `bootstrap.ps1` (prebuilt binaries by default; `-Source` builds from source), and `cargo install audiophile-player --locked` below remain supported permanently.
 
 ---
 
@@ -86,57 +86,58 @@ Your music folder is **never written to**, by the installer, the player, the sca
 > [!NOTE]
 > Two similar names: **`AudiophilePlayer`** (under `%LOCALAPPDATA%`) is the program. **`audiophile-player`** (under `%APPDATA%` and `%LOCALAPPDATA%`) holds your settings and runtime files.
 
-### Trust model: why build from source?
+### Trust model: verified prebuilt default, or build from source
 
-Many people won't run an unsigned `.exe` from a stranger, and they're right not to. So by default the installer **never downloads a program from us**:
+`bootstrap.ps1` is plain readable PowerShell. By default it installs the verified prebuilt release zip with **no admin prompt**; pass `-Source` if you prefer compiling on your own PC:
 
-- 🧾 **Everything comes from sources you already trust:** WinGet (Microsoft) for Git and the Build Tools, rustup (the Rust project) for the compiler, and `git clone` of this public repository.
-- 🔍 **You can read every step.** `bootstrap.ps1` is about 300 lines of plain PowerShell. It prints each step before running it, and `-WhatIf` shows the plan without doing anything.
-- 🏗️ **The program is compiled on your PC** from the code you can see.
-- 📦 **Prebuilt binaries are opt-in** (`-Binary`). They're built by GitHub's CI from a public tag, and checked with SHA-256 plus a GitHub build attestation before anything is unpacked.
+- 📦 **Prebuilt binaries are the default** (`bootstrap.ps1`). They are built by GitHub's CI from a public tag and checked with SHA-256 (plus Minisign 2.x if installed, and GitHub build attestation if `gh` is signed in) before anything is unpacked. Pass `-RequireSignature` or `-RequireAttestation` to fail closed on missing verification tools.
+- 🔍 **You can read every step.** `bootstrap.ps1` prints each step before running it, and `-WhatIf` shows the plan without doing anything.
+- 🧾 **Opt-in source build (`-Source`):** compiles locally from this public repository using WinGet (Microsoft) for Git and Visual Studio Build Tools and `rustup` for Rust.
 
 ### What runs as administrator
 
 | Step | Admin prompt (UAC)? |
 |---|---|
-| WinGet installing **Visual Studio Build Tools** (and usually **Git**) | **Yes**: Windows asks you to approve. Only you can click it, never an AI agent |
-| WinGet installing rustup, cloning, compiling, creating shortcuts | No |
-| Prebuilt install (`-Binary`) | **No admin prompt at all** |
+| Prebuilt install (default) | **No admin prompt at all** (pass `-Firewall` only if you want the Private-only UPnP firewall rule added during install) |
+| Source build (`-Source`): WinGet installing **Visual Studio Build Tools** (and usually **Git**) | **Yes**: Windows asks you to approve. Only you can click it, never an AI agent |
+| Source build (`-Source`): WinGet installing rustup, cloning, compiling, creating shortcuts | No |
 | The player itself | No: it runs as your normal user |
 | The opt-in Tidal driver | Yes, and it's a separate, manual step ([details](GETTING_STARTED.md#desktop-app-exclusive-capture-opt-in)). The installer and the AI tools never touch it |
 
-If all three tools are already installed, a source install shows **no** admin prompt.
+If all three tools are already installed, a `-Source` install shows **no** admin prompt.
 
 ---
 
 ## Path A: do it yourself
 
-### A1. One line (recommended)
+### A1. One line (prebuilt default, no compiler, no admin prompt)
 
 Open **PowerShell** (Start → type `powershell` → Enter; it does **not** need to be "Run as administrator") and paste:
 
 ```powershell
-$s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s
+irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 | iex
 ```
 
-What happens next:
+To pass installer options under `irm … | iex`, wrap it in a scriptblock (for example, to build from source or add the UPnP firewall rule):
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1))) -Source
+```
+
+What happens next (default prebuilt path):
 
 ```mermaid
 flowchart LR
-    C["0 · checks<br/>x64 · free disk"]:::s --> P["1 · tools<br/>Git · rustup · C++ Build Tools<br/>(WinGet, only if missing)"]:::u
-    P --> G["2 · git clone<br/>into …\AudiophilePlayer\src"]:::s
-    G --> B["3 · cargo build<br/>--release"]:::s
-    B --> I["4 · copy exe to<br/>bin\vX.Y.Z + receipt"]:::s
-    I --> SC["5 · shortcuts<br/>Desktop + Start Menu"]:::s
-    SC --> D["6 · --version<br/>+ doctor"]:::ok
+    C["0 · checks<br/>x64 · 0.5 GB free"]:::s --> DL["1 · download<br/>release zip + SHA256SUMS"]:::s
+    DL --> V["2 · verify<br/>SHA-256 · Minisign 2.x · gh"]:::s
+    V --> I["3 · unpack to<br/>bin\vX.Y.Z + receipt"]:::s
+    I --> SC["4 · setup<br/>Start Menu shortcut"]:::s
+    SC --> D["5 · --version<br/>+ doctor"]:::ok
     classDef s fill:#d0ebff,stroke:#1c7ed6,color:#000
-    classDef u fill:#ffe3e3,stroke:#e03131,color:#000
     classDef ok fill:#d3f9d8,stroke:#2f9e44,color:#000
 ```
 
-<sub>Red step: may show a Windows admin prompt. Click **Yes**.</sub>
-
-When it finishes you'll see `[ok] Audiophile Player vX.Y.Z installed in …` followed by the `doctor` report. Continue with [First run](#first-run).
+When it finishes you'll see `[ok] Audiophile Player vX.Y.Z installed in …` followed by the `doctor` report. For phone UPnP apps, run `audiophile-player setup --firewall=yes` afterwards (or pass `-Firewall` during install). Continue with [First run](#first-run).
 
 > [!TIP]
 > If the `doctor` report lists a problem (no DAC found, music folder missing…), the install itself still succeeded. Those are settings, and [First run](#first-run) fixes them.
@@ -148,7 +149,8 @@ cd $HOME\Downloads
 irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile bootstrap.ps1
 notepad .\bootstrap.ps1                                                   # read it
 powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1 -WhatIf          # show the plan, change nothing
-powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1                  # build from source (default)
+powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1                  # prebuilt (default)
+powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1 -Source          # build from source instead
 ```
 
 `-ExecutionPolicy Bypass` applies to that one command only. It doesn't change your system policy.
@@ -158,13 +160,16 @@ powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1                  # buil
 | Option | What it does | Default |
 |---|---|---|
 | `-Dir <path>` | Install folder | `%LOCALAPPDATA%\AudiophilePlayer` |
-| `-Ref <name>` | Source mode: git branch or tag to build. `-Binary` mode: release tag to download | `main` (source) / latest release (`-Binary`) |
-| `-Binary` | Install the verified prebuilt zip instead of building | off |
+| `-Ref <name>` | Binary mode: release tag to download. `-Source` mode: git branch or tag to build | latest release (binary) / `main` (`-Source`) |
+| `-Source` | Opt-in: build from source instead of downloading the prebuilt zip (Git + Rust + MSVC via WinGet) | off |
+| `-Firewall` | Also create the Private-only inbound Windows Firewall rule for UPnP (triggers one UAC prompt) | off |
+| `-RequireSignature` | Fail closed (exit 40) unless `SHA256SUMS.minisig` verifies with Minisign ≥ 2.0 | off |
+| `-Binary` | Deprecated no-op (prebuilt binary is now the default) | off |
 | `-WhatIf` | Print the plan and exit without changing anything | off |
-| `-SkipShortcuts` | Don't create Desktop / Start Menu shortcuts | off |
+| `-SkipShortcuts` | Don't create the Start Menu shortcut | off |
 | `-RegisterMcp` | Also write `mcp-config.json` into the install folder, ready to paste into an AI agent's global MCP config ([details](#fast-track-register-the-server-with-your-agent)) | off |
 | `-NonInteractive` | Never prompt (used by AI agents) | off |
-| `-Uninstall` | Remove the program and shortcuts ([details](#uninstalling)) | — |
+| `-Uninstall` | Remove the program, shortcuts, and registered firewall rule ([details](#uninstalling)) | — |
 | `-Prune` | Delete old versions under `bin\`, keeping the newest 2 | — |
 
 **Installer exit codes** (useful for scripts and AI agents):
@@ -172,32 +177,29 @@ powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1                  # buil
 | Code | Meaning |
 |---|---|
 | `0` | Installed (read the `doctor` output for settings that still need attention) |
-| `10` | Prerequisites: not 64-bit Windows, not enough disk space, WinGet missing, or a WinGet install failed |
+| `10` | Prerequisites/args: not 64-bit Windows, not enough disk space, `-Source` + `-Binary` together, WinGet missing, or a WinGet install failed |
 | `20` | `git clone` / `git fetch` failed (network, proxy, or a wrong `-Ref`) |
 | `30` | Compile failed (`cargo build`) |
-| `40` | Prebuilt binary: no release found, assets missing, or **SHA-256 / attestation check failed** |
+| `40` | Prebuilt binary: no release found, assets missing, or **SHA-256 / Minisign / attestation check failed** |
 | `50` | Post-install check failed: the installed `audiophile-player.exe` is missing or won't start |
 
 See [Troubleshooting](#troubleshooting) for what to do with each.
 
-### A3. Prebuilt binary (no compiler, no admin prompt)
+### A3. Opt-in source build or manual zip download
 
-> [!IMPORTANT]
-> Prebuilt binaries are published with **some** release tags only, so the newest prebuilt can be **older than the newest source**. If you want the latest fixes, use A1.
-
-**Option 1: let the installer download and verify it.**
+**Option 1: build from source with `bootstrap.ps1 -Source`.**
 
 ```powershell
-$s = Join-Path $env:TEMP 'audiophile-player-bootstrap.ps1'; irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Binary
+& ([scriptblock]::Create((irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1))) -Source
 ```
 
-(or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1 -Binary` if you downloaded it as in A2).
+(or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1 -Source` if you downloaded it as in A2).
 
-The installer then:
-1. Asks GitHub for the latest release (or the tag given with `-Ref vX.Y.Z`).
-2. Downloads the app-only archive `audiophile-player-vX.Y.Z-win-x64.zip` (zero kernel `.sys` files) and `SHA256SUMS`, and **refuses to continue if the SHA-256 doesn't match** (exit 40).
-3. If the GitHub CLI (`gh`) is installed and signed in (`gh auth login`), also verifies the **build attestation**, proving the zip was built by this repository's CI from a public tag. If `gh` isn't installed or isn't signed in, it warns and relies on the SHA-256 check. Install `gh` with `winget install GitHub.cli` (then `gh auth login`) to enable the extra check.
-4. Unpacks into `%LOCALAPPDATA%\AudiophilePlayer\bin\vX.Y.Z\` (and updates the stable copy in `%LOCALAPPDATA%\AudiophilePlayer\`), next to any older version, creates the shortcuts and runs `doctor`.
+For the default prebuilt path (A1), the installer:
+1. Fetches the latest release (or the tag given with `-Ref vX.Y.Z`, falling back to direct `releases/latest/download/SHA256SUMS` if GitHub API rate-limits).
+2. Downloads `audiophile-player-vX.Y.Z-win-x64.zip` (zero kernel `.sys` files) and `SHA256SUMS`, and **refuses to continue if the SHA-256 doesn't match** (exit 40).
+3. Verifies `SHA256SUMS.minisig` automatically if **Minisign 2.x** is on `PATH` (older 0.x builds are skipped with a warning; pass `-RequireSignature` to require Minisign ≥ 2.0), and verifies the **GitHub build provenance attestation** if `gh` is installed and signed in (pass `-RequireAttestation` to require it).
+4. Unpacks into `%LOCALAPPDATA%\AudiophilePlayer\bin\vX.Y.Z\` (and updates the stable copy in `%LOCALAPPDATA%\AudiophilePlayer\`), runs `audiophile-player setup --shortcut=yes --firewall=no --yes` (Start Menu shortcut only, no UAC unless `-Firewall` is passed), and runs `doctor`.
 
 **Option 2: do it by hand.**
 
@@ -693,8 +695,8 @@ These are the files the repository ships:
 | **cargo-binstall** | `cargo binstall audiophile-player` |
 | **Scoop** | `scoop update audiophile-player` (quit the tray or run `audiophile-player stop` first) |
 | **winget** *(coming soon)* | `winget upgrade --id androxylo.AudiophilePlayer --exact` |
-| A1 / A2 (source) | Run the same one-liner (or `bootstrap.ps1`) again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
-| A3 (prebuilt via installer) | Run with `-Binary` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcuts switch to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
+| A1 / A2 (prebuilt default) | Run the same one-liner (`irm … \| iex`) or `bootstrap.ps1` again. The new version goes into its own `bin\vX.Y.Z\` folder **next to** the old one, and the shortcut switches to it. Old versions stay until you run `-Prune` (keeps the newest 2) |
+| A3 (source via `-Source`) | Run with `-Source` again. It fetches the newest source into `src\`, rebuilds, and installs it. Settings are kept |
 | A5 (crates.io) | `cargo install audiophile-player --locked --force` |
 | A4 (manual) | `git pull`, then `cargo build --release --locked --bin audiophile-player` |
 | An AI agent | Ask: "Update Audiophile Player following AGENTS.md." |
@@ -736,10 +738,10 @@ Your music folder was never touched.
 
 | Symptom | Cause and fix |
 |---|---|
-| Installer exit **10** | Not x64 Windows, under 5 GB free (0.5 GB for `-Binary`), WinGet missing, or a WinGet install failed. Free some space; install **App Installer** from the Microsoft Store to get WinGet; if a UAC prompt was declined, run again and approve it |
+| Installer exit **10** | Not x64 Windows, under 0.5 GB free (5 GB with `-Source`), `-Source` + `-Binary` passed together, WinGet missing, or a WinGet install failed. Free some space; install **App Installer** from the Microsoft Store to get WinGet; if a UAC prompt was declined, run again and approve it |
 | Installer exit **20** | `git` couldn't download. Check your internet/proxy and the `-Ref` name, then run again |
 | Installer exit **30** | Compile failed. Usually the C++ Build Tools are missing or half-installed: open **Visual Studio Installer** and make sure "Desktop development with C++" is installed, open a new PowerShell window, run again. `rustup show` should list a `…-pc-windows-msvc` toolchain |
-| Installer exit **40** | Prebuilt: no release with a zip, or the **SHA-256 / attestation check failed**. Don't work around a failed check: wait for a fixed release or build from source (drop `-Binary`) |
+| Installer exit **40** | Prebuilt: no release with a zip, or the **SHA-256 / Minisign / attestation check failed**. Don't work around a failed check: wait for a fixed release or build from source (`-Source`) |
 | Installer exit **50** | The installed program is missing or won't start. Antivirus quarantine is the usual cause: check its log, restore and allow `audiophile-player.exe`, then run again |
 | "running scripts is disabled on this system" | Execution policy. Use the one-liner (`irm … \| iex`), or `powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1`, which only affects that one command |
 | SmartScreen: "Windows protected your PC" | Unsigned release binary or Setup installer. Verify the checksum / Minisign 2.x signature ([SECURITY.md](../SECURITY.md)), then click **More info → Run anyway** (for a zip, run `Get-ChildItem <folder> -Recurse \| Unblock-File`). |
