@@ -136,6 +136,19 @@ Release binaries are **not Authenticode code-signed** (see [Verifying downloads]
 
 Each release ships `SHA256SUMS` and `SHA256SUMS.minisig` (post-quantum **SLH-DSA**, requires **minisign 2.x**). See full instructions and embedded rotation keys in [SECURITY.md](SECURITY.md#verifying-downloads).
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding in progress; releases before onboarding completes remain unsigned).
+
+| Role | Maintainer |
+|---|---|
+| Author / Committer | `androxylo` |
+| Reviewer | `androxylo` |
+| Approver | `androxylo` |
+
+- **Build & approval:** Release binaries are built exclusively by GitHub Actions on GitHub-hosted runners from public git tags; each signing request is manually approved by the approver. The optional ACX kernel driver (`drivers/ap-exclusive-acx`) is excluded from code signing.
+- **Privacy:** This program sends no telemetry or user data. The only outbound network request is an opt-out GitHub Releases update check (`--no-update-check` / `updates.check = false` / `AP_NO_UPDATE_CHECK=1`). See [SECURITY.md](SECURITY.md#code-signing-policy).
+
 ## Status and limits
 
 - **Works today:** local FLAC (random or sequential, gapless); UPnP AV renderer; exclusive capture of desktop streaming apps via the opt-in ACX driver; Normal and Ultimate modes; stereo room convolution; offline library scan; local Web UI with exact DSP telemetry; DACs from 44.1 to 384 kHz; `setup` / `doctor --fix` / `uninstall` / `licenses`; stdio MCP (25 tools).

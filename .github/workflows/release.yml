@@ -445,7 +445,7 @@ jobs:
             "",
             "- Windows may display **SmartScreen** (*""Windows protected your PC""*) because this build is not code-signed yet: click **More info -> Run anyway**.",
             "- On clean Windows 11 22H2+ PCs with **Smart App Control** turned on, unsigned installers may be blocked with no Run-anyway button (see [SECURITY.md](https://github.com/androxylo/audiophile_player/blob/$tag/SECURITY.md)).",
-            "- **Windows 11 on ARM:** runs via x64 emulation for WASAPI playback (the opt-in kernel driver is x64 only).",
+            "- **Platform:** Windows 10 (22H2) / 11 x64.",
             "- No kernel driver is bundled, and the Windows Firewall rule allows **Private** networks only.",
             "",
             "<details>",
@@ -561,9 +561,10 @@ jobs:
           audiophile-player
           audiophile-player-verify
 
-  # Automated Scoop bucket + winget PR updates after the first manual submission and setup.
-  # Enable by setting repo variable ENABLE_PACKAGE_PUBLISH=true and adding WINGET_PAT +
-  # SCOOP_BUCKET_TOKEN in the `packaging` GitHub environment (see docs/RELEASING.md).
+  # Automated winget PR updates after the first manual submission merges.
+  # Scoop is updated independently by Excavator in androxylo/scoop-bucket.
+  # Enable by setting repo variable ENABLE_PACKAGE_PUBLISH=true and adding WINGET_PAT
+  # in the `packaging` GitHub environment (see docs/RELEASING.md).
   publish-packages:
     needs: [build-and-test, publish-release]
     if: >-
@@ -578,46 +579,7 @@ jobs:
       contents: read
     env:
       VER: ${{ needs.build-and-test.outputs.version }}
-      TAG: ${{ needs.build-and-test.outputs.tag }}
-      REPO: ${{ github.repository }}
     steps:
-      - name: Download SHA256SUMS from the published release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir .
-
-      - name: Extract hashes
-        id: h
-        run: |
-          zip_hash=$(awk -v f="audiophile-player-v${VER}-win-x64.zip" '$2==f{print $1}' SHA256SUMS)
-          setup_hash=$(awk -v f="audiophile-player-setup-v${VER}-win-x64.exe" '$2==f{print $1}' SHA256SUMS)
-          [ -n "$zip_hash" ] && [ -n "$setup_hash" ] || { echo "hash missing"; exit 1; }
-          echo "zip=$zip_hash" >> "$GITHUB_OUTPUT"
-          echo "setup=$setup_hash" >> "$GITHUB_OUTPUT"
-
-      - name: Update Scoop bucket
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: androxylo/scoop-bucket
-          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
-          path: bucket
-
-      - name: Commit Scoop manifest
-        env:
-          ZIP_HASH: ${{ steps.h.outputs.zip }}
-        run: |
-          f=bucket/bucket/audiophile-player.json
-          jq --indent 4 --arg v "$VER" --arg h "$ZIP_HASH" '
-            .version = $v
-            | .architecture."64bit".url = "https://github.com/androxylo/audiophile_player/releases/download/v\($v)/audiophile-player-v\($v)-win-x64.zip"
-            | .architecture."64bit".hash = $h
-            | .architecture."64bit".extract_dir = "audiophile-player-v\($v)-win-x64"' "$f" | awk '{printf "%s\r\n", $0}' > "$f.tmp"
-          mv "$f.tmp" "$f"
-          cd bucket
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git diff --quiet || { git commit -am "audiophile-player: Update to version $VER"; git push; }
-
       - name: Install komac (pinned)
         run: cargo install komac --version 2.17.2 --locked
 

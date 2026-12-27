@@ -57,3 +57,16 @@ Release binaries are currently **not Authenticode code-signed**:
 - **Windows Defender SmartScreen** may show *"Windows protected your PC"* on manual downloads — verify the SHA-256/Minisign signature above, then click **More info → Run anyway**.
 - **Windows 11 Smart App Control (SAC):** On Windows 11 22H2+ installs where SAC is set to **On**, unsigned executables are blocked with no per-app bypass (including executables compiled from source). See [Windows warnings (unsigned app)](README.md#windows-warnings-unsigned-app).
 - In-app updates downloaded via WinHTTP do not carry Mark-of-the-Web, so SmartScreen does not prompt on silent upgrades (Windows UAC still prompts once for Setup installs).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding in progress; releases before onboarding completes remain unsigned).
+
+| Role | Maintainer |
+|---|---|
+| Author / Committer | `androxylo` |
+| Reviewer | `androxylo` |
+| Approver | `androxylo` |
+
+- **Build provenance:** Release binaries (`audiophile-player.exe` and Windows Setup) are built exclusively by GitHub Actions on GitHub-hosted runners from public git tags; each signing request is manually approved. The optional ACX kernel driver (`drivers/ap-exclusive-acx`) is never submitted for user-mode code signing.
+- **Privacy:** This program sends no telemetry or user data. The only outbound network request is the opt-out GitHub Releases update check (`updates.check = false` / `AP_NO_UPDATE_CHECK=1`).
