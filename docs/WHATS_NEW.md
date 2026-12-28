@@ -4,6 +4,10 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
+## Unreleased (v0.7.4)
+
+- **Microsoft Store (MSIX) support:** Added `InstallKind::Msix` detection (`GetCurrentPackageFullName` / `GetCurrentPackageFamilyName` + `package_family_name` in `doctor --json` and `--version --json`), disabled GitHub update polling and self-update/elevation helpers in Store builds (updates are delivered exclusively by Microsoft Store), made `setup`/`uninstall` no-op with Store guidance, routed tray startup control to `ms-settings:startupapps`, skipped `powershell.exe` / `cmd.exe` spawns in `doctor`/`diag` when packaged, and added [`PRIVACY.md`](../PRIVACY.md), `packaging/msix/AppxManifest.xml` (Private-only UPnP firewall rules, `AppExecutionAlias`, `StartupTask`), Store PNG logo assets, `scripts/build-msix.ps1`, and the `build-msix` CI artifact job.
+
 ## v0.7.3 (2026-12-28) — Binary-by-Default Bootstrap Installer
 
 - **Bootstrap installer (`scripts/bootstrap.ps1`):** Now installs the SHA-256-verified prebuilt release zip by default (no compiler, no admin prompt); pass `-Source` to opt into a source build (`-Binary` is still accepted with a deprecation warning). Wrapped in an `iex`-safe entrypoint (`irm .../bootstrap.ps1 | iex` never closes the caller's PowerShell window), added direct `SHA256SUMS` fallback when GitHub API rate-limits, added `minisign >= 2.0` version guard (avoids exit 40 on legacy minisign 0.x), switched post-install setup to `audiophile-player setup --firewall=no --yes` (Start Menu shortcut only — no Desktop shortcut; pass `-Firewall` to add the Private-only UPnP rule), added `-RequireSignature`, updated `InstallKind::Bootstrap` update command, and added Pester + CI coverage.

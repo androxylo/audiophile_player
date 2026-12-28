@@ -107,8 +107,14 @@ pub fn default_setup_plan(
     upnp_enabled: bool,
     opts: &SetupOptions,
 ) -> (bool, Option<bool>, bool) {
+    // MSIX / Microsoft Store packages declare Start Menu tile, AppExecutionAlias, StartupTask,
+    // and Private-only FirewallRules in AppxManifest.xml; never create shortcuts, HKCU Run keys,
+    // or elevate for firewall rules.
+    if kind == InstallKind::Msix {
+        return (false, None, false);
+    }
     let want_shortcut = opts.shortcut.unwrap_or(match kind {
-        InstallKind::Setup | InstallKind::Scoop => false,
+        InstallKind::Msix | InstallKind::Setup | InstallKind::Scoop => false,
         InstallKind::Portable
         | InstallKind::Bootstrap
         | InstallKind::Winget
@@ -199,6 +205,27 @@ pub fn run_licenses_cli(as_json: bool) -> Result<(), CliError> {
 /// Execute `audiophile-player setup`.
 pub fn run_setup_cli(opts: SetupOptions, config_path: Option<&Path>) -> Result<(), CliError> {
     let kind = detect_install_kind();
+    if kind == InstallKind::Msix {
+        let note = "Start Menu tile, audiophile-player CLI alias, Startup task, and Private-only UPnP firewall rules are managed automatically by the Microsoft Store package (no elevation needed). Manage Start with Windows in Settings > Apps > Startup.";
+        let actions = vec![JsonValue::obj(vec![
+            ("step", JsonValue::from("msix")),
+            ("ok", JsonValue::from(true)),
+            ("detail", JsonValue::from(note)),
+        ])];
+        if opts.as_json {
+            let out = JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.setup/1")),
+                ("ok", JsonValue::from(true)),
+                ("install_kind", JsonValue::from(kind.as_str())),
+                ("actions", JsonValue::Array(actions)),
+            ]);
+            println!("{}", out.to_pretty_string());
+        } else {
+            println!("Audiophile Player setup (msix):");
+            println!("  [OK  ] msix       {note}");
+        }
+        return Ok(());
+    }
     let exe = std::env::current_exe()
         .map_err(|e| CliError::general(format!("failed to locate current exe: {e}")))?;
     let resolved_exe = resolve_final_path(&exe);
@@ -378,6 +405,9 @@ pub fn run_setup_cli(opts: SetupOptions, config_path: Option<&Path>) -> Result<(
 
 /// Run the elevated firewall helper (`setup --firewall-helper ...` or `--firewall-remove-helper`).
 pub fn run_firewall_helper(exe: &Path, rule_name: &str, remove_only: bool, handoff: &Path) -> i32 {
+    if detect_install_kind() == InstallKind::Msix {
+        return 1;
+    }
     let res = apply_firewall_rule_direct(exe, rule_name, remove_only);
     let body = match &res {
         Ok(()) => JsonValue::obj(vec![("ok", JsonValue::from(true))]),
@@ -440,6 +470,37 @@ pub fn run_uninstall_cli(opts: UninstallOptions) -> Result<(), CliError> {
             }),
         ),
     ]));
+
+    if kind == InstallKind::Msix {
+        actions.push(JsonValue::obj(vec![
+            ("step", JsonValue::from("exe")),
+            ("ok", JsonValue::from(true)),
+            (
+                "detail",
+                JsonValue::from(
+                    "Uninstall via Windows Settings > Apps > Installed apps > Audiophile Player > Uninstall (note: uninstalling the Store app also removes its packaged settings).",
+                ),
+            ),
+        ]));
+        if opts.as_json {
+            let out = JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.uninstall/1")),
+                ("ok", JsonValue::from(true)),
+                ("install_kind", JsonValue::from(kind.as_str())),
+                ("purged", JsonValue::from(false)),
+                ("actions", JsonValue::Array(actions)),
+            ]);
+            println!("{}", out.to_pretty_string());
+        } else {
+            println!("Audiophile Player uninstall (msix):");
+            for a in &actions {
+                let step = a.get("step").and_then(JsonValue::as_str).unwrap_or("?");
+                let detail = a.get("detail").and_then(JsonValue::as_str).unwrap_or("");
+                println!("  [OK  ] {step:<11} {detail}");
+            }
+        }
+        return Ok(());
+    }
 
     // 2. If Inno Setup install and not --keep-exe, delegate to unins000.exe.
     if kind == InstallKind::Setup
@@ -546,6 +607,9 @@ pub fn run_uninstall_cli(opts: UninstallOptions) -> Result<(), CliError> {
 
     // 6. Executable removal or package-manager hint.
     let pm_hint = match kind {
+        InstallKind::Msix => {
+            Some("Settings > Apps > Installed apps > Audiophile Player > Uninstall")
+        }
         InstallKind::Scoop => Some("scoop uninstall audiophile-player"),
         InstallKind::Winget => Some("winget uninstall --id androxylo.AudiophilePlayer -e"),
         InstallKind::Chocolatey => Some("choco uninstall audiophile-player"),
@@ -807,6 +871,14 @@ mod tests {
         assert_eq!(
             default_setup_plan(InstallKind::Portable, true, &explicit),
             (false, Some(true), false)
+        );
+        assert_eq!(
+            default_setup_plan(InstallKind::Msix, true, &explicit),
+            (false, None, false)
+        );
+        assert_eq!(
+            default_setup_plan(InstallKind::Msix, true, &opts),
+            (false, None, false)
         );
     }
 

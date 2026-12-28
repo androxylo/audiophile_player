@@ -453,6 +453,9 @@ pub fn run_tray_autostart_cli(enable: bool) -> Result<(), CliError> {
 /// Read the raw command string from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AudiophilePlayer`.
 #[cfg(windows)]
 pub fn read_autostart_entry() -> Option<String> {
+    if crate::update::detect_install_kind() == crate::update::InstallKind::Msix {
+        return None;
+    }
     win32::reg_read_autostart()
 }
 
@@ -464,7 +467,7 @@ pub fn read_autostart_entry() -> Option<String> {
 /// Query whether the per-user Windows autostart entry (`HKCU\...\Run\AudiophilePlayer`) is set.
 #[cfg(windows)]
 pub fn is_autostart_enabled() -> bool {
-    win32::reg_read_autostart().is_some()
+    read_autostart_entry().is_some()
 }
 
 #[cfg(not(windows))]
@@ -475,6 +478,11 @@ pub fn is_autostart_enabled() -> bool {
 /// Enable or disable the per-user Windows autostart entry pointing to the current executable.
 #[cfg(windows)]
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), CliError> {
+    if crate::update::detect_install_kind() == crate::update::InstallKind::Msix {
+        return Err(CliError::general(
+            "In the Microsoft Store build, manage Start with Windows in Windows Settings -> Apps -> Startup (Audiophile Player).",
+        ));
+    }
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| CliError::general(format!("could not determine exe path: {e}")))?;
@@ -1459,6 +1467,21 @@ mod win32 {
         }
     }
 
+    fn open_uri_in_shell(uri: &str) {
+        let op = wide_z("open");
+        let target = wide_z(uri);
+        unsafe {
+            let _ = ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+            );
+        }
+    }
+
     fn open_ui_in_process(
         shared: &SharedControl,
         base_url: &str,
@@ -1711,7 +1734,8 @@ mod win32 {
 
         fn show_context_menu(&self, hwnd: *mut c_void) {
             let snap = self.shared.snapshot();
-            let autostart_on = reg_read_autostart().is_some();
+            let is_msix = crate::update::detect_install_kind() == crate::update::InstallKind::Msix;
+            let autostart_on = !is_msix && reg_read_autostart().is_some();
             let eng = self.shared.engine_status();
             let state = tray_menu_state_from_control(&snap, eng.as_ref(), autostart_on);
             self.update_tooltip(hwnd);
@@ -1723,7 +1747,11 @@ mod win32 {
             let l_open = wide_z("Open player");
             let l_toggle = wide_z(state.toggle_label);
             let l_next = wide_z("Next track");
-            let l_auto = wide_z("Start with Windows");
+            let l_auto = wide_z(if is_msix {
+                "Startup settings..."
+            } else {
+                "Start with Windows"
+            });
             let l_settings = wide_z(state.settings_label);
             let l_logs = wide_z("Show log folder");
             let l_quit = wide_z("Quit");
@@ -1733,12 +1761,13 @@ mod win32 {
                 let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PLAY, l_toggle.as_ptr());
                 let _ = AppendMenuW(menu, MF_STRING, IDM_NEXT, l_next.as_ptr());
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                let auto_flag = MF_STRING
-                    | if autostart_on {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
+                let auto_flag = if is_msix {
+                    MF_STRING
+                } else if autostart_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
                 let _ = AppendMenuW(menu, auto_flag, IDM_AUTOSTART, l_auto.as_ptr());
                 let settings_flag = if state.settings_enabled {
                     MF_STRING
@@ -1801,12 +1830,17 @@ mod win32 {
                 }
                 IDM_NEXT => self.shared.submit_command(ControlCommand::Next),
                 IDM_AUTOSTART => {
-                    let enable = reg_read_autostart().is_none();
-                    if let Err(err) = super::set_autostart_enabled(enable) {
-                        if let Some(ref lp) = self.log_path {
-                            let _ = append_log_line(lp, &format!("[tray error] {}", err.message));
+                    if is_msix {
+                        open_uri_in_shell("ms-settings:startupapps");
+                    } else {
+                        let enable = reg_read_autostart().is_none();
+                        if let Err(err) = super::set_autostart_enabled(enable) {
+                            if let Some(ref lp) = self.log_path {
+                                let _ =
+                                    append_log_line(lp, &format!("[tray error] {}", err.message));
+                            }
+                            show_error_dialog(&err, self.log_path.as_deref());
                         }
-                        show_error_dialog(&err, self.log_path.as_deref());
                     }
                 }
                 IDM_OPEN_LOGS => {

@@ -87,6 +87,7 @@ impl fmt::Display for Version {
 /// Distribution install kind governing whether one-click in-place upgrades are allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
+    Msix,
     Setup,
     Portable,
     Bootstrap,
@@ -99,6 +100,7 @@ pub enum InstallKind {
 impl InstallKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Msix => "msix",
             Self::Setup => "setup",
             Self::Portable => "portable",
             Self::Bootstrap => "bootstrap",
@@ -111,6 +113,7 @@ impl InstallKind {
 
     pub const fn update_command(self) -> Option<&'static str> {
         match self {
+            Self::Msix => Some("Microsoft Store > Library > Get updates"),
             Self::Scoop => Some("scoop update audiophile-player"),
             Self::Winget => Some("winget upgrade --id androxylo.AudiophilePlayer --exact"),
             Self::Chocolatey => Some("choco upgrade audiophile-player"),
@@ -123,6 +126,86 @@ impl InstallKind {
     pub const fn is_package_manager(self) -> bool {
         self.update_command().is_some()
     }
+}
+
+/// Pure testable MSIX-first install-kind detector.
+pub fn detect_install_kind_with_msix(
+    is_msix: bool,
+    exe: Option<&Path>,
+    setup_install_location: Option<&Path>,
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    chocolatey_install: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> InstallKind {
+    if is_msix {
+        return InstallKind::Msix;
+    }
+    detect_install_kind_with_markers(
+        exe,
+        setup_install_location,
+        local_app_data,
+        user_profile,
+        chocolatey_install,
+        is_file,
+    )
+}
+
+/// Returns `true` when the current process is running inside an MSIX / Microsoft Store package.
+#[cfg(windows)]
+pub fn is_packaged_msix() -> bool {
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(
+            package_full_name_length: *mut u32,
+            package_full_name: *mut u16,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    rc == ERROR_SUCCESS || rc == ERROR_INSUFFICIENT_BUFFER
+}
+
+#[cfg(not(windows))]
+pub fn is_packaged_msix() -> bool {
+    false
+}
+
+/// Returns the MSIX Package Family Name (PFN) when packaged (e.g. `Androxylo.AudiophilePlayer_...`),
+/// or `None` for unpackaged builds.
+#[cfg(windows)]
+pub fn current_package_family_name() -> Option<String> {
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFamilyName(
+            package_family_name_length: *mut u32,
+            package_family_name: *mut u16,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    let rc = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
+    if rc != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let rc2 = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+    if rc2 != ERROR_SUCCESS {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    let pfn = String::from_utf16_lossy(&buf);
+    if pfn.is_empty() { None } else { Some(pfn) }
+}
+
+#[cfg(not(windows))]
+pub fn current_package_family_name() -> Option<String> {
+    None
 }
 
 /// Pure testable install-kind detector matching `ap-10 §5a` and Deep Review 3 `ap-distribution`.
@@ -239,6 +322,9 @@ pub fn detect_install_kind_with_markers(
 
 /// Detect the running executable's [`InstallKind`].
 pub fn detect_install_kind() -> InstallKind {
+    if is_packaged_msix() {
+        return InstallKind::Msix;
+    }
     let exe = std::env::current_exe().ok();
     let setup_loc = read_hklm_setup_install_location();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -623,7 +709,7 @@ impl UpdateManager {
             .map(UpdateStateFile::load)
             .unwrap_or_default();
         let install_kind = detect_install_kind();
-        let env_disabled = is_env_disabled();
+        let env_disabled = is_env_disabled() || install_kind == InstallKind::Msix;
         let mut inner = UpdateInner {
             state: "idle".to_string(),
             current: Version::current(),
@@ -1317,6 +1403,40 @@ impl UpdateManager {
 pub fn run_update_cli(install: bool, as_json: bool) -> Result<(), crate::exit_codes::CliError> {
     use crate::exit_codes::CliError;
     use crate::lifecycle::{RunStateFile, api_v1_request, is_pid_alive};
+
+    // Microsoft Store (MSIX) builds must never poll GitHub or self-update; the Store owns updates.
+    if detect_install_kind() == InstallKind::Msix {
+        let cur = Version::current();
+        let cmd = InstallKind::Msix.update_command().unwrap_or_default();
+        if install {
+            return Err(CliError::general(format!(
+                "Updates for the Microsoft Store build are managed by Microsoft Store (open {cmd})."
+            )));
+        }
+        if as_json {
+            let doc = JsonValue::obj(vec![
+                ("schema", JsonValue::from("ap.update/1")),
+                ("state", JsonValue::from("disabled")),
+                ("current", JsonValue::from(cur.to_string())),
+                ("latest", JsonValue::Null),
+                ("install_kind", JsonValue::from(InstallKind::Msix.as_str())),
+                ("release_url", JsonValue::Null),
+                ("releases_url", JsonValue::from(RELEASES_URL)),
+                ("progress", JsonValue::Null),
+                ("error_code", JsonValue::Null),
+                ("last_check_unix_s", JsonValue::Null),
+                ("dismissed", JsonValue::Null),
+                ("command", JsonValue::from(cmd)),
+                ("check_enabled", JsonValue::from(false)),
+            ]);
+            println!("{}", doc.to_pretty_string());
+        } else {
+            println!(
+                "Audiophile Player v{cur} (Microsoft Store): updates are managed by Microsoft Store (open {cmd})."
+            );
+        }
+        return Ok(());
+    }
 
     // If a player instance is running, delegate through its authenticated localhost API so
     // background state, session handoff, and graceful shutdown stay coordinated.

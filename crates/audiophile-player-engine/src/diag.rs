@@ -38,27 +38,31 @@ use crate::exit_codes::CliError;
 /// Render `--version --json` (`schema: "ap.version/1"`).
 pub fn version_json() -> JsonValue {
     let install_kind = detect_install_kind();
-    JsonValue::obj(vec![
+    let mut fields = vec![
         ("schema", JsonValue::from("ap.version/1")),
         ("version", JsonValue::from(env!("CARGO_PKG_VERSION"))),
         ("git_commit", JsonValue::from(env!("AP_GIT_COMMIT"))),
         ("build_date", JsonValue::from(env!("AP_BUILD_DATE"))),
         ("install_kind", JsonValue::from(install_kind)),
-        ("license", JsonValue::from("GPL-3.0-or-later")),
-        (
-            "features",
-            JsonValue::Array(vec![
-                JsonValue::from("wasapi-exclusive"),
-                JsonValue::from("wdm-ks-wavert"),
-                JsonValue::from("8fs-f64-dsp"),
-                JsonValue::from("rew-upols-convolution"),
-                JsonValue::from("upnp-av-renderer"),
-                JsonValue::from("ultimate-mode"),
-                JsonValue::from("filterdb-schema-2"),
-                JsonValue::from("stdio-mcp"),
-            ]),
-        ),
-    ])
+    ];
+    if let Some(pfn) = crate::update::current_package_family_name() {
+        fields.push(("package_family_name", JsonValue::from(pfn)));
+    }
+    fields.push(("license", JsonValue::from("GPL-3.0-or-later")));
+    fields.push((
+        "features",
+        JsonValue::Array(vec![
+            JsonValue::from("wasapi-exclusive"),
+            JsonValue::from("wdm-ks-wavert"),
+            JsonValue::from("8fs-f64-dsp"),
+            JsonValue::from("rew-upols-convolution"),
+            JsonValue::from("upnp-av-renderer"),
+            JsonValue::from("ultimate-mode"),
+            JsonValue::from("filterdb-schema-2"),
+            JsonValue::from("stdio-mcp"),
+        ]),
+    ));
+    JsonValue::obj(fields)
 }
 
 /// Strip Windows extended-length prefix (`\\?\`) so canonical paths match Win32 firewall strings.
@@ -142,6 +146,10 @@ pub(crate) fn public_network_warning_from_profiles(profiles: &[String]) -> Optio
 
 #[cfg(windows)]
 pub(crate) fn detect_public_network_warning() -> Option<String> {
+    // Microsoft Store (MSIX) builds avoid spawning powershell.exe at runtime.
+    if crate::update::detect_install_kind() == crate::update::InstallKind::Msix {
+        return None;
+    }
     let mut cmd = Command::new("powershell");
     cmd.args([
         "-NoProfile",
@@ -1071,67 +1079,89 @@ pub fn doctor_report_json(config_path: Option<&Path>) -> (JsonValue, bool) {
 
     // 8. Windows network profile, Private-only firewall rule, and tray autostart (read-only).
     let install_kind = detect_install_kind();
+    let package_family_name = crate::update::current_package_family_name();
     let cur_exe = std::env::current_exe().ok();
-    #[cfg(windows)]
-    {
-        let upnp_enabled = loaded_cfg
-            .as_ref()
-            .ok()
-            .is_none_or(|c| c.config.upnp.enabled);
-        match query_windows_network_and_firewall() {
-            WindowsNetQuery::Ok { profiles, rules } => {
-                checks.push(evaluate_network_profiles(&profiles));
-                if let Some(ref exe) = cur_exe {
-                    checks.push(evaluate_firewall_rules(
-                        &rules,
-                        exe,
-                        install_kind,
-                        upnp_enabled,
+    if install_kind == "msix" {
+        // Store / MSIX builds declare Private-only UPnP firewall rules and StartupTask in
+        // AppxManifest.xml and never spawn powershell.exe.
+        checks.push(DoctorCheck::pass(
+            "network_profile",
+            "managed by Windows (MSIX package; set your home network to Private in Windows Settings -> Network & internet for phone UPnP discovery)",
+        ));
+        checks.push(DoctorCheck::pass(
+            "firewall_rule",
+            "managed by MSIX manifest (Private-only inbound TCP 49152-49250 and UDP 1900; no manual rule needed)",
+        ));
+        checks.push(DoctorCheck::pass(
+            "tray_autostart",
+            "managed by Windows Settings -> Apps -> Startup (MSIX StartupTask: AudiophilePlayerTray)",
+        ));
+    } else {
+        #[cfg(windows)]
+        {
+            let upnp_enabled = loaded_cfg
+                .as_ref()
+                .ok()
+                .is_none_or(|c| c.config.upnp.enabled);
+            match query_windows_network_and_firewall() {
+                WindowsNetQuery::Ok { profiles, rules } => {
+                    checks.push(evaluate_network_profiles(&profiles));
+                    if let Some(ref exe) = cur_exe {
+                        checks.push(evaluate_firewall_rules(
+                            &rules,
+                            exe,
+                            install_kind,
+                            upnp_enabled,
+                        ));
+                    }
+                }
+                WindowsNetQuery::TimedOut => {
+                    checks.push(DoctorCheck::fail(
+                        "network_profile",
+                        "warn",
+                        format!(
+                            "query timed out after {} s",
+                            DOCTOR_POWERSHELL_TIMEOUT.as_secs()
+                        ),
+                        "Windows network profile query (PowerShell/WMI) timed out",
+                        "Check Windows Management Instrumentation (Winmgmt) health and retry `audiophile-player doctor`",
+                    ));
+                    checks.push(DoctorCheck::fail(
+                        "firewall_rule",
+                        "warn",
+                        format!(
+                            "query timed out after {} s",
+                            DOCTOR_POWERSHELL_TIMEOUT.as_secs()
+                        ),
+                        "Windows firewall rule query (PowerShell/WMI) timed out",
+                        "Check Windows Firewall / WMI health and retry `audiophile-player doctor`",
                     ));
                 }
             }
-            WindowsNetQuery::TimedOut => {
-                checks.push(DoctorCheck::fail(
-                    "network_profile",
-                    "warn",
-                    format!(
-                        "query timed out after {} s",
-                        DOCTOR_POWERSHELL_TIMEOUT.as_secs()
-                    ),
-                    "Windows network profile query (PowerShell/WMI) timed out",
-                    "Check Windows Management Instrumentation (Winmgmt) health and retry `audiophile-player doctor`",
-                ));
-                checks.push(DoctorCheck::fail(
-                    "firewall_rule",
-                    "warn",
-                    format!(
-                        "query timed out after {} s",
-                        DOCTOR_POWERSHELL_TIMEOUT.as_secs()
-                    ),
-                    "Windows firewall rule query (PowerShell/WMI) timed out",
-                    "Check Windows Firewall / WMI health and retry `audiophile-player doctor`",
-                ));
-            }
         }
+        let autostart_entry = crate::tray::read_autostart_entry();
+        checks.push(evaluate_autostart_status(
+            autostart_entry.as_deref(),
+            cur_exe.as_deref(),
+            |p| p.is_file(),
+        ));
     }
-    let autostart_entry = crate::tray::read_autostart_entry();
-    checks.push(evaluate_autostart_status(
-        autostart_entry.as_deref(),
-        cur_exe.as_deref(),
-        |p| p.is_file(),
-    ));
 
     let has_errors = checks.iter().any(|c| !c.ok && c.severity == "error");
-    let report = JsonValue::obj(vec![
+    let mut report_fields = vec![
         ("schema", JsonValue::from("ap.doctor/1")),
         ("ok", JsonValue::from(!has_errors)),
         ("version", JsonValue::from(env!("CARGO_PKG_VERSION"))),
         ("install_kind", JsonValue::from(install_kind)),
-        (
-            "checks",
-            JsonValue::Array(checks.iter().map(DoctorCheck::to_json).collect()),
-        ),
-    ]);
+    ];
+    if let Some(pfn) = package_family_name {
+        report_fields.push(("package_family_name", JsonValue::from(pfn)));
+    }
+    report_fields.push((
+        "checks",
+        JsonValue::Array(checks.iter().map(DoctorCheck::to_json).collect()),
+    ));
+    let report = JsonValue::obj(report_fields);
     (report, !has_errors)
 }
 
@@ -1199,11 +1229,23 @@ pub fn run_doctor_cli(config_path: Option<&Path>, as_json: bool) -> Result<(), C
     if as_json {
         println!("{}", report.to_pretty_string());
     } else if let Some(checks) = report.get("checks").and_then(JsonValue::as_array) {
-        println!(
-            "Audiophile Player Doctor v{} ({}):",
-            env!("CARGO_PKG_VERSION"),
-            detect_install_kind()
-        );
+        if let Some(pfn) = report
+            .get("package_family_name")
+            .and_then(JsonValue::as_str)
+        {
+            println!(
+                "Audiophile Player Doctor v{} ({}, {}):",
+                env!("CARGO_PKG_VERSION"),
+                detect_install_kind(),
+                pfn
+            );
+        } else {
+            println!(
+                "Audiophile Player Doctor v{} ({}):",
+                env!("CARGO_PKG_VERSION"),
+                detect_install_kind()
+            );
+        }
         for c in checks {
             let id = c.get("id").and_then(JsonValue::as_str).unwrap_or("?");
             let ok = c.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);

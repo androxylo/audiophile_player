@@ -30,6 +30,7 @@ Prefer no installer? Download the **[portable zip](https://github.com/androxylo/
 | crates.io (build from source) | `cargo install audiophile-player --locked` (Rust 1.88+, MSVC Build Tools) | Available |
 | winget | `winget install --id androxylo.AudiophilePlayer -e` | Coming soon |
 | Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Available |
+| Microsoft Store | `winget install 9PHQJ6KJL52F -s msstore` | Coming soon |
 
 > **What the one-liner runs.** `irm … | iex` executes the `bootstrap.ps1` attached to the latest GitHub Release over HTTPS. That file is built by CI, never hand-edited after publishing, listed in the Minisign-signed `SHA256SUMS`, and covered by a GitHub build-provenance attestation. It installs to `%LOCALAPPDATA%\AudiophilePlayer` without admin rights, verifies the zip's SHA-256 before extracting (plus its Minisign 2.x signature if `minisign` 2.x is installed), and apart from a Start Menu shortcut only touches system state if you pass `-Firewall`. The SHA-256 file comes from the same release, so it proves integrity, not authorship—pass `-RequireSignature` or `-RequireAttestation` for authenticity. To read it first:
 > `irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1 -OutFile bootstrap.ps1; notepad bootstrap.ps1; gh attestation verify bootstrap.ps1 -R androxylo/audiophile_player; powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1`
@@ -163,7 +164,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## Documentation
 
-[Quick Start](docs/QUICK_START.md) · [Getting Started](docs/GETTING_STARTED.md) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) · [What's new](docs/WHATS_NEW.md) · [Security & Signing](SECURITY.md)
+[Quick Start](docs/QUICK_START.md) · [Getting Started](docs/GETTING_STARTED.md) · [Ultimate Mode](docs/ULTIMATE_MODE.md) · [Sound Engine](docs/SOUND_ENGINE.md) · [Filter Preferences](docs/FILTER_PREFERENCES.md) · [CLI Reference](docs/CLI.md) · [What's new](docs/WHATS_NEW.md) · [Security & Signing](SECURITY.md) · [Privacy](PRIVACY.md)
 
 For AI assistants: [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt). Maintainers: [docs/RELEASING.md](docs/RELEASING.md) · [packaging/README.md](packaging/README.md).
 

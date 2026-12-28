@@ -709,6 +709,8 @@ Your `config.toml`, `my-filters.yaml`, and scan database are never touched by up
 
 **Windows Setup:** Open **Settings → Apps → Installed apps → Audiophile Player → Uninstall** (or use the Start Menu uninstaller). It stops the player, removes the program in `C:\Program Files\Audiophile Player\`, shortcuts, autostart entry, and Private-only firewall rule. Your music folder, settings (`%APPDATA%\audiophile-player\`), and logs (`%LOCALAPPDATA%\audiophile-player\`) are kept.
 
+**Microsoft Store (MSIX) notes:** Store installs redirect settings and logs into `%LOCALAPPDATA%\Packages\Androxylo.AudiophilePlayer_s88knvrjk8maw\LocalCache\Roaming\audiophile-player\` (and `LocalCache\Local\audiophile-player\`), so **uninstalling the Store app removes those packaged settings**. Updates and startup toggles are managed by Microsoft Store and **Settings → Apps → Startup**. The static manifest firewall rule covers UPnP ports TCP `49152–49250` and UDP `1900` on Private networks; a custom `upnp.port` outside that range is not covered. Do not run the Store build and the standalone Setup build at the same time.
+
 **Bootstrap / no-Setup install (`%LOCALAPPDATA%\AudiophilePlayer`):**
 
 ```powershell

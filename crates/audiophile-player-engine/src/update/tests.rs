@@ -545,3 +545,43 @@ fn cli_extracts_and_strips_one_shot_update_launch_args() {
     assert_eq!(clean_helper.len(), helper_args.len());
     assert_eq!(launch_helper.session_handoff, None);
 }
+
+#[test]
+fn msix_install_kind_takes_precedence_and_disables_self_update() {
+    use super::detect_install_kind_with_msix;
+
+    let setup_exe = Path::new(r"C:\Program Files\Audiophile Player\audiophile-player.exe");
+    let setup_loc = Path::new(r"C:\Program Files\Audiophile Player");
+    let lad = Path::new(r"C:\Users\u\AppData\Local");
+    let up = Path::new(r"C:\Users\u");
+    let choco = Path::new(r"C:\ProgramData\chocolatey");
+
+    let kind = detect_install_kind_with_msix(
+        true,
+        Some(setup_exe),
+        Some(setup_loc),
+        Some(lad),
+        Some(up),
+        Some(choco),
+        |_| true,
+    );
+    assert_eq!(kind, InstallKind::Msix);
+    assert_eq!(kind.as_str(), "msix");
+    assert!(kind.is_package_manager());
+    assert_eq!(
+        kind.update_command(),
+        Some("Microsoft Store > Library > Get updates")
+    );
+
+    // When not packaged, falls through to normal marker detection.
+    let unpacked = detect_install_kind_with_msix(
+        false,
+        Some(setup_exe),
+        Some(setup_loc),
+        Some(lad),
+        Some(up),
+        Some(choco),
+        |_| true,
+    );
+    assert_eq!(unpacked, InstallKind::Chocolatey);
+}

@@ -101,6 +101,12 @@ pub fn run_cli_main() -> ExitCode {
             remove_only,
             handoff,
         } => {
+            if update::detect_install_kind() == update::InstallKind::Msix {
+                eprintln!(
+                    "error: firewall elevation helper is disabled in Microsoft Store (MSIX) builds"
+                );
+                return ExitCode::FAILURE;
+            }
             let code = setup::run_firewall_helper(&exe, &rule_name, remove_only, &handoff);
             ExitCode::from(code.clamp(0, 255) as u8)
         }
@@ -134,6 +140,12 @@ pub fn run_cli_main() -> ExitCode {
             old_version,
             tray,
         } => {
+            if update::detect_install_kind() == update::InstallKind::Msix {
+                eprintln!(
+                    "error: self-update helpers are disabled in Microsoft Store (MSIX) builds"
+                );
+                return ExitCode::FAILURE;
+            }
             let code = update::apply::run_setup_helper(
                 &setup_exe,
                 &log_path,
@@ -153,6 +165,12 @@ pub fn run_cli_main() -> ExitCode {
             handoff_path,
             tray,
         } => {
+            if update::detect_install_kind() == update::InstallKind::Msix {
+                eprintln!(
+                    "error: self-update helpers are disabled in Microsoft Store (MSIX) builds"
+                );
+                return ExitCode::FAILURE;
+            }
             let code = update::apply::run_portable_watchdog(
                 &old_exe,
                 &target_exe,

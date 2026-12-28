@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap5 desktop desktop2 desktop4 rescap">
+
+  <!-- Exact Partner Center Product Identity for Audiophile Player (Store ID: 9PHQJ6KJL52F).
+       Microsoft Store requires a 4-part version with revision = 0 (e.g. 0.7.4.0). -->
+  <Identity Name="Androxylo.AudiophilePlayer"
+            Publisher="CN=2D75317C-B052-4899-B77B-7EA12974F5B7"
+            Version="__VERSION4__"
+            ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Audiophile Player</DisplayName>
+    <PublisherDisplayName>Androxylo</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Bit-perfect FLAC player with 64-bit float 8fS upsampling, convolution room correction, web UI and UPnP renderer.</Description>
+  </Properties>
+
+  <Dependencies>
+    <!-- Windows 10 22H2 (19045) and Windows 11 x64 only, matching installer MinVersion=10.0.19045 -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19045.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+
+  <Applications>
+    <Application Id="AudiophilePlayer" Executable="audiophile-player.exe" EntryPoint="Windows.FullTrustApplication" desktop4:SupportsMultipleInstances="true">
+      <uap:VisualElements
+        DisplayName="Audiophile Player"
+        Description="Bit-perfect FLAC player and UPnP renderer"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- CLI and MCP: `audiophile-player ...` works in any terminal via WindowsApps alias. -->
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="audiophile-player.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias desktop4:Subsystem="console">
+            <uap5:ExecutionAlias Alias="audiophile-player.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+        <!-- Replaces HKCU\Run in the packaged build; launches with no args (tray mode). -->
+        <desktop:Extension Category="windows.startupTask" Executable="audiophile-player.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="AudiophilePlayerTray" Enabled="false" DisplayName="Audiophile Player" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Extensions>
+    <!-- Private-only UPnP AV firewall rules registered at install without UAC.
+         Ports: UPnP HTTP TCP 49152-49250, SSDP UDP 1900. Local Web UI binds 127.0.0.1 only. -->
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="audiophile-player.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" LocalPortMin="49152" LocalPortMax="49250" Profile="private" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" LocalPortMin="1900" LocalPortMax="1900" Profile="private" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
+</Package>

@@ -590,3 +590,44 @@ jobs:
           komac update androxylo.AudiophilePlayer --version "$VER" \
             --urls "https://github.com/androxylo/audiophile_player/releases/download/v${VER}/audiophile-player-setup-v${VER}-win-x64.exe" \
             --submit
+
+  # Build unsigned MSIX package as a CI artifact ONLY (never attached to GitHub Releases).
+  # Upload dist-msix/*.msix to Microsoft Partner Center; the Store re-signs it.
+  build-msix:
+    needs: build-and-test
+    if: >-
+      ${{ vars.ENABLE_MSIX == 'true'
+          && needs.build-and-test.outputs.built_binaries == 'true'
+          && needs.build-and-test.outputs.is_prerelease == 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download release-dist artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Pack unsigned MSIX (Microsoft Store submission artifact)
+        shell: pwsh
+        env:
+          VER: ${{ needs.build-and-test.outputs.version }}
+          APP_ZIP: ${{ needs.build-and-test.outputs.app_zip_name }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-msix.ps1 -Version $env:VER -AppZip "dist\$env:APP_ZIP" -OutDir dist-msix
+          if ($LASTEXITCODE -ne 0) { throw "build-msix.ps1 failed with $LASTEXITCODE" }
+
+      - name: Upload unsigned MSIX artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: msix-unsigned
+          path: dist-msix/
+          if-no-files-found: error
+          retention-days: 14
