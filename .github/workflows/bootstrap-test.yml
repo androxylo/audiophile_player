@@ -81,6 +81,7 @@ jobs:
             & $host_ -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1 -WhatIf -Source -Binary *> $null
             if ($LASTEXITCODE -ne 10) { throw "$host_ -Source -Binary should exit 10, got $LASTEXITCODE" }
           }
+          $global:LASTEXITCODE = 0
 
       - name: iex mode never kills the host
         shell: pwsh
@@ -90,6 +91,7 @@ jobs:
             $out = & $host_ -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | Out-String
             if ($out -notmatch 'HOST-ALIVE code=10') { throw "$host_ iex trailer broken:`n$out" }
           }
+          $global:LASTEXITCODE = 0
 
       - name: Pester - bootstrap verification & fallback tests
         shell: pwsh
