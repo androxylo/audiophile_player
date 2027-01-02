@@ -90,9 +90,10 @@ try {
         Copy-Item -Force -LiteralPath $privacySrc -Destination $privacyDst
     }
 
-    # Strip scripts\ and docs\design\ so no PowerShell/driver/internal files ship inside the MSIX.
+    # Strip scripts\, docs\design\, and lowercase assets\ so packaging\msix\Assets creates exact-case Assets\ for makeappx/Partner Center.
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $stage 'scripts')
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $stage 'docs\design')
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $stage 'assets')
 
     # Hard hygiene gate (Store forbids drivers, PowerShell scripts, and portable config beside exe).
     $forbidden = @(Get-ChildItem -Recurse -File -LiteralPath $stage | Where-Object {

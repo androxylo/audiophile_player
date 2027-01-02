@@ -4,7 +4,7 @@
 
 Release highlights for Audiophile Player. For upgrade instructions, see [Quick Start → Updating](QUICK_START.md#updating).
 
-## Unreleased (v0.7.4)
+## v0.7.4 (2027-01-01) — Microsoft Store (MSIX) Support
 
 - **Microsoft Store (MSIX) support:** Added `InstallKind::Msix` detection (`GetCurrentPackageFullName` / `GetCurrentPackageFamilyName` + `package_family_name` in `doctor --json` and `--version --json`), disabled GitHub update polling and self-update/elevation helpers in Store builds (updates are delivered exclusively by Microsoft Store), made `setup`/`uninstall` no-op with Store guidance, routed tray startup control to `ms-settings:startupapps`, skipped `powershell.exe` / `cmd.exe` spawns in `doctor`/`diag` when packaged, and added [`PRIVACY.md`](../PRIVACY.md), `packaging/msix/AppxManifest.xml` (Private-only UPnP firewall rules, `AppExecutionAlias`, `StartupTask`), Store PNG logo assets, `scripts/build-msix.ps1`, and the `build-msix` CI artifact job.
 
