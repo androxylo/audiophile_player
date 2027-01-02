@@ -28,7 +28,7 @@ Prefer no installer? Download the **[portable zip](https://github.com/androxylo/
 | Build from source instead | `& ([scriptblock]::Create((irm https://github.com/androxylo/audiophile_player/releases/latest/download/bootstrap.ps1))) -Source` | Available |
 | `cargo-binstall` (prebuilt, win-x64) | `cargo binstall audiophile-player` | Available |
 | crates.io (build from source) | `cargo install audiophile-player --locked` (Rust 1.88+, MSVC Build Tools) | Available |
-| winget | `winget install --id androxylo.AudiophilePlayer -e` | Coming soon |
+| winget | `winget install --id androxylo.AudiophilePlayer -e` | Available |
 | Scoop | `scoop bucket add androxylo https://github.com/androxylo/scoop-bucket`<br>`scoop install androxylo/audiophile-player` | Available |
 | Microsoft Store | `winget install 9PHQJ6KJL52F -s msstore` | Coming soon |
 
